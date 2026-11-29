@@ -1,0 +1,994 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using HarmonyLib;
+using Multiplayer.API;
+using RimWorld;
+using RimWorld.Planet;
+using UnityEngine;
+using Verse;
+using Verse.Profile;
+
+namespace Multiplayer.Compat
+{
+    /// <summary>
+    /// World Tech Level (m00nl1ght.worldtechlevel, 3414187030) + 2-Layer Per-Faction Era Model (Solo &amp; Co-op):
+    ///
+    ///   Layer A (Per-Faction Era):
+    ///     Reads each real player faction's authoritative era from TribalsEraStore (rows 523-529) when active,
+    ///     or from its own saved per-faction map (Solo / non-VFET). On every FactionContext Push/Pop/Change
+    ///     and targeted IncidentWorker.TryExecute, scopes WorldTechLevel.Current + ResearchUtility levels
+    ///     to that faction's era (when the world is WTL-capped, i.e., &lt; TechLevel.Archotech).
+    ///     Result: a Medieval colony never receives Spacer raids, traders, quests, or research while an allied
+    ///     player faction is already Spacer.
+    ///
+    ///   Layer B (Planet Envelope):
+    ///     WorldEra = max(worldBaseEra, manualWorldFloor, max(all real player faction eras)).
+    ///     Active during spectator / world ticks and global pools. When the first player advances into a higher
+    ///     era via VFE Tribals AdvanceToEra (Solo or Co-op), Layer B automatically raises GameComponent_TechLevel
+    ///     and opens WTL's Window_AddFactions so newly unlocked factions can be added cleanly.
+    ///     If the world was created uncapped (TechLevel.Archotech / All), WTL stays uncapped.
+    ///
+    ///   MP Sync:
+    ///     - WITab_Planet "Change Tech Level" button routed through [SyncMethod] SetWorldTechLevelSynced(int).
+    ///     - Window_AddFactions Confirm button routed through idempotent [SyncMethod] AddWorldFactionsSynced(string[]).
+    /// </summary>
+    [MpCompatFor("m00nl1ght.worldtechlevel")]
+    public class WorldTechLevelCompat
+    {
+        private const string LogPrefix = "[MPCompat - WorldTechLevel] ";
+
+        private static bool initialized;
+        private static bool errorLogged;
+
+        // WorldTechLevel reflection handles (loaded dynamically by LunarLoader.dll -> resolved in ExecuteWhenFinished).
+        internal static Type wtlModType;
+        internal static PropertyInfo wtlCurrentProp;
+        internal static Type gameCompTechLevelType;
+        internal static PropertyInfo compWorldTechLevelProp;
+        internal static Type researchUtilityType;
+        internal static FieldInfo initialResearchLevelField;
+        internal static FieldInfo currentResearchLevelField;
+        internal static Type settingsType;
+        internal static MethodInfo refreshResearchViewWidthMethod;
+        internal static Type windowAddFactionsType;
+        internal static MethodInfo openIfAnyAvailableMethod;
+        internal static FieldInfo windowFactionsField;
+        internal static FieldInfo windowSelectedField;
+        internal static Type techLevelUtilityType;
+        internal static FieldInfo allSelectableTechLevelsField;
+        internal static MethodInfo selectionLabelMethod;
+
+        // VFE Tribals optional reflection handles (for Solo / AdvanceToEra bridge).
+        private static Type vfetCompType;
+        private static FieldInfo vfetInstanceField;
+        private static FieldInfo vfetPlayerTechLevelField;
+        private static FieldInfo eraAdvNewTechLevelField;
+
+        // Multiplayer reflection handles (for Spectator detection when TribalsEraStore is absent).
+        private static PropertyInfo mpWorldCompProp;
+        private static FieldInfo mpSpectatorField;
+
+        // Pristine FactionDef.techLevel snapshot taken once at startup.
+        private static readonly Dictionary<FactionDef, TechLevel> pristineTechLevels = new Dictionary<FactionDef, TechLevel>();
+
+        private static Vector2 mpAddFactionsScroll;
+
+        public WorldTechLevelCompat(ModContentPack mod)
+        {
+            // WorldTechLevel.dll is loaded dynamically by LunarLoader.dll, so defer type lookup until startup finishes.
+            LongEventHandler.ExecuteWhenFinished(InitLate);
+        }
+
+        internal static bool IsReady => initialized && wtlCurrentProp != null;
+
+        private static void InitLate()
+        {
+            if (initialized)
+                return;
+
+            // Snapshot pristine FactionDef.techLevel before any game loads.
+            pristineTechLevels.Clear();
+            foreach (FactionDef fdef in DefDatabase<FactionDef>.AllDefsListForReading)
+                pristineTechLevels[fdef] = fdef.techLevel;
+
+            wtlModType = AccessTools.TypeByName("WorldTechLevel.WorldTechLevel");
+            if (wtlModType == null)
+            {
+                Log.Warning(LogPrefix + "WorldTechLevel.WorldTechLevel type not found (LunarLoader did not load component).");
+                return;
+            }
+
+            wtlCurrentProp = AccessTools.Property(wtlModType, "Current");
+            gameCompTechLevelType = AccessTools.TypeByName("WorldTechLevel.GameComponent_TechLevel");
+            compWorldTechLevelProp = AccessTools.Property(gameCompTechLevelType, "WorldTechLevel");
+            researchUtilityType = AccessTools.TypeByName("WorldTechLevel.ResearchUtility");
+            initialResearchLevelField = AccessTools.Field(researchUtilityType, "InitialResearchLevel");
+            currentResearchLevelField = AccessTools.Field(researchUtilityType, "CurrentResearchLevel");
+            settingsType = AccessTools.TypeByName("WorldTechLevel.WorldTechLevelSettings");
+            refreshResearchViewWidthMethod = AccessTools.Method(settingsType, "RefreshResearchViewWidth");
+            windowAddFactionsType = AccessTools.TypeByName("WorldTechLevel.Window_AddFactions");
+            openIfAnyAvailableMethod = AccessTools.Method(windowAddFactionsType, "OpenIfAnyAvailable", new[] { typeof(TechLevel) });
+            windowFactionsField = AccessTools.Field(windowAddFactionsType, "_factions");
+            windowSelectedField = AccessTools.Field(windowAddFactionsType, "_selected");
+            techLevelUtilityType = AccessTools.TypeByName("WorldTechLevel.TechLevelUtility");
+            allSelectableTechLevelsField = AccessTools.Field(techLevelUtilityType, "AllSelectableTechLevels");
+            selectionLabelMethod = AccessTools.Method(techLevelUtilityType, "SelectionLabel", new[] { typeof(TechLevel) });
+
+            // Optional VFE Tribals handles.
+            vfetCompType = AccessTools.TypeByName("VFETribals.GameComponent_Tribals");
+            if (vfetCompType != null)
+            {
+                vfetInstanceField = AccessTools.DeclaredField(vfetCompType, "Instance");
+                vfetPlayerTechLevelField = AccessTools.DeclaredField(vfetCompType, "playerTechLevel");
+                eraAdvNewTechLevelField = AccessTools.Field(AccessTools.TypeByName("VFETribals.EraAdvancementDef"), "newTechLevel");
+            }
+
+            // Multiplayer spectator lookup (cached once).
+            Type mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
+            mpWorldCompProp = mpType != null ? AccessTools.Property(mpType, "WorldComp") : null;
+            mpSpectatorField = AccessTools.Field("Multiplayer.Client.MultiplayerWorldComp:spectatorFaction");
+
+            // 1) Sync methods (primitive/string[] arguments -> 100% serializer-safe).
+            MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(SetWorldTechLevelSynced));
+            MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(AddWorldFactionsSynced));
+
+            // 2) Patch WTL UI: Planet tab tech-level button & description + Window_AddFactions confirm.
+            var wiTabFill = AccessTools.Method("WorldTechLevel.Patches.Patch_WITab_Planet:FillTab_Postfix");
+            if (wiTabFill != null)
+            {
+                MpCompat.harmony.Patch(
+                    wiTabFill,
+                    prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreWiTabFillTab)));
+            }
+
+            var wiTabDesc = AccessTools.Method("WorldTechLevel.Patches.Patch_WITab_Planet:GetDesc_Postfix");
+            if (wiTabDesc != null)
+            {
+                MpCompat.harmony.Patch(
+                    wiTabDesc,
+                    postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWiTabGetDesc)));
+            }
+
+            var addFactionsDoWindow = AccessTools.Method(windowAddFactionsType, "DoWindowContents", new[] { typeof(Rect) });
+            if (addFactionsDoWindow != null)
+            {
+                MpCompat.harmony.Patch(
+                    addFactionsDoWindow,
+                    prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreAddFactionsDoWindowContents)));
+            }
+
+            // 3) Patch FactionContext Push / Pop / ChangeRealPlayerFaction (NOT FactionContext.Set, which can inline)
+            //    with Priority.Last so TribalsEraStore swaps first and we read its updated era.
+            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
+            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
+            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
+            if (push != null)
+                MpCompat.harmony.Patch(push, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionPush)) { priority = Priority.Last });
+            if (pop != null)
+                MpCompat.harmony.Patch(pop, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionPop)) { priority = Priority.Last });
+            if (change != null)
+                MpCompat.harmony.Patch(change, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionChange)) { priority = Priority.Last });
+
+            // 4) Patch IncidentWorker.TryExecute so world-tick incidents targeting a player map ALWAYS use that map's Layer A era.
+            var tryExecute = AccessTools.Method(typeof(IncidentWorker), nameof(IncidentWorker.TryExecute), new[] { typeof(IncidentParms) });
+            if (tryExecute != null)
+            {
+                MpCompat.harmony.Patch(
+                    tryExecute,
+                    prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreIncidentTryExecute)),
+                    finalizer: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(FinalizerIncidentTryExecute)));
+            }
+
+            // 5) Patch VFE Tribals AdvanceToEra so advancing an era (Solo or Co-op) raises Layer B automatically.
+            if (vfetCompType != null)
+            {
+                var advance = AccessTools.DeclaredMethod(vfetCompType, "AdvanceToEra");
+                if (advance != null)
+                {
+                    MpCompat.harmony.Patch(
+                        advance,
+                        postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostTribalsAdvanceToEra)));
+                }
+            }
+
+            // 6) Clear static GameComponent reference cleanly on return to main menu.
+            var clearAll = AccessTools.Method(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+            {
+                MpCompat.harmony.Patch(
+                    clearAll,
+                    postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostClearAllMapsAndWorld)));
+            }
+
+            initialized = true;
+            Log.Message(LogPrefix + "Active: synced WITab_Planet + Window_AddFactions, plus 2-Layer Per-Faction Era bridge (Layer A per-faction WTL + Layer B planet envelope).");
+        }
+
+        // ---- WTL Reflection Helpers ----
+
+        internal static TechLevel GetCurrentWtl()
+        {
+            if (!IsReady) return TechLevel.Archotech;
+            return (TechLevel)wtlCurrentProp.GetValue(null);
+        }
+
+        internal static TechLevel ClampForWtl(TechLevel level)
+        {
+            if (level == TechLevel.Undefined) return TechLevel.Archotech;
+            return level < TechLevel.Neolithic ? TechLevel.Neolithic : level;
+        }
+
+        internal static void SetCurrentWtl(TechLevel level)
+        {
+            if (!IsReady) return;
+            wtlCurrentProp.SetValue(null, ClampForWtl(level));
+        }
+
+        internal static TechLevel GetSavedWorldTechLevel()
+        {
+            if (!IsReady || Current.Game == null || gameCompTechLevelType == null || compWorldTechLevelProp == null)
+                return GetCurrentWtl();
+            var comp = Current.Game.GetComponent(gameCompTechLevelType);
+            return comp != null ? (TechLevel)compWorldTechLevelProp.GetValue(comp) : GetCurrentWtl();
+        }
+
+        internal static void SetSavedWorldTechLevel(TechLevel level)
+        {
+            if (!IsReady || Current.Game == null || gameCompTechLevelType == null || compWorldTechLevelProp == null)
+                return;
+            var comp = Current.Game.GetComponent(gameCompTechLevelType);
+            if (comp != null)
+                compWorldTechLevelProp.SetValue(comp, level);
+        }
+
+        internal static TechLevel GetInitialResearchLevel()
+        {
+            if (!IsReady || initialResearchLevelField == null) return TechLevel.Undefined;
+            return (TechLevel)initialResearchLevelField.GetValue(null);
+        }
+
+        internal static void SetInitialResearchLevel(TechLevel level)
+        {
+            if (!IsReady || initialResearchLevelField == null) return;
+            initialResearchLevelField.SetValue(null, level);
+        }
+
+        internal static TechLevel GetCurrentResearchLevel()
+        {
+            if (!IsReady || currentResearchLevelField == null) return TechLevel.Undefined;
+            return (TechLevel)currentResearchLevelField.GetValue(null);
+        }
+
+        internal static void SetCurrentResearchLevel(TechLevel level)
+        {
+            if (!IsReady || currentResearchLevelField == null) return;
+            currentResearchLevelField.SetValue(null, level);
+        }
+
+        internal static TechLevel GetPristineTechLevel(FactionDef def)
+        {
+            if (def != null)
+            {
+                TechLevel? fromTribals = TribalsEraStore.Pristine?.Invoke(def);
+                if (fromTribals.HasValue && fromTribals.Value != TechLevel.Undefined)
+                    return fromTribals.Value;
+                if (pristineTechLevels.TryGetValue(def, out TechLevel snap))
+                    return snap;
+                return def.techLevel;
+            }
+            return TechLevel.Industrial;
+        }
+
+        internal static bool IsSpectator(Faction faction)
+        {
+            if (faction == null)
+                return false;
+            try
+            {
+                Faction spec = TribalsEraStore.HooksInstalled ? TribalsEraStore.Spectator?.Invoke() : null;
+                if (spec == null && mpWorldCompProp != null && mpSpectatorField != null)
+                {
+                    object wc = mpWorldCompProp.GetValue(null);
+                    spec = wc != null ? mpSpectatorField.GetValue(wc) as Faction : null;
+                }
+                return spec != null && faction.loadID == spec.loadID;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Reads the authoritative TechLevel for a player faction:
+        /// 1) TribalsEraStore record when multifaction VFE Tribals store is active,
+        /// 2) live GameComponent_Tribals.playerTechLevel when single-faction VFE Tribals is active,
+        /// 3) null otherwise (caller falls back to GameComponent_WorldTechLevelEras / pristine def).
+        /// </summary>
+        internal static TechLevel? TryReadTribalsEra(Faction faction)
+        {
+            if (faction == null || !faction.IsPlayer || IsSpectator(faction))
+                return null;
+
+            if (TribalsEraStore.HooksInstalled && TribalsEraStore.IsActive())
+            {
+                object comp = TribalsEraStore.CompInstance?.Invoke();
+                var store = TribalsEraStore.StoreOf(comp);
+                if (store != null)
+                {
+                    if (store.eraCurrentFactionId == faction.loadID && comp != null && vfetPlayerTechLevelField != null)
+                    {
+                        var live = vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
+                        if (live.HasValue && live.Value != TechLevel.Undefined)
+                            return live.Value;
+                    }
+                    if (store.records.TryGetValue(faction.loadID, out var rec) && rec.playerTechLevel.HasValue && rec.playerTechLevel.Value != TechLevel.Undefined)
+                        return rec.playerTechLevel.Value;
+                }
+            }
+            else if (vfetInstanceField != null && vfetPlayerTechLevelField != null)
+            {
+                object comp = vfetInstanceField.GetValue(null);
+                if (comp != null && faction == Faction.OfPlayerSilentFail)
+                {
+                    var live = vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
+                    if (live.HasValue && live.Value != TechLevel.Undefined)
+                        return live.Value;
+                }
+            }
+
+            return null;
+        }
+
+        internal static void RefreshResearchUi()
+        {
+            try
+            {
+                refreshResearchViewWidthMethod?.Invoke(null, null);
+                if (MainButtonDefOf.Research?.TabWindow is MainTabWindow_Research researchTab)
+                    researchTab.cachedVisibleResearchProjects = null;
+            }
+            catch (Exception e)
+            {
+                LogOnce("RefreshResearchUi failed: " + e.Message);
+            }
+        }
+
+        internal static void OpenAddFactionsPopup(TechLevel prevWorldEra, TechLevel newWorldEra)
+        {
+            if (!IsReady || openIfAnyAvailableMethod == null || Find.WindowStack == null)
+                return;
+            if (windowAddFactionsType != null && Find.WindowStack.Windows.Any(w => windowAddFactionsType.IsInstanceOfType(w)))
+                return;
+
+            TechLevel savedCurrent = GetCurrentWtl();
+            SetCurrentWtl(newWorldEra);
+            try
+            {
+                openIfAnyAvailableMethod.Invoke(null, new object[] { prevWorldEra });
+            }
+            catch (Exception e)
+            {
+                LogOnce("OpenIfAnyAvailable failed: " + e.Message);
+            }
+            finally
+            {
+                SetCurrentWtl(savedCurrent);
+            }
+        }
+
+        internal static string SelectionLabel(TechLevel tl)
+        {
+            if (selectionLabelMethod != null)
+            {
+                try { return (string)selectionLabelMethod.Invoke(null, new object[] { tl }); }
+                catch { }
+            }
+            return tl.ToStringHuman();
+        }
+
+        private static void LogOnce(string msg)
+        {
+            if (errorLogged) return;
+            errorLogged = true;
+            Log.Error(LogPrefix + msg);
+        }
+
+        // ---- Harmony Patches ----
+
+        private static void PostFactionPush(Faction __result)
+        {
+            if (__result != null)
+                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
+        }
+
+        private static void PostFactionPop(Faction __result)
+        {
+            if (__result != null)
+                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
+        }
+
+        private static void PostFactionChange()
+        {
+            GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
+        }
+
+        private static void PostClearAllMapsAndWorld()
+        {
+            GameComponent_WorldTechLevelEras.Instance = null;
+        }
+
+        private static void PostTribalsAdvanceToEra(object def)
+        {
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            if (comp == null || def == null || eraAdvNewTechLevelField == null)
+                return;
+
+            Faction activeFaction = Faction.OfPlayerSilentFail;
+            if (activeFaction == null || !activeFaction.IsPlayer || IsSpectator(activeFaction))
+                return;
+
+            TechLevel newTl = (TechLevel)eraAdvNewTechLevelField.GetValue(def);
+            comp.OnPlayerEraAdvanced(activeFaction, newTl);
+        }
+
+        private static void PreIncidentTryExecute(IncidentParms parms, ref TechLevel? __state)
+        {
+            __state = null;
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            if (comp == null || !comp.IsWorldCapped || !IsReady)
+                return;
+
+            if (parms?.target is Map targetMap && targetMap.ParentFaction is { IsPlayer: true } targetFaction && !IsSpectator(targetFaction))
+            {
+                TechLevel targetEra = comp.GetFactionEra(targetFaction);
+                TechLevel cur = GetCurrentWtl();
+                if (cur != targetEra)
+                {
+                    __state = cur;
+                    SetCurrentWtl(targetEra);
+                }
+            }
+        }
+
+        private static void FinalizerIncidentTryExecute(TechLevel? __state)
+        {
+            if (__state.HasValue && IsReady)
+                SetCurrentWtl(__state.Value);
+        }
+
+        private static bool PreWiTabFillTab(WITab_Planet __instance)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            if (Current.ProgramState != ProgramState.Playing)
+                return false;
+
+            var rect = new Rect(10f, __instance.size.y - 40f, 200f, 30f);
+            string label = "WorldTechLevel.ChangeTechLevel".Translate().CapitalizeFirst();
+            if (!Widgets.ButtonText(rect, label))
+                return false;
+
+            var selectable = allSelectableTechLevelsField?.GetValue(null) as IEnumerable<TechLevel>;
+            if (selectable == null)
+                return false;
+
+            var options = new List<FloatMenuOption>();
+            foreach (TechLevel tl in selectable)
+            {
+                int capturedInt = (int)tl;
+                options.Add(new FloatMenuOption(SelectionLabel(tl), () => SetWorldTechLevelSynced(capturedInt)));
+            }
+            Find.WindowStack.Add(new FloatMenu(options));
+            return false;
+        }
+
+        private static void PostWiTabGetDesc(ref string __result)
+        {
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            if (comp == null || !IsReady || !comp.IsWorldCapped)
+                return;
+
+            Faction localFaction = Faction.OfPlayerSilentFail;
+            if (localFaction == null || !localFaction.IsPlayer || IsSpectator(localFaction))
+                return;
+
+            TechLevel worldEra = comp.GetEffectiveWorldEra();
+            TechLevel factionEra = comp.GetFactionEra(localFaction);
+            if (worldEra != factionEra)
+            {
+                __result += $"Planet Era Cap: {SelectionLabel(worldEra)} (Your faction: {SelectionLabel(factionEra)})\n";
+            }
+        }
+
+        private static bool PreAddFactionsDoWindowContents(Window __instance, Rect rect)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            var factions = windowFactionsField?.GetValue(__instance) as FactionDef[];
+            var selected = windowSelectedField?.GetValue(__instance) as bool[];
+            if (factions == null || selected == null)
+                return true;
+
+            float curY = rect.y;
+            string msg = "WorldTechLevel.AddFactions.Message".Translate();
+            float msgH = Text.CalcHeight(msg, rect.width);
+            Widgets.Label(new Rect(rect.x, curY, rect.width, msgH), msg);
+            curY += msgH + 8f;
+
+            float footerH = 40f;
+            var outRect = new Rect(rect.x, curY, rect.width, Mathf.Max(60f, rect.yMax - curY - footerH));
+            var viewRect = new Rect(0f, 0f, outRect.width - 16f, factions.Length * 30f);
+
+            Widgets.BeginScrollView(outRect, ref mpAddFactionsScroll, viewRect);
+            for (int i = 0; i < factions.Length; i++)
+            {
+                FactionDef fdef = factions[i];
+                var rowRect = new Rect(0f, i * 30f, viewRect.width, 28f);
+                if (i % 2 == 0)
+                    Widgets.DrawLightHighlight(rowRect);
+                TooltipHandler.TipRegion(rowRect, fdef.Description);
+                bool alreadyPresent = Find.FactionManager.AllFactions.Any(f => f.def == fdef);
+                string rowLabel = alreadyPresent ? $"{fdef.LabelCap} (already added)" : (string)fdef.LabelCap;
+                Widgets.CheckboxLabeled(rowRect, rowLabel, ref selected[i], disabled: alreadyPresent);
+            }
+            Widgets.EndScrollView();
+
+            float btnY = rect.yMax - 32f;
+            float halfW = (rect.width - 10f) * 0.5f;
+            if (Widgets.ButtonText(new Rect(rect.x, btnY, halfW, 30f), "Cancel".Translate()))
+            {
+                __instance.Close();
+            }
+            if (Widgets.ButtonText(new Rect(rect.x + halfW + 10f, btnY, halfW, 30f), "Confirm".Translate()))
+            {
+                var chosenNames = new List<string>();
+                for (int i = 0; i < factions.Length; i++)
+                {
+                    if (selected[i] && factions[i] != null && !Find.FactionManager.AllFactions.Any(f => f.def == factions[i]))
+                        chosenNames.Add(factions[i].defName);
+                }
+                if (chosenNames.Count > 0)
+                    AddWorldFactionsSynced(chosenNames.ToArray());
+                __instance.Close();
+            }
+
+            return false;
+        }
+
+        // ---- Synced Commands ----
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SetWorldTechLevelSynced(int techLevelInt)
+        {
+            if (!IsReady || Current.Game == null)
+                return;
+
+            TechLevel value = (TechLevel)techLevelInt;
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            TechLevel prevWorldEra = comp != null ? comp.GetEffectiveWorldEra() : GetSavedWorldTechLevel();
+
+            if (comp != null)
+            {
+                comp.SetManualWorldFloor(value);
+            }
+            else
+            {
+                SetCurrentWtl(value);
+                SetSavedWorldTechLevel(value);
+            }
+
+            Log.Message(LogPrefix + $"Synced world tech level changed from {SelectionLabel(prevWorldEra)} to {SelectionLabel(value)}.");
+            RefreshResearchUi();
+
+            TechLevel newWorldEra = comp != null ? comp.GetEffectiveWorldEra() : value;
+            if (newWorldEra > prevWorldEra)
+                OpenAddFactionsPopup(prevWorldEra, newWorldEra);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void AddWorldFactionsSynced(string[] factionDefNames)
+        {
+            if (factionDefNames == null || factionDefNames.Length == 0 || Find.FactionManager == null)
+                return;
+
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            TechLevel prevCurrent = GetCurrentWtl();
+            if (comp != null && IsReady)
+                SetCurrentWtl(comp.GetEffectiveWorldEra());
+
+            try
+            {
+                var created = new List<Faction>();
+                foreach (string defName in factionDefNames.Where(s => !s.NullOrEmpty()).Distinct().OrderBy(s => s, StringComparer.Ordinal))
+                {
+                    FactionDef fdef = DefDatabase<FactionDef>.GetNamedSilentFail(defName);
+                    if (fdef == null || Find.FactionManager.AllFactions.Any(f => f.def == fdef))
+                        continue;
+
+                    try
+                    {
+                        FactionGenerator.CreateFactionAndAddToManager(fdef);
+                        Faction added = Find.FactionManager.AllFactionsListForReading.LastOrDefault(f => f.def == fdef);
+                        if (added != null)
+                        {
+                            created.Add(added);
+                            Log.Message(LogPrefix + $"Synced add faction: {fdef.defName} (loadID={added.loadID})");
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error(LogPrefix + $"Failed to add faction {fdef.defName}: {e}");
+                        Messages.Message("WorldTechLevel.AddFactions.Error".Translate(fdef.LabelCap), MessageTypeDefOf.RejectInput, false);
+                    }
+                }
+
+                if (created.Count > 0)
+                {
+                    Find.IdeoManager.SortIdeos();
+                    foreach (Faction faction in created)
+                    {
+                        if (faction.def.hidden)
+                            continue;
+
+                        int settlementCount = Rand.RangeInclusive(3, 7);
+                        for (int i = 0; i < settlementCount; i++)
+                        {
+                            PlanetTile tile = TileFinder.RandomSettlementTileFor(faction);
+                            if (!tile.Valid)
+                                continue;
+                            var settlement = (Settlement)WorldObjectMaker.MakeWorldObject(WorldObjectDefOf.Settlement);
+                            settlement.SetFaction(faction);
+                            settlement.Tile = tile;
+                            settlement.Name = SettlementNameGenerator.GenerateSettlementName(settlement);
+                            Find.WorldObjects.Add(settlement);
+                        }
+                    }
+
+                    Messages.Message("WorldTechLevel.AddFactions.Success".Translate(created.Count), MessageTypeDefOf.NeutralEvent, false);
+                }
+
+                // Close any open Window_AddFactions on all clients once handled.
+                if (windowAddFactionsType != null && Find.WindowStack != null)
+                {
+                    var openWindows = Find.WindowStack.Windows.Where(w => windowAddFactionsType.IsInstanceOfType(w)).ToList();
+                    foreach (var w in openWindows)
+                        w.Close(doCloseSound: false);
+                }
+            }
+            finally
+            {
+                if (IsReady)
+                    SetCurrentWtl(prevCurrent);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Per-faction WTL era &amp; ResearchUtility snapshot record saved in GameComponent_WorldTechLevelEras.
+    /// </summary>
+    public class WtlFactionEraRecord : IExposable
+    {
+        public TechLevel techLevel = TechLevel.Undefined;
+        public TechLevel initialResearchLevel = TechLevel.Undefined;
+        public TechLevel currentResearchLevel = TechLevel.Undefined;
+
+        public void ExposeData()
+        {
+            Scribe_Values.Look(ref techLevel, "techLevel", TechLevel.Undefined);
+            Scribe_Values.Look(ref initialResearchLevel, "initialResearchLevel", TechLevel.Undefined);
+            Scribe_Values.Look(ref currentResearchLevel, "currentResearchLevel", TechLevel.Undefined);
+        }
+    }
+
+    /// <summary>
+    /// Persistent GameComponent backing Layer A (per-faction WTL era + ResearchUtility levels) and
+    /// Layer B (Planet Envelope = max(worldBaseEra, manualWorldFloor, max(real player eras))).
+    /// Inert when WorldTechLevel is not loaded.
+    /// </summary>
+    public class GameComponent_WorldTechLevelEras : GameComponent
+    {
+        public static GameComponent_WorldTechLevelEras Instance;
+
+        private SortedDictionary<int, WtlFactionEraRecord> records = new SortedDictionary<int, WtlFactionEraRecord>();
+        private TechLevel worldBaseEra = TechLevel.Undefined;
+        private TechLevel manualWorldFloor = TechLevel.Undefined;
+        private TechLevel lastAppliedWorldEra = TechLevel.Undefined;
+
+        private int activeFactionId = -1;
+        private int lastResearchUiFactionId = -1;
+
+        public GameComponent_WorldTechLevelEras(Game game)
+        {
+            Instance = this;
+        }
+
+        public bool IsWorldCapped
+        {
+            get
+            {
+                if (!WorldTechLevelCompat.IsReady)
+                    return false;
+                EnsureWorldBaseCaptured();
+                if (manualWorldFloor == TechLevel.Archotech || worldBaseEra == TechLevel.Archotech)
+                    return false;
+                TechLevel eff = GetEffectiveWorldEra();
+                return eff != TechLevel.Undefined && eff < TechLevel.Archotech;
+            }
+        }
+
+        public void SetManualWorldFloor(TechLevel floor)
+        {
+            manualWorldFloor = floor;
+            worldBaseEra = floor;
+            TechLevel newWorldEra = GetEffectiveWorldEra();
+            lastAppliedWorldEra = newWorldEra;
+            WorldTechLevelCompat.SetSavedWorldTechLevel(newWorldEra);
+            ReapplyCurrentContext();
+        }
+
+        public TechLevel GetEffectiveWorldEra()
+        {
+            EnsureWorldBaseCaptured();
+            if (manualWorldFloor == TechLevel.Archotech || worldBaseEra == TechLevel.Archotech)
+                return TechLevel.Archotech;
+
+            TechLevel best = worldBaseEra;
+            if (manualWorldFloor > best)
+                best = manualWorldFloor;
+
+            if (Find.FactionManager != null)
+            {
+                var factions = Find.FactionManager.AllFactionsListForReading;
+                for (int i = 0; i < factions.Count; i++)
+                {
+                    Faction f = factions[i];
+                    if (f == null || !f.IsPlayer || WorldTechLevelCompat.IsSpectator(f))
+                        continue;
+                    TechLevel fEra = GetFactionEra(f);
+                    if (fEra > best)
+                        best = fEra;
+                }
+            }
+
+            if (best == TechLevel.Undefined)
+                best = WorldTechLevelCompat.IsReady ? WorldTechLevelCompat.GetSavedWorldTechLevel() : TechLevel.Archotech;
+
+            return best;
+        }
+
+        public TechLevel GetFactionEra(Faction faction)
+        {
+            if (faction == null || !faction.IsPlayer || WorldTechLevelCompat.IsSpectator(faction))
+                return GetEffectiveWorldEra();
+
+            TechLevel? tribalsEra = WorldTechLevelCompat.TryReadTribalsEra(faction);
+            WtlFactionEraRecord rec = GetOrCreateRecord(faction);
+            if (tribalsEra.HasValue && tribalsEra.Value != TechLevel.Undefined)
+            {
+                rec.techLevel = tribalsEra.Value;
+                return tribalsEra.Value;
+            }
+            if (rec.techLevel != TechLevel.Undefined)
+                return rec.techLevel;
+            return WorldTechLevelCompat.GetPristineTechLevel(faction.def);
+        }
+
+        private WtlFactionEraRecord GetOrCreateRecord(Faction faction)
+        {
+            if (records.TryGetValue(faction.loadID, out var existing))
+                return existing;
+
+            TechLevel start = WorldTechLevelCompat.TryReadTribalsEra(faction)
+                ?? WorldTechLevelCompat.GetPristineTechLevel(faction.def);
+            var rec = new WtlFactionEraRecord
+            {
+                techLevel = start,
+                initialResearchLevel = start,
+                currentResearchLevel = start,
+            };
+            records[faction.loadID] = rec;
+            return rec;
+        }
+
+        private void FlushActiveResearchLevels()
+        {
+            if (activeFactionId < 0 || !WorldTechLevelCompat.IsReady)
+                return;
+            if (!records.TryGetValue(activeFactionId, out var rec))
+                return;
+
+            TechLevel initR = WorldTechLevelCompat.GetInitialResearchLevel();
+            TechLevel currR = WorldTechLevelCompat.GetCurrentResearchLevel();
+            if (initR != TechLevel.Undefined) rec.initialResearchLevel = initR;
+            if (currR != TechLevel.Undefined) rec.currentResearchLevel = currR;
+        }
+
+        public void ApplyFactionContext(Faction newFaction)
+        {
+            if (!WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+                return;
+
+            FlushActiveResearchLevels();
+            EnsureWorldBaseCaptured();
+
+            // Spectator / world tick -> Layer B (Planet Envelope).
+            if (newFaction == null || !newFaction.IsPlayer || WorldTechLevelCompat.IsSpectator(newFaction))
+            {
+                activeFactionId = -1;
+                WorldTechLevelCompat.SetCurrentWtl(GetEffectiveWorldEra());
+                return;
+            }
+
+            // Real player faction -> Layer A (Per-faction era + ResearchUtility levels).
+            activeFactionId = newFaction.loadID;
+            WtlFactionEraRecord rec = GetOrCreateRecord(newFaction);
+            TechLevel fEra = GetFactionEra(newFaction);
+
+            if (IsWorldCapped)
+                WorldTechLevelCompat.SetCurrentWtl(fEra);
+            else
+                WorldTechLevelCompat.SetCurrentWtl(TechLevel.Archotech);
+
+            if (rec.initialResearchLevel != TechLevel.Undefined)
+                WorldTechLevelCompat.SetInitialResearchLevel(rec.initialResearchLevel);
+            if (rec.currentResearchLevel != TechLevel.Undefined)
+                WorldTechLevelCompat.SetCurrentResearchLevel(rec.currentResearchLevel);
+
+            if (lastResearchUiFactionId != activeFactionId)
+            {
+                lastResearchUiFactionId = activeFactionId;
+                if (MainButtonDefOf.Research?.TabWindow is MainTabWindow_Research researchTab)
+                    researchTab.cachedVisibleResearchProjects = null;
+            }
+        }
+
+        public void OnPlayerEraAdvanced(Faction faction, TechLevel newTechLevel)
+        {
+            if (!WorldTechLevelCompat.IsReady || faction == null || !faction.IsPlayer || WorldTechLevelCompat.IsSpectator(faction))
+                return;
+
+            EnsureWorldBaseCaptured();
+            // Compare against lastAppliedWorldEra BEFORE updating records, because AdvanceToEra already wrote
+            // playerTechLevel on GameComponent_Tribals before this postfix ran.
+            TechLevel prevWorldEra = lastAppliedWorldEra != TechLevel.Undefined ? lastAppliedWorldEra : worldBaseEra;
+
+            WtlFactionEraRecord rec = GetOrCreateRecord(faction);
+            rec.techLevel = newTechLevel;
+            if (rec.currentResearchLevel < newTechLevel)
+                rec.currentResearchLevel = newTechLevel;
+
+            TechLevel newWorldEra = GetEffectiveWorldEra();
+            if (IsWorldCapped)
+            {
+                WorldTechLevelCompat.SetSavedWorldTechLevel(newWorldEra);
+                WorldTechLevelCompat.SetCurrentWtl(activeFactionId == faction.loadID ? newTechLevel : newWorldEra);
+            }
+
+            WorldTechLevelCompat.RefreshResearchUi();
+
+            if (IsWorldCapped && newWorldEra > prevWorldEra)
+            {
+                lastAppliedWorldEra = newWorldEra;
+                Log.Message($"[MPCompat - WorldTechLevel] Layer B Planet Era raised {WorldTechLevelCompat.SelectionLabel(prevWorldEra)} -> {WorldTechLevelCompat.SelectionLabel(newWorldEra)} (triggered by {faction.Name}).");
+                if (Current.ProgramState == ProgramState.Playing)
+                    WorldTechLevelCompat.OpenAddFactionsPopup(prevWorldEra, newWorldEra);
+            }
+        }
+
+        public void ReapplyCurrentContext()
+        {
+            ApplyFactionContext(Faction.OfPlayerSilentFail);
+        }
+
+        private void EnsureWorldBaseCaptured()
+        {
+            if (worldBaseEra == TechLevel.Undefined && WorldTechLevelCompat.IsReady)
+            {
+                worldBaseEra = WorldTechLevelCompat.GetSavedWorldTechLevel();
+                if (worldBaseEra == TechLevel.Undefined)
+                    worldBaseEra = WorldTechLevelCompat.GetCurrentWtl();
+                if (lastAppliedWorldEra == TechLevel.Undefined)
+                    lastAppliedWorldEra = worldBaseEra;
+            }
+        }
+
+        private void SeedAllPlayerFactions()
+        {
+            if (!WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+                return;
+            EnsureWorldBaseCaptured();
+            var factions = Find.FactionManager.AllFactionsListForReading;
+            for (int i = 0; i < factions.Count; i++)
+            {
+                Faction f = factions[i];
+                if (f != null && f.IsPlayer && !WorldTechLevelCompat.IsSpectator(f))
+                    GetOrCreateRecord(f);
+            }
+            if (lastAppliedWorldEra == TechLevel.Undefined)
+                lastAppliedWorldEra = GetEffectiveWorldEra();
+        }
+
+        public override void StartedNewGame()
+        {
+            base.StartedNewGame();
+            Instance = this;
+            activeFactionId = -1;
+            SeedAllPlayerFactions();
+            ReapplyCurrentContext();
+        }
+
+        public override void LoadedGame()
+        {
+            base.LoadedGame();
+            Instance = this;
+            activeFactionId = -1;
+            SeedAllPlayerFactions();
+            ReapplyCurrentContext();
+        }
+
+        public override void FinalizeInit()
+        {
+            base.FinalizeInit();
+            Instance = this;
+            SeedAllPlayerFactions();
+            ReapplyCurrentContext();
+        }
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Instance = this;
+            if (!WorldTechLevelCompat.IsReady)
+                return;
+
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                FlushActiveResearchLevels();
+                SeedAllPlayerFactions();
+            }
+
+            List<int> ids = null;
+            List<WtlFactionEraRecord> vals = null;
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                ids = records.Keys.ToList();
+                vals = records.Values.ToList();
+            }
+
+            Scribe_Collections.Look(ref ids, "wtlFactionIds", LookMode.Value);
+            Scribe_Collections.Look(ref vals, "wtlFactionRecords", LookMode.Deep);
+            Scribe_Values.Look(ref worldBaseEra, "worldBaseEra", TechLevel.Undefined);
+            Scribe_Values.Look(ref manualWorldFloor, "manualWorldFloor", TechLevel.Undefined);
+            Scribe_Values.Look(ref lastAppliedWorldEra, "lastAppliedWorldEra", TechLevel.Undefined);
+
+            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            {
+                if (ids != null && vals != null)
+                {
+                    var rebuilt = new SortedDictionary<int, WtlFactionEraRecord>();
+                    int n = Math.Min(ids.Count, vals.Count);
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (vals[i] != null)
+                            rebuilt[ids[i]] = vals[i];
+                    }
+                    records = rebuilt;
+                }
+                records ??= new SortedDictionary<int, WtlFactionEraRecord>();
+            }
+
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+            {
+                activeFactionId = -1;
+                SeedAllPlayerFactions();
+                ReapplyCurrentContext();
+            }
+        }
+    }
+}
