@@ -8,20 +8,6 @@ using Verse;
 
 namespace Multiplayer.Compat
 {
-    /// <summary>Altered Carbon: needlecast gizmos (start/end) rewrite the target pawn via NeuralData.OverwritePawn.</summary>
-    [MpCompatFor("hlx.ultratechalteredcarbon")]
-    internal class FullCustB1AlteredCarbon
-    {
-        public FullCustB1AlteredCarbon(ModContentPack mod)
-        {
-            var neural = AccessTools.TypeByName("AlteredCarbon.Hediff_NeuralStack");
-            var remote = AccessTools.TypeByName("AlteredCarbon.Hediff_RemoteStack");
-            MP.RegisterSyncMethod(neural, "NeedlecastTo");
-            MP.RegisterSyncMethod(remote, "EndNeedlecasting");
-            Log.Message("[MPCompat - FULL1127 B1] hlx.ultratechalteredcarbon: NeedlecastTo, EndNeedlecasting registered");
-        }
-    }
-
     /// <summary>Medieval Overhaul: fuel and stew pot ITabs use cloned thing filter UIs, so MP never sets the filter context.</summary>
     [MpCompatFor("dankpyon.medieval.overhaul")]
     internal class FullCustB1MedievalOverhaul

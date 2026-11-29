@@ -38,6 +38,7 @@ namespace Multiplayer.Compat
         private static MethodInfo mpCompMethod;
         private static FieldInfo factionDataField;
         private static FieldInfo areaManagerField;
+        private static PropertyInfo turretLinkerThingProp;
 
         public VanillaGravshipExpanded(ModContentPack mod)
         {
@@ -53,6 +54,13 @@ namespace Multiplayer.Compat
             #region Turret-terminal linking
 
             {
+                var turretLinkerType = AccessTools.TypeByName("VanillaGravshipExpanded.ITurretLinker");
+                if (turretLinkerType != null)
+                {
+                    turretLinkerThingProp = AccessTools.Property(turretLinkerType, "LinkerThing");
+                    MP.RegisterSyncWorker<ILoadReferenceable>(SyncTurretLinker, turretLinkerType);
+                }
+
                 MP.RegisterSyncMethod(typeof(Building_TargetingTerminal), "LinkTo");
                 MP.RegisterSyncMethod(typeof(Building_TargetingTerminal), "Unlink");
                 MP.RegisterSyncMethod(typeof(Building_GravshipTurret), "LinkTo");
@@ -367,6 +375,14 @@ namespace Multiplayer.Compat
         }
 
         #region Patches
+
+        private static void SyncTurretLinker(SyncWorker sync, ref ILoadReferenceable linker)
+        {
+            if (sync.isWriting)
+                sync.Write(linker is Thing t ? t : turretLinkerThingProp?.GetValue(linker) as Thing);
+            else
+                linker = sync.Read<Thing>();
+        }
 
         /// <summary>
         /// In MP, redirect SetSelectedVacCheckpointsTo through a synced call.
