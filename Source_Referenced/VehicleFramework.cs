@@ -238,13 +238,26 @@ namespace Multiplayer.Compat
 
                 // Static turrets
                 MP.RegisterSyncMethod(typeof(Command_CooldownAction), nameof(Command_CooldownAction.FireTurret));
-                MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Command_CooldownAction), nameof(Command_CooldownAction.GizmoOnGUI)),
+                // 1.7 Vehicle Framework moved turret.SetTarget(Invalid) from GizmoOnGUI into HaltTurret() (29 Nov 2026).
+                var haltTurretMethod = AccessTools.DeclaredMethod(typeof(Command_CooldownAction), "HaltTurret")
+                    ?? AccessTools.DeclaredMethod(typeof(Command_CooldownAction), nameof(Command_CooldownAction.GizmoOnGUI));
+                MpCompat.harmony.Patch(haltTurretMethod,
                     transpiler: new HarmonyMethod(typeof(VehicleFramework), nameof(ReplaceSetTargetCall)));
 
                 // Targetable turrets
-                method = MpMethodUtil.GetLambda(typeof(Command_TargeterCooldownAction), nameof(Command_TargeterCooldownAction.FireTurret), lambdaOrdinal: 0);
-                MP.RegisterSyncDelegate(typeof(Command_TargeterCooldownAction), method.DeclaringType!.Name, method.Name);
-                MpCompat.harmony.Patch(method, prefix: new HarmonyMethod(typeof(VehicleFramework), nameof(PreSetTurretTarget)));
+                // 1.7 Vehicle Framework replaced the FireTurret lambda with a named private method CommitTarget(LocalTargetInfo).
+                var commitTarget = AccessTools.DeclaredMethod(typeof(Command_TargeterCooldownAction), "CommitTarget");
+                if (commitTarget != null)
+                {
+                    MP.RegisterSyncMethod(commitTarget);
+                    MpCompat.harmony.Patch(commitTarget, prefix: new HarmonyMethod(typeof(VehicleFramework), nameof(PreSetTurretTarget)));
+                }
+                else
+                {
+                    method = MpMethodUtil.GetLambda(typeof(Command_TargeterCooldownAction), nameof(Command_TargeterCooldownAction.FireTurret), lambdaOrdinal: 0);
+                    MP.RegisterSyncDelegate(typeof(Command_TargeterCooldownAction), method.DeclaringType!.Name, method.Name);
+                    MpCompat.harmony.Patch(method, prefix: new HarmonyMethod(typeof(VehicleFramework), nameof(PreSetTurretTarget)));
+                }
 
                 // Called from Vehicles.TurretTargeter:BeginTargeting
                 PatchingUtilities.PatchCancelInInterface(AccessTools.DeclaredMethod(typeof(VehicleTurret), nameof(VehicleTurret.StartTicking)));

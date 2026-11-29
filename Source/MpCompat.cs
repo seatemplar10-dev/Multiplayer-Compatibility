@@ -13,6 +13,20 @@ namespace Multiplayer.Compat
     {
         public static readonly Harmony harmony = new Harmony("rimworld.multiplayer.compat");
 
+        // Shared cache so two compat modules watching the same (Type, fieldName) (e.g. Pawn_PlayerSettings.selfTend
+        // in UI Rethemed Colonist Card + VRE Android) reuse one ISyncField instead of throwing duplicate key in MP.
+        private static readonly Dictionary<(Type, string), ISyncField> RegisteredSyncFields = new Dictionary<(Type, string), ISyncField>();
+
+        public static ISyncField GetOrRegisterSyncField(Type type, string fieldName)
+        {
+            var key = (type, fieldName);
+            if (RegisteredSyncFields.TryGetValue(key, out var existing))
+                return existing;
+            var field = MP.RegisterSyncField(type, fieldName);
+            RegisteredSyncFields[key] = field;
+            return field;
+        }
+
         public MpCompat(ModContentPack content) : base(content)
         {
             DebugActions.content = content;

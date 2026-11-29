@@ -59,7 +59,7 @@ namespace Multiplayer.Compat
         {
             var t = AccessTools.TypeByName("UIRethemed.ColonistCard.CareButtons");
             if (t == null) { Log.Error(FullCustB2.LogB2 + "colonistcard: CareButtons not found"); return; }
-            selfTendField = MP.RegisterSyncField(typeof(Pawn_PlayerSettings), "selfTend");
+            selfTendField = MpCompat.GetOrRegisterSyncField(typeof(Pawn_PlayerSettings), nameof(Pawn_PlayerSettings.selfTend));
             FullCustB2.Patch(AccessTools.Method(t, "SelfTend"), nameof(PreSelfTend), nameof(Post), typeof(FullCuColonistCard), "colonistcard SelfTend");
             FullCustB2.Patch(AccessTools.Method(t, "MedicineOptions"), null, nameof(PostMedicineOptions), typeof(FullCuColonistCard), "colonistcard MedicineOptions");
             MP.RegisterSyncMethod(typeof(FullCuColonistCard), nameof(SetMedCare));

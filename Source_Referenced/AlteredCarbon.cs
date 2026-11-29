@@ -54,8 +54,14 @@ namespace Multiplayer.Compat
 
 
             //Building_NeuralConnector
-            MpCompat.RegisterLambdaMethod(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetGizmos), 3, 4, 11);
-            MpCompat.RegisterLambdaDelegate(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetGizmos), 6, 10);
+            // Verified against 1.6 AlteredCarbon.dll IL (29 Nov 2026): GetGizmos ordinals 3/4/5 = RegisterStack/CreateSkilltrainer/CreatePsytrainer
+            // (on Building_NeuralConnector); 6 is UI menu opener (not a nested closure); 10 = SelectPawn (nested <>c__DisplayClass62_0);
+            // 0/12 = DEV gizmos (on Building_NeuralConnector). Cancel gizmo + confirmation dialog call EjectContents;
+            // ShowConfirmationDialog confirm buttons (ordinals 1, 3) call SelectPawn.
+            MpCompat.RegisterLambdaMethod(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetGizmos), 3, 4, 5);
+            MpCompat.RegisterLambdaDelegate(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetGizmos), 10);
+            MpCompat.RegisterLambdaDelegate(typeof(Building_NeuralConnector), "ShowConfirmationDialog", 1, 3);
+            MP.RegisterSyncMethod(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.EjectContents));
             MpCompat.RegisterLambdaMethod(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetGizmos), 0, 12).SetDebugOnly();
             MpCompat.RegisterLambdaDelegate(typeof(Building_NeuralConnector), nameof(Building_NeuralConnector.GetFloatMenuOptions), 0);
 

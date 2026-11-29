@@ -156,7 +156,7 @@ namespace Multiplayer.Compat
                 // Since MP WatchBegin prefix runs after VRE-A patch, it won't catch self tend changes,
                 // so we have to watch it in here (as well as the mod specific field).
                 // And as opposed to MP, we don't need to watch medCare field as androids don't use medicine.
-                syncSelfTend = MP.RegisterSyncField(typeof(Pawn_PlayerSettings), nameof(Pawn_PlayerSettings.selfTend));
+                syncSelfTend = MpCompat.GetOrRegisterSyncField(typeof(Pawn_PlayerSettings), nameof(Pawn_PlayerSettings.selfTend));
                 syncAutoRepair = MP.RegisterSyncField(AccessTools.DeclaredField("VREAndroids.Gene_SyntheticBody:autoRepair"));
 
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod("VREAndroids.HealthCardUtility_DrawOverviewTab_Patch:DrawOverviewTabAndroid"),
