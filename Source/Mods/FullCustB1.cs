@@ -8,6 +8,23 @@ using Verse;
 
 namespace Multiplayer.Compat
 {
+    /// <summary>VPE - Deadlife: Deadlife_RemoveSgamblerFaction deletes AlliedShamblers directly from allFactions on every Game.LoadGame, leaving 99 dangling Faction references and mutating allFactions on MP join-point loads.</summary>
+    [MpCompatFor("VPE.Deadlife.Sentinel")]
+    internal class FullCustB1VpeDeadlife
+    {
+        public FullCustB1VpeDeadlife(ModContentPack mod)
+        {
+            var m = AccessTools.Method("VPE_Deadlife.Deadlife_RemoveSgamblerFaction:Postfix");
+            if (m != null)
+            {
+                MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(FullCustB1VpeDeadlife), nameof(SkipInMp)));
+                Log.Message("[MPCompat - FULL1127 B1] VPE.Deadlife.Sentinel: skipped Deadlife_RemoveSgamblerFaction on MP Game.LoadGame");
+            }
+        }
+
+        private static bool SkipInMp() => !MP.IsInMultiplayer;
+    }
+
     /// <summary>Medieval Overhaul: fuel and stew pot ITabs use cloned thing filter UIs, so MP never sets the filter context.</summary>
     [MpCompatFor("dankpyon.medieval.overhaul")]
     internal class FullCustB1MedievalOverhaul

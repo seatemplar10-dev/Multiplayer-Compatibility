@@ -650,8 +650,8 @@ namespace Multiplayer.Compat
                 // Special sync for vehicle pawn and some of its comps in case it's currently held by flying vehicle
                 MP.RegisterSyncWorker<VehiclePawn>(SyncVehiclePawn, isImplicit: true);
                 MP.RegisterSyncWorker<CompFueledTravel>(SyncFueledTravelComp);
-                // ITabs
-                MP.RegisterSyncWorker<object>(NoSync, typeof(ITab_Vehicle_Cargo), shouldConstruct: true);
+                // ITabs (ITab_Vehicle_Cargo inherits ITab_Airdrop_Container; implicit covers both InterfaceDrop/InterfaceDropAll)
+                MP.RegisterSyncWorker<object>(NoSync, typeof(ITab_Airdrop_Container), isImplicit: true, shouldConstruct: true);
                 // Turret
                 MP.RegisterSyncWorker<Command_Turret>(SyncCommandTurret, typeof(Command_Turret), true, true);
                 // Vehicle pawn elements
