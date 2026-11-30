@@ -33,6 +33,7 @@ namespace Multiplayer.Compat
             LabOff.Touch();
             AuditHarmonyDedup.InstallEarly(harmony);
             AuditLiveCoopHotfix.InstallEarly(harmony);
+            AuditPackFixes.InstallEarly(harmony);
 
             if (!MP.enabled) {
                 Log.Warning("MPCompat :: Multiplayer is disabled.");
