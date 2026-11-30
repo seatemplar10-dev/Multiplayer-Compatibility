@@ -1,0 +1,310 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using HarmonyLib;
+using Multiplayer.API;
+using RimWorld;
+using Verse;
+using Verse.AI;
+
+namespace Multiplayer.Compat
+{
+    // -------------------------------------------------------------------------
+    // MP compatibility guards for the 3 integrated performance mods:
+    //   1. Arkymn.SlowerPawnTickRate (3524116050)
+    //   2. Arkymn.PerformanceEsmolas (3676343434)
+    //   3. Taranchuk.PerformanceOptimizer (2664723367) — 1.7 Waylith hardening
+    //      on top of existing Source/Mods/PerformanceOptimizer.cs
+    // -------------------------------------------------------------------------
+
+    // 1. Slower Pawn Tick Rate (Arkymn.SlowerPawnTickRate)
+    // JobDriver_Mine_DoDamage_Patch.Prefix compares actor.Faction != Faction.OfPlayer
+    // (multifaction desync when another player faction has MiningSpeed < 0.6).
+    // Replace with deterministic multifaction-safe actor.Faction == null || !actor.Faction.IsPlayer.
+    [MpCompatFor("Arkymn.SlowerPawnTickRate")]
+    public class AuditSlowerPawnTickRate
+    {
+        private static FieldInfo fIsRecursion;
+        private static FieldInfo fTicksToPickHit;
+        private static MethodInfo mDoDamage;
+
+        public AuditSlowerPawnTickRate(ModContentPack mod)
+        {
+            try
+            {
+                var tHelper = AccessTools.TypeByName("SlowerPawnTickRate.MinePatchHelper");
+                var tPatch = AccessTools.TypeByName("SlowerPawnTickRate.JobDriver_Mine_DoDamage_Patch");
+                if (tHelper == null || tPatch == null)
+                    return;
+
+                fIsRecursion = AccessTools.Field(tHelper, "IsRecursion");
+                fTicksToPickHit = AccessTools.Field(typeof(JobDriver_Mine), "ticksToPickHit");
+                mDoDamage = AccessTools.Method(typeof(JobDriver_Mine), "DoDamage");
+
+                var mOrigPrefix = AccessTools.DeclaredMethod(tPatch, "Prefix");
+                if (mOrigPrefix != null && fIsRecursion != null && fTicksToPickHit != null && mDoDamage != null)
+                {
+                    MpCompat.harmony.Patch(mOrigPrefix,
+                        prefix: new HarmonyMethod(typeof(AuditSlowerPawnTickRate), nameof(PreMineDoDamagePatch)));
+                    Log.Message("[MPCompat - PerfMods] SlowerPawnTickRate: multifaction JobDriver_Mine guard active");
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - PerfMods] SlowerPawnTickRate guard failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        private static bool PreMineDoDamagePatch(
+            JobDriver_Mine __0, Thing __1, Toil __2, Pawn __3, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            if ((bool)fIsRecursion.GetValue(null))
+            {
+                __result = true;
+                return false;
+            }
+
+            int ticks = (int)fTicksToPickHit.GetValue(__0);
+            float miningSpeed = __3.GetStatValue(StatDefOf.MiningSpeed);
+            // Multifaction-safe: clamp only non-player pawns (never read per-PC Faction.OfPlayer)
+            if (miningSpeed < 0.6f && (__3.Faction == null || !__3.Faction.IsPlayer))
+                miningSpeed = 0.6f;
+
+            int ticksPerHit = (int)Math.Round(100f / miningSpeed);
+            if (ticksPerHit <= 0)
+                ticksPerHit = 100;
+
+            int extraHits = ticks < 0 ? (-ticks / ticksPerHit) : 0;
+            if (extraHits > 0)
+            {
+                fIsRecursion.SetValue(null, true);
+                try
+                {
+                    for (int i = 0; i < extraHits; i++)
+                    {
+                        if (__1.Destroyed)
+                            break;
+                        mDoDamage.Invoke(__0, new object[] { __1, __2, __3, __1.Position });
+                    }
+                }
+                finally
+                {
+                    fIsRecursion.SetValue(null, false);
+                }
+
+                fTicksToPickHit.SetValue(__0, ticks + extraHits * ticksPerHit);
+            }
+
+            __result = !__1.Destroyed;
+            return false;
+        }
+    }
+
+    // 2. Performance Esmolas (Arkymn.PerformanceEsmolas)
+    // (a) IdeoManagerPatch.Prefix used ((object)__instance).GetHashCode() % 250 (CLR per-process
+    //     identity hash -> instant MP desync!) and Faction.OfPlayer.ideos.Has(__instance)
+    //     (multifaction bug). Replace with deterministic __instance.id % 250 + all player factions.
+    // (b) MeditationFocusStrengthCache is a static ConditionalWeakTable<Pawn, Dictionary<int, ThingCache>>
+    //     keyed by TicksGame; bypass it outside MP simulation (UI frames) and clear on LoadGame/InitNewGame.
+    // (c) Force enablePlantSwayOptimization = false when Waylith Compat handles plant sway.
+    [MpCompatFor("Arkymn.PerformanceEsmolas")]
+    public class AuditPerformanceEsmolas
+    {
+        private static FieldInfo fSettings;
+        private static FieldInfo fEnableIdeoThrottle;
+        private static FieldInfo fMedCache;
+        private static MethodInfo mMedCacheClear;
+        private static Func<bool> tickingGetter;
+
+        public AuditPerformanceEsmolas(ModContentPack mod)
+        {
+            try
+            {
+                var tMod = AccessTools.TypeByName("PerformanceEsmolas.PerformanceEsmolasMod");
+                var tSettings = AccessTools.TypeByName("PerformanceEsmolas.PerformanceEsmolasSettings");
+                var tIdeoPatch = AccessTools.TypeByName("PerformanceEsmolas.IdeoManagerPatch");
+                var tMedCache = AccessTools.TypeByName("PerformanceEsmolas.MeditationFocusStrengthCache");
+
+                var tickingProp = AccessTools.Property(AccessTools.TypeByName("Multiplayer.Client.Multiplayer"), "Ticking")?.GetGetMethod(true);
+                if (tickingProp != null)
+                    tickingGetter = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), tickingProp);
+
+                int hooks = 0;
+
+                if (tMod != null && tSettings != null)
+                {
+                    fSettings = AccessTools.Field(tMod, "settings");
+                    fEnableIdeoThrottle = AccessTools.Field(tSettings, "enableIdeoManagerThrottle");
+
+                    // Disable PlantSway optimization if Waylith Compat already handles plant sway
+                    var fPlantSway = AccessTools.Field(tSettings, "enablePlantSwayOptimization");
+                    var settingsObj = fSettings?.GetValue(null);
+                    if (settingsObj != null && fPlantSway != null)
+                    {
+                        fPlantSway.SetValue(settingsObj, false);
+                    }
+                }
+
+                // (a) Deterministic IdeoManagerPatch replacement in MP
+                var mIdeoPrefix = tIdeoPatch != null ? AccessTools.DeclaredMethod(tIdeoPatch, "Prefix") : null;
+                if (mIdeoPrefix != null)
+                {
+                    MpCompat.harmony.Patch(mIdeoPrefix,
+                        prefix: new HarmonyMethod(typeof(AuditPerformanceEsmolas), nameof(PreIdeoManagerPatch)));
+                    hooks++;
+                }
+
+                // (b) MeditationFocusStrengthCache sim-only gate + load clear
+                if (tMedCache != null)
+                {
+                    fMedCache = AccessTools.Field(tMedCache, "cache");
+                    mMedCacheClear = fMedCache?.FieldType.GetMethod("Clear", Type.EmptyTypes);
+
+                    var mTryGet = AccessTools.DeclaredMethod(tMedCache, "TryGet");
+                    var mStore = AccessTools.DeclaredMethod(tMedCache, "Store");
+                    if (mTryGet != null)
+                    {
+                        MpCompat.harmony.Patch(mTryGet,
+                            prefix: new HarmonyMethod(typeof(AuditPerformanceEsmolas), nameof(PreMedCacheTryGet)));
+                        hooks++;
+                    }
+                    if (mStore != null)
+                    {
+                        MpCompat.harmony.Patch(mStore,
+                            prefix: new HarmonyMethod(typeof(AuditPerformanceEsmolas), nameof(PreMedCacheStore)));
+                        hooks++;
+                    }
+
+                    var mLoad = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.LoadGame));
+                    var mInit = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.InitNewGame));
+                    if (mLoad != null)
+                        MpCompat.harmony.Patch(mLoad, prefix: new HarmonyMethod(typeof(AuditPerformanceEsmolas), nameof(ClearMedCache)));
+                    if (mInit != null)
+                        MpCompat.harmony.Patch(mInit, prefix: new HarmonyMethod(typeof(AuditPerformanceEsmolas), nameof(ClearMedCache)));
+                }
+
+                Log.Message($"[MPCompat - PerfMods] PerformanceEsmolas: deterministic IdeoTick + sim-only MeditationCache guards active ({hooks} hooks)");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - PerfMods] PerformanceEsmolas guard failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        private static bool IsSimulation()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (MP.IsExecutingSyncCommand)
+                return true;
+            return tickingGetter != null ? tickingGetter() : !MP.InInterface;
+        }
+
+        private static bool PreIdeoManagerPatch(Ideo __0, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            var settingsObj = fSettings?.GetValue(null);
+            if (settingsObj != null && fEnableIdeoThrottle != null && !(bool)fEnableIdeoThrottle.GetValue(settingsObj))
+            {
+                __result = true;
+                return false;
+            }
+
+            if (__0 == null)
+            {
+                __result = true;
+                return false;
+            }
+
+            // Never throttle any player faction's ideology (multifaction-safe)
+            var factions = Find.FactionManager?.AllFactionsListForReading;
+            if (factions != null)
+            {
+                for (int i = 0; i < factions.Count; i++)
+                {
+                    var f = factions[i];
+                    if (f != null && f.IsPlayer && f.ideos != null && f.ideos.Has(__0))
+                    {
+                        __result = true;
+                        return false;
+                    }
+                }
+            }
+
+            // Deterministic saved Ideo.id instead of per-process CLR GetHashCode()
+            __result = ((__0.id & 0x7FFFFFFF) % 250) == (Find.TickManager.TicksGame % 250);
+            return false;
+        }
+
+        private static bool PreMedCacheTryGet(out float __2, ref bool __result)
+        {
+            __2 = 0f;
+            if (!IsSimulation())
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PreMedCacheStore()
+        {
+            return IsSimulation();
+        }
+
+        private static void ClearMedCache()
+        {
+            try
+            {
+                var table = fMedCache?.GetValue(null);
+                if (table != null && mMedCacheClear != null)
+                    mMedCacheClear.Invoke(table, null);
+            }
+            catch { }
+        }
+    }
+
+    // 3. Performance Optimizer (Taranchuk.PerformanceOptimizer) — Waylith 1.7 hardening
+    // Prevent FasterGetCompReplacement from scanning/transpiling Waylith, RLO, MPCompat,
+    // or Sea's custom DLLs at startup.
+    [MpCompatFor("Taranchuk.PerformanceOptimizer")]
+    public class AuditPerformanceOptimizer17
+    {
+        public AuditPerformanceOptimizer17(ModContentPack mod)
+        {
+            try
+            {
+                var tFast = AccessTools.TypeByName("PerformanceOptimizer.Optimization_FasterGetCompReplacement");
+                var fSkip = tFast != null ? AccessTools.Field(tFast, "assembliesToSkip") : null;
+                if (fSkip?.GetValue(null) is HashSet<string> skipSet)
+                {
+                    string[] extra =
+                    {
+                        "Waylith",
+                        "RimWorldWaylith",
+                        "SeaWaylithCompat",
+                        "RimWorldLoadingOptimizer",
+                        "Multiplayer_Compat",
+                        "SeaTweaks",
+                        "SeaAirOverWalls",
+                        "SeaMPLab",
+                        "SeaCabinDecor",
+                    };
+                    foreach (var s in extra)
+                        skipSet.Add(s);
+                    Log.Message($"[MPCompat - PerfMods] PerformanceOptimizer: added {extra.Length} Waylith/MP assemblies to FasterGetCompReplacement skip list");
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - PerfMods] PerformanceOptimizer 1.7 guard failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+    }
+}
