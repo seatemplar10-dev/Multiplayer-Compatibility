@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using HarmonyLib;
 using Multiplayer.API;
 using Verse;
@@ -40,7 +41,7 @@ namespace Multiplayer.Compat
                 ? new HarmonyMethod(typeof(DialogUtilities), nameof(PostDialogOpen_CloseSync_PauseLock))
                 : new HarmonyMethod(typeof(DialogUtilities), nameof(PostDialogOpen_CloseSync));
 
-            foreach (var ctor in AccessTools.GetDeclaredConstructors(type))
+            foreach (var ctor in AccessTools.GetDeclaredConstructors(type).Where(c => !c.IsStatic))
                 MpCompat.harmony.Patch(ctor, postfix: patch);
         }
 
@@ -63,7 +64,7 @@ namespace Multiplayer.Compat
             Log.Message($"Registering pause lock type: {type.FullName}");
 #endif
 
-            foreach (var ctor in AccessTools.GetDeclaredConstructors(type))
+            foreach (var ctor in AccessTools.GetDeclaredConstructors(type).Where(c => !c.IsStatic))
                 MpCompat.harmony.Patch(ctor, postfix: new HarmonyMethod(typeof(DialogUtilities), nameof(PostDialogOpen_PauseLock)));
         }
 
@@ -113,18 +114,21 @@ namespace Multiplayer.Compat
 
         public static void PostDialogOpen_CloseSync(Window __instance)
         {
+            if (__instance == null) return;
             if (MP.IsInMultiplayer)
                 OpenDialogsCloseSync.AddDistinct(__instance);
         }
 
         public static void PostDialogOpen_PauseLock(Window __instance)
         {
+            if (__instance == null) return;
             if (MP.IsInMultiplayer)
                 OpenPauseLockDialogs.AddDistinct(__instance);
         }
 
         public static void PostDialogOpen_CloseSync_PauseLock(Window __instance)
         {
+            if (__instance == null) return;
             if (MP.IsInMultiplayer)
             {
                 OpenDialogsCloseSync.AddDistinct(__instance);

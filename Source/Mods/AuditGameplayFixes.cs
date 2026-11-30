@@ -121,7 +121,7 @@ namespace Multiplayer.Compat
             return sess != null && sessionType.IsInstanceOfType(sess) ? sess : null;
         }
 
-        private static bool PreModTrySend(Dialog_FormCaravan __instance, ref bool __result)
+        private static bool PreModTrySend(Dialog_FormCaravan __0, ref bool __result)
         {
             if (!MP.IsInMultiplayer)
                 return true;
@@ -129,15 +129,15 @@ namespace Multiplayer.Compat
                 return true;
 
             // If we couldn't resolve MP's session internals, cleanly skip the mod's Prefix so vanilla synced TryFormAndSendCaravan runs.
-            if (!canSyncInstant || __instance == null || !proxyType.IsInstanceOfType(__instance))
+            if (!canSyncInstant || __0 == null || !proxyType.IsInstanceOfType(__0))
             {
                 __result = true;
                 return false;
             }
 
             // Reforming a caravan is already instant and handles map removal via TryReformCaravan.
-            int sessionId = (int)proxySessionIdField.GetValue(__instance);
-            var localSession = FindSession(__instance.map, sessionId);
+            int sessionId = (int)proxySessionIdField.GetValue(__0);
+            var localSession = FindSession(__0.map, sessionId);
             if (localSession == null || (bool)sessionReformField.GetValue(localSession))
             {
                 __result = true;
@@ -145,14 +145,14 @@ namespace Multiplayer.Compat
             }
 
             // Hostile threats active: fall back to vanilla synced TryFormAndSendCaravan.
-            if (GenHostility.AnyHostileActiveThreatToPlayer(__instance.map, false, false))
+            if (GenHostility.AnyHostileActiveThreatToPlayer(__0.map, false, false))
             {
                 __result = true;
                 return false;
             }
 
             // Send non-debug synced command; do NOT close the window locally until session.Remove() closes the proxy on all PCs.
-            SyncInstantForm(__instance.map, sessionId);
+            SyncInstantForm(__0.map, sessionId);
             __result = false;
             return false;
         }

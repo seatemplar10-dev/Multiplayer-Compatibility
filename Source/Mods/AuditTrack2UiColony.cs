@@ -37,6 +37,7 @@ namespace Multiplayer.Compat
             string transpiler = null,
             string finalizer = null,
             int prefixPriority = Priority.Normal,
+            string[] prefixBefore = null,
             string label = null)
         {
             if (target == null)
@@ -46,7 +47,7 @@ namespace Multiplayer.Compat
             }
             try
             {
-                HarmonyMethod pre = prefix == null ? null : new HarmonyMethod(owner, prefix) { priority = prefixPriority };
+                HarmonyMethod pre = prefix == null ? null : new HarmonyMethod(owner, prefix) { priority = prefixPriority, before = prefixBefore };
                 HarmonyMethod post = postfix == null ? null : new HarmonyMethod(owner, postfix);
                 HarmonyMethod trans = transpiler == null ? null : new HarmonyMethod(owner, transpiler);
                 HarmonyMethod fin = finalizer == null ? null : new HarmonyMethod(owner, finalizer);
@@ -1612,6 +1613,7 @@ namespace Multiplayer.Compat
 
                 AuditTrack2UiColUtil.Patch(AccessTools.Method(desType, "DesignateSingleCell", new[] { typeof(IntVec3) }),
                     typeof(AuditTextTool), prefix: nameof(PreDesignateSingleCell), prefixPriority: Priority.First,
+                    prefixBefore: new[] { "multiplayer" },
                     label: "TextTool DesignateSingleCell");
 
                 var drawActive = AccessTools.Method(mapTextType, "DrawActiveState");

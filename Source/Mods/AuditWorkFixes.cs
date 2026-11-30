@@ -31,6 +31,7 @@ namespace Multiplayer.Compat
             string postfix = null,
             string finalizer = null,
             int prefixPriority = Priority.Normal,
+            string[] prefixBefore = null,
             string label = null)
         {
             if (target == null)
@@ -40,7 +41,7 @@ namespace Multiplayer.Compat
             }
             try
             {
-                HarmonyMethod pre = prefix == null ? null : new HarmonyMethod(owner, prefix) { priority = prefixPriority };
+                HarmonyMethod pre = prefix == null ? null : new HarmonyMethod(owner, prefix) { priority = prefixPriority, before = prefixBefore };
                 HarmonyMethod post = postfix == null ? null : new HarmonyMethod(owner, postfix);
                 HarmonyMethod fin = finalizer == null ? null : new HarmonyMethod(owner, finalizer);
                 MpCompat.harmony.Patch(target, prefix: pre, postfix: post, finalizer: fin);
@@ -1484,6 +1485,7 @@ namespace Multiplayer.Compat
                     designatorResetJobM = AccessTools.Method(desHaulT, "ResetJob", Type.EmptyTypes);
                     AuditWorkUtil.Patch(AccessTools.Method(desHaulT, "DesignateSingleCell", new[] { typeof(IntVec3) }), me,
                         prefix: nameof(PreDesignateHaulExplicitlyCell), prefixPriority: Priority.First,
+                        prefixBefore: new[] { "multiplayer" },
                         label: "haulexplicitly Designator_HaulExplicitly.DesignateSingleCell");
                 }
 

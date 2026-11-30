@@ -80,10 +80,10 @@ namespace Multiplayer.Compat
 
         // alliesarehelpful: build the caches from the pawn's own map, on absolute buckets
         static FieldInfo mapIndexField;
-        public static void TendPre(Pawn __instance, out int __state)
+        public static void TendPre(Pawn __0, out int __state)
         {
             __state = -2;
-            var map = __instance?.Map;
+            var map = __0?.Map;
             if (map == null || Current.Game == null) return;
             long token = map.uniqueID + 1;
             Align("tend", "PawnTendAndRescuePatch:_lastCacheUpdateTick", 1100, Tick, token);

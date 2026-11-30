@@ -22,6 +22,10 @@ namespace Multiplayer.Compat
         /// <summary>Lowest loadID player faction that is not the MP spectator; null outside multiplayer or when none.</summary>
         public static Faction LowestRealPlayerIfSpectator(Faction f) => IsSpectator(f) ? LowestRealPlayer() : f;
 
+        /// <summary>True in MP when multiple player factions exist OR Faction.OfPlayer is currently the MP spectator.</summary>
+        public static bool NeedsRealPlayerOverride()
+            => MP.IsInMultiplayer && (RightPlayerFaction.PlayerFactionCount() >= 2 || IsSpectator(Faction.OfPlayer));
+
         static Faction Spectator()
         {
             try { return Traverse.CreateWithType("Multiplayer.Client.Multiplayer").Property("WorldComp").Field("spectatorFaction").GetValue<Faction>(); } catch { return null; }
@@ -260,14 +264,15 @@ namespace Multiplayer.Compat
 
         static bool PendingOpensPrefix(object __instance)
         {
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return true;
+            if (!FullCust3.NeedsRealPlayerOverride()) return true;
             var pending = (IList)pendingOpensF.GetValue(__instance);
             for (int i = pending.Count - 1; i >= 0; i--)
             {
                 var lord = (Lord)pending[i];
                 pending.RemoveAt(i);
                 if (lord == null || lord.Map == null || lord.ownedPawns.Count == 0 || lord.faction == null || lord.faction.IsPlayer) continue;
-                var player = PlayerFactionForTick.ForMap(lord.Map);
+                var player = FullCust3.LowestRealPlayerIfSpectator(PlayerFactionForTick.ForMap(lord.Map)) ?? Faction.OfPlayer;
+                if (FullCust3.IsSpectator(player)) continue;
                 if (lord.faction.HostileTo(player) || lord.LordJob?.GetType().Name == "LordJob_TollVisit") continue;
                 var booth = (Building)boothForM.Invoke(null, new object[] { lord });
                 if (booth == null) continue;
@@ -322,7 +327,7 @@ namespace Multiplayer.Compat
             foreach (var p in map.mapPawns.AllPawnsSpawned)
             {
                 var f = p?.Faction;
-                if (f == null || !f.IsPlayer || f.def == null || !f.def.isPlayer) continue;
+                if (f == null || !f.IsPlayer || f.def == null || !f.def.isPlayer || FullCust3.IsSpectator(f)) continue;
                 if (best == null || f.loadID < best.loadID) best = f;
             }
             return best;
@@ -331,9 +336,9 @@ namespace Multiplayer.Compat
         static void Pre(Map map, out bool __state)
         {
             __state = false;
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return;
-            var f = VisitorFaction(map) ?? FullCust10.TileOwner(map);
-            if (f == null || f == Faction.OfPlayer) return;
+            if (!FullCust3.NeedsRealPlayerOverride()) return;
+            var f = VisitorFaction(map) ?? FullCust10.TileOwner(map) ?? FullCust3.LowestRealPlayerIfSpectator(Faction.OfPlayer);
+            if (f == null || f == Faction.OfPlayer || FullCust3.IsSpectator(f)) return;
             FullCust3.Push(map, f);
             __state = true;
         }
@@ -412,7 +417,7 @@ namespace Multiplayer.Compat
                 foreach (var c in Find.WorldObjects.Caravans)
                 {
                     var f = c.Faction;
-                    if (f == null || !f.IsPlayer || !f.def.isPlayer) continue;
+                    if (f == null || !f.IsPlayer || !f.def.isPlayer || FullCust3.IsSpectator(f)) continue;
                     if (best == null || f.loadID < best.loadID) best = f;
                 }
             }
@@ -422,12 +427,12 @@ namespace Multiplayer.Compat
         static void PreDef(object[] __args, out bool __state)
         {
             __state = false;
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return;
+            if (!FullCust3.NeedsRealPlayerOverride()) return;
             object def = null;
             foreach (var a in __args) if (a != null && a.GetType() == worldTileF.DeclaringType) { def = a; break; }
             if (def == null) return;
             var f = OwnerOf(def);
-            if (f == null || f == Faction.OfPlayer) return;
+            if (f == null || f == Faction.OfPlayer || FullCust3.IsSpectator(f)) return;
             FullCust3.Push(null, f);
             __state = true;
         }
@@ -435,9 +440,12 @@ namespace Multiplayer.Compat
         static void PreOffer(object r, out bool __state)
         {
             __state = false;
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return;
-            var f = RightPlayerFaction.Resolve((leaderF.GetValue(r) as Pawn)?.Faction);
-            if (f == null || f == Faction.OfPlayer) return;
+            if (!FullCust3.NeedsRealPlayerOverride()) return;
+            var leaderFac = (leaderF.GetValue(r) as Pawn)?.Faction;
+            var f = leaderFac != null && leaderFac.IsPlayer && !FullCust3.IsSpectator(leaderFac)
+                ? leaderFac
+                : FullCust3.LowestRealPlayerIfSpectator(Faction.OfPlayer);
+            if (f == null || f == Faction.OfPlayer || FullCust3.IsSpectator(f)) return;
             FullCust3.Push(null, f);
             __state = true;
         }
@@ -544,15 +552,15 @@ namespace Multiplayer.Compat
         static Faction SessionOwner(object session)
         {
             var f = (sCaravan.GetValue(session) as Caravan)?.Faction;
-            return f != null && f.IsPlayer ? f : null;
+            return f != null && f.IsPlayer && !FullCust3.IsSpectator(f) ? f : null;
         }
 
         static void PushPre(object session, out bool __state)
         {
             __state = false;
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return;
-            var f = SessionOwner(session);
-            if (f == null || f == Faction.OfPlayer) return;
+            if (!FullCust3.NeedsRealPlayerOverride()) return;
+            var f = SessionOwner(session) ?? FullCust3.LowestRealPlayerIfSpectator(Faction.OfPlayer);
+            if (f == null || f == Faction.OfPlayer || FullCust3.IsSpectator(f)) return;
             FullCust3.Push(null, f);
             __state = true;
         }
@@ -625,7 +633,7 @@ namespace Multiplayer.Compat
         public static Faction TechFaction()
         {
             var f = Faction.OfPlayer;
-            if (!MP.IsInMultiplayer || RightPlayerFaction.PlayerFactionCount() < 2) return f;
+            if (!FullCust3.NeedsRealPlayerOverride()) return f;
             return FullCust3.LowestRealPlayerIfSpectator(f) ?? f;
         }
 

@@ -88,7 +88,7 @@ namespace Multiplayer.Compat
 
             MP.RegisterSyncMethod(typeof(MultiReinstallFull1127), nameof(SyncedPlace));
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(type, "DesignateSingleCell"),
-                prefix: new HarmonyMethod(typeof(MultiReinstallFull1127), nameof(PreDesignateSingleCell)) { priority = Priority.First });
+                prefix: new HarmonyMethod(typeof(MultiReinstallFull1127), nameof(PreDesignateSingleCell)) { priority = Priority.First, before = new[] { "multiplayer" } });
             Log.Message("[MPCompat - FULL1127 L1] Multi-Reinstall: DesignateSingleCell placement synced");
         }
 

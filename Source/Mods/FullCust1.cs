@@ -136,7 +136,7 @@ namespace Multiplayer.Compat
             mSelectShape = AccessTools.DeclaredMethod(shapeDes, "SelectShape");
             var dmc = AccessTools.DeclaredMethod(shapeDes, "DesignateMultiCell");
             MpCompat.harmony.Patch(dmc,
-                prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(Prefix)),
+                prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(Prefix)) { priority = Priority.First, before = new[] { "multiplayer" } },
                 transpiler: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(Transpile)));
             MP.RegisterSyncMethod(typeof(PlanningExtendedCust1), nameof(Replay));
             Log.Message("[MPCompat - FULL1127 CU] Planning Extended: designate cells + state synced registered (mouse reads x" + replaced + ")");
@@ -161,7 +161,7 @@ namespace Multiplayer.Compat
 
         private static bool Prefix(Designator __instance, IEnumerable<IntVec3> cells)
         {
-            if (!MP.IsInMultiplayer || replaying) return true;
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || replaying) return true;
             var shape = fShape.GetValue(__instance);
             var shapeId = (int)shapeBase.GetProperty("Shape").GetValue(shape);
             var variantObj = shapeBase.GetProperty("SelectedShapeVariant").GetValue(shape);

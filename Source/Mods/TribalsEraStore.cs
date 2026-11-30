@@ -501,7 +501,9 @@ namespace Multiplayer.Compat
                         Log.Warning(logPrefix + "row 523: MultiplayerGameComp.multifaction not found, one era per game as before");
                 }
                 if (multifactionField == null || gameCompGetter == null) return false;
-                var on = (bool)multifactionField.GetValue(gameCompGetter());
+                var gc = gameCompGetter();
+                if (gc == null) return false;
+                var on = (bool)multifactionField.GetValue(gc);
                 // 27 Nov: one line each time the value changes, so Player.log shows whether the era store really runs (the start lines print either way)
                 if ((on ? 1 : 0) != activeLogged)
                 {

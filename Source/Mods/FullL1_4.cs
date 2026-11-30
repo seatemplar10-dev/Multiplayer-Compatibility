@@ -47,23 +47,51 @@ namespace Multiplayer.Compat
     {
         private static MethodInfo tryDiscover;
         private static MethodInfo tryShowNext;
+        private static MethodInfo isDiscoveredThing;
+        private static MethodInfo isDiscoveredFaction;
+        private static MethodInfo getDiscoveryThing;
+        private static MethodInfo shouldExcludeThing;
+        private static Type excludeExtType;
 
         public DiscoveriesFull1127(ModContentPack mod)
         {
             tryDiscover = AccessTools.Method("Discoveries.DiscoveryTracker:TryDiscover");
             tryShowNext = AccessTools.Method("Discoveries.DiscoveryQueue:TryShowNext");
             if (tryDiscover == null || tryShowNext == null) throw new Exception("Discoveries members not found");
+            isDiscoveredThing = AccessTools.Method("Discoveries.DiscoveryTracker:IsDiscovered", new[] { typeof(Thing) });
+            isDiscoveredFaction = AccessTools.Method("Discoveries.DiscoveryTracker:IsDiscovered", new[] { typeof(FactionDef) });
+            getDiscoveryThing = AccessTools.Method("Discoveries.DiscoveryTracker:GetDiscoveryThing", new[] { typeof(Thing) });
+            shouldExcludeThing = AccessTools.Method("Discoveries.DiscoveryTracker:ShouldExcludeThing", new[] { typeof(Thing) });
+            excludeExtType = AccessTools.TypeByName("Discoveries.ExcludeFromDiscoveries");
             MP.RegisterSyncMethod(typeof(DiscoveriesFull1127), nameof(SyncDiscover));
             MpCompat.harmony.Patch(AccessTools.Method("Discoveries.Selector_Select_Patch:Postfix"),
                 prefix: new HarmonyMethod(typeof(DiscoveriesFull1127), nameof(PreSelectPostfix)) { priority = Priority.First });
-            Log.Message("[MPCompat - FULL1127 L1] Discoveries: selection discovery synced");
+            Log.Message("[MPCompat - FULL1127 L1] Discoveries: selection discovery synced (already-discovered skip active)");
         }
 
-        private static bool PreSelectPostfix(Selector __instance, object obj)
+        private static bool PreSelectPostfix(object obj)
         {
             if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
-            if (obj is Thing thing && __instance.SingleSelectedThing == thing && thing.def != null)
+            if (obj is Thing thing && Find.Selector?.SingleSelectedThing == thing && thing.def != null)
+            {
+                var discoveryThing = getDiscoveryThing != null ? (Thing)getDiscoveryThing.Invoke(null, new object[] { thing }) : thing;
+                if (discoveryThing == null || discoveryThing.def == null) return false;
+
+                bool thingDone = isDiscoveredThing != null
+                    && ((bool)isDiscoveredThing.Invoke(null, new object[] { discoveryThing })
+                        || (shouldExcludeThing != null && (bool)shouldExcludeThing.Invoke(null, new object[] { discoveryThing })));
+
+                var faction = discoveryThing.Faction;
+                var factionDef = faction?.def;
+                bool factionDone = faction == null || factionDef == null || faction.IsPlayer
+                    || (isDiscoveredFaction != null && (bool)isDiscoveredFaction.Invoke(null, new object[] { factionDef }))
+                    || (excludeExtType != null && factionDef.modExtensions != null && factionDef.modExtensions.Any(e => excludeExtType.IsInstanceOfType(e)));
+
+                if (thingDone && factionDone)
+                    return false;
+
                 SyncDiscover(thing);
+            }
             return false;
         }
 
@@ -155,9 +183,10 @@ namespace Multiplayer.Compat
     public class NanameFloorsFull1127
     {
         private static object ui;
-        private static FieldInfo maskField, rotField, masksField;
+        private static FieldInfo uiField, maskField, rotField, masksField, entDefField;
         private static string pendingMask;
         private static int pendingRot;
+        [ThreadStatic] private static int multiCellDepth;
 
         public NanameFloorsFull1127(ModContentPack mod)
         {
@@ -167,25 +196,38 @@ namespace Multiplayer.Compat
             maskField = AccessTools.Field(uiType, "selectedMask");
             rotField = AccessTools.Field(uiType, "rotation");
             masksField = AccessTools.Field(uiType, "terrainMasks");
-            if (uiField == null || maskField == null || rotField == null || masksField == null) throw new Exception("NanameFloors members not found");
+            entDefField = AccessTools.Field(typeof(Designator_Build), "entDef");
+            if (uiField == null || maskField == null || rotField == null || masksField == null || entDefField == null)
+                throw new Exception("NanameFloors members not found");
             MP.RegisterSyncMethod(typeof(NanameFloorsFull1127), nameof(SyncPending));
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Designator_Build), "DesignateSingleCell"),
                 prefix: new HarmonyMethod(typeof(NanameFloorsFull1127), nameof(PreDesignate)) { priority = Priority.First, before = new[] { "multiplayer" } },
                 finalizer: new HarmonyMethod(typeof(NanameFloorsFull1127), nameof(PostDesignate)) { priority = Priority.Last });
-            Log.Message("[MPCompat - FULL1127 L1] Naname Floors: mask and rotation synced with the designator");
+            MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Designator), nameof(Designator.DesignateMultiCell)),
+                prefix: new HarmonyMethod(typeof(NanameFloorsFull1127), nameof(PreDesignateMulti)) { priority = Priority.First, before = new[] { "multiplayer" } },
+                finalizer: new HarmonyMethod(typeof(NanameFloorsFull1127), nameof(PostDesignateMulti)) { priority = Priority.Last });
+            // Live co-op fix (30 Nov): Multiplayer's priority-801 DesignateSingleCell prefix returns false on the issuing PC,
+            // skipping NanameFloors's Prefix (leaving __state == null). NanameFloors's Postfix still ran and executed
+            // ___entDef = __state, wiping Designator_Build.entDef to null and trapping OnGUI in an infinite UpdateIcon NRE loop.
+            var nanamePostfix = AccessTools.Method("NanameFloors.Patch_Designator_Build_DesignateSingleCell:Postfix");
+            if (nanamePostfix != null)
+                MpCompat.harmony.Patch(nanamePostfix,
+                    prefix: new HarmonyMethod(typeof(NanameFloorsFull1127), nameof(GuardNanamePostfix)));
+            Log.Message("[MPCompat - FULL1127 L1] Naname Floors: mask and rotation synced with single and multi-cell designators");
         }
 
-        private static FieldInfo uiField;
+        // Positional __1 = NanameFloors Postfix's `BuildableDef __state` parameter (cannot name it __state in Harmony).
+        private static bool GuardNanamePostfix(BuildableDef __1) => __1 != null;
 
-        private struct Saved { public bool active; public object mask; public Rot4 rot; }
+        private struct Saved { public bool active; public bool enteredMulti; public object mask; public Rot4 rot; }
 
-        private static void PreDesignate(Designator_Build __instance, out Saved __state)
+        private static void BeginDesignate(Designator_Build instance, bool skipSyncPending, out Saved state)
         {
-            __state = default;
+            state = default;
             if (!MP.IsInMultiplayer) return;
             ui = uiField.GetValue(null);
             if (ui == null) return;
-            __state = new Saved { active = true, mask = maskField.GetValue(ui), rot = (Rot4)rotField.GetValue(ui) };
+            state = new Saved { active = true, mask = maskField.GetValue(ui), rot = (Rot4)rotField.GetValue(ui) };
             if (MP.IsExecutingSyncCommand)
             {
                 // every PC: the issuer's choice, not the local UI
@@ -196,23 +238,51 @@ namespace Multiplayer.Compat
             else
             {
                 // issuing PC, before the command is sent
-                var mask = __state.mask as Texture2D;
-                if (mask != null && AccessTools.Field(typeof(Designator_Build), "entDef").GetValue(__instance) is TerrainDef)
-                    SyncPending(mask.name, __state.rot.AsInt);
+                if (!skipSyncPending)
+                {
+                    var mask = state.mask as Texture2D;
+                    if (mask != null && entDefField.GetValue(instance) is TerrainDef)
+                        SyncPending(mask.name, state.rot.AsInt);
+                }
                 maskField.SetValue(ui, null); // MP serialises the plain terrain def
             }
         }
 
-        private static Exception PostDesignate(Saved __state, Exception __exception)
+        private static Exception EndDesignate(Saved state, Exception exception)
         {
+            if (state.enteredMulti && multiCellDepth > 0)
+                multiCellDepth--;
+            if (state.active)
+            {
+                maskField.SetValue(ui, state.mask);
+                rotField.SetValue(ui, state.rot);
+                if (MP.IsExecutingSyncCommand && multiCellDepth == 0)
+                    pendingMask = null;
+            }
+            return exception;
+        }
+
+        private static void PreDesignate(Designator_Build __instance, out Saved __state)
+            => BeginDesignate(__instance, skipSyncPending: multiCellDepth > 0, out __state);
+
+        private static Exception PostDesignate(Saved __state, Exception __exception)
+            => EndDesignate(__state, __exception);
+
+        private static void PreDesignateMulti(Designator __instance, IEnumerable<IntVec3> __0, out Saved __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || !(__instance is Designator_Build buildDes)) return;
+            if (!MP.IsExecutingSyncCommand && (__0 == null || (__0 is ICollection<IntVec3> col && col.Count == 0))) return;
+            BeginDesignate(buildDes, skipSyncPending: multiCellDepth > 0, out __state);
             if (__state.active)
             {
-                maskField.SetValue(ui, __state.mask);
-                rotField.SetValue(ui, __state.rot);
-                if (MP.IsExecutingSyncCommand) pendingMask = null;
+                __state.enteredMulti = true;
+                multiCellDepth++;
             }
-            return __exception;
         }
+
+        private static Exception PostDesignateMulti(Saved __state, Exception __exception)
+            => EndDesignate(__state, __exception);
 
         [SyncMethod]
         private static void SyncPending(string maskName, int rot)

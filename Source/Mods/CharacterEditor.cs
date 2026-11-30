@@ -91,6 +91,9 @@ namespace Multiplayer.Compat
 
         public CharacterEditor(ModContentPack mod)
         {
+            var editorType = AccessTools.TypeByName("CharacterEditor.CEditor");
+            PatchTraitTooltip(editorType, typeof(CharacterEditor));
+
             if (LabOff.Row(193)) return;
             multifactionPageType = AccessTools.TypeByName("Multiplayer.Client.Factions.Page_ConfigureStartingPawns_Multifaction");
             if (multifactionPageType == null)
@@ -99,7 +102,6 @@ namespace Multiplayer.Compat
                 return;
             }
 
-            var editorType = AccessTools.TypeByName("CharacterEditor.CEditor");
             var gamePlus = AccessTools.DeclaredField(editorType, "bGamePlus");
             var loadPawn = AccessTools.DeclaredMethod("CharacterEditor.PresetPawn:LoadPawn");
             var addOrCreate = AccessTools.DeclaredMethod("CharacterEditor.PawnxTool:AddOrCreateNewPawn");
@@ -170,6 +172,8 @@ namespace Multiplayer.Compat
                 .Where(t => typeof(Window).IsAssignableFrom(t) && !t.IsAbstract && !t.ContainsGenericParameters)
                 .Select(t => AccessTools.Method(t, nameof(Window.DoWindowContents), new[] { typeof(UnityEngine.Rect) }))
                 .Where(m => m != null && m.DeclaringType != null && m.DeclaringType.Assembly == ceAssembly)
+                .Select(m => m.DeclaringType == m.ReflectedType ? m : AccessTools.DeclaredMethod(m.DeclaringType, m.Name, new[] { typeof(UnityEngine.Rect) }))
+                .Where(m => m != null)
                 .Distinct().ToList();
             foreach (var method in ceWindowContents)
             {
@@ -554,5 +558,41 @@ namespace Multiplayer.Compat
         private static bool PrePawnDestroy(Pawn __instance) => deletingPagePawn == null || __instance != deletingPagePawn;
 
         private static bool PreDiscardViaGC(Pawn p) => deletingPagePawn == null || p != deletingPagePawn;
+
+        private static void PatchTraitTooltip(Type editorType, Type self)
+        {
+            if (editorType == null) return;
+            apiGetter ??= AccessTools.PropertyGetter(editorType, "API");
+            selectedPawnGetter ??= AccessTools.PropertyGetter(editorType, "Pawn");
+            var blockBioType = AccessTools.Inner(AccessTools.Inner(editorType, "EditorUI"), "BlockBio");
+            var getTraitTooltip = blockBioType == null ? null : AccessTools.DeclaredMethod(blockBioType, "GetTraitTooltip", new[] { typeof(Trait) });
+            if (getTraitTooltip != null)
+                MpCompat.harmony.Patch(getTraitTooltip, prefix: new HarmonyMethod(self, nameof(PreGetTraitTooltip)));
+        }
+
+        private static bool PreGetTraitTooltip(Trait t, ref string __result)
+        {
+            if (t == null)
+            {
+                __result = "";
+                return false;
+            }
+
+            Pawn pawn = null;
+            var api = apiGetter?.Invoke(null, null);
+            if (api != null)
+                pawn = selectedPawnGetter?.Invoke(api, null) as Pawn;
+
+            try
+            {
+                __result = t.TipString(pawn) ?? "";
+            }
+            catch (Exception e)
+            {
+                Log.WarningOnce("[MPCompat - CharacterEditor] Trait.TipString threw for " + t?.def?.defName + ": " + e.Message, (t?.def?.shortHash ?? 0) ^ 0x5CE71);
+                __result = t?.CurrentData?.description ?? "";
+            }
+            return false;
+        }
     }
 }

@@ -460,15 +460,15 @@ namespace Multiplayer.Compat
                 SetCurrentWtl(__state.Value);
         }
 
-        private static bool PreWiTabFillTab(WITab_Planet __instance)
+        private static bool PreWiTabFillTab(WITab_Planet __0)
         {
             if (!MP.IsInMultiplayer)
                 return true;
 
-            if (Current.ProgramState != ProgramState.Playing)
+            if (Current.ProgramState != ProgramState.Playing || __0 == null)
                 return false;
 
-            var rect = new Rect(10f, __instance.size.y - 40f, 200f, 30f);
+            var rect = new Rect(10f, __0.size.y - 40f, 200f, 30f);
             string label = "WorldTechLevel.ChangeTechLevel".Translate().CapitalizeFirst();
             if (!Widgets.ButtonText(rect, label))
                 return false;

@@ -48,12 +48,13 @@ namespace Multiplayer.Compat
             return PlayerFactionForTick.ForMap(threatMapP?.GetValue(threat) as Map);
         }
 
-        /// <summary>Faction for a pawn-bound test (Visit Settlements lambda): the player faction visiting the pawn's map, else OfPlayer.</summary>
+        /// <summary>Faction for a pawn-bound test (Visit Settlements lambda): the player faction visiting the pawn's map, else lowest real player if Spectator, else OfPlayer.</summary>
         public static Faction ForPawnMap(Pawn p)
         {
             var f = Faction.OfPlayer;
-            if (!MP.IsInMultiplayer || p?.Map == null || RightPlayerFaction.PlayerFactionCount() < 2) return f;
-            return FullVisitRaidCu3.VisitorFaction(p.Map) ?? TileOwner(p.Map) ?? f;
+            if (!FullCust3.NeedsRealPlayerOverride()) return f;
+            var resolved = p?.Map != null ? (FullVisitRaidCu3.VisitorFaction(p.Map) ?? TileOwner(p.Map)) : null;
+            return resolved ?? FullCust3.LowestRealPlayerIfSpectator(f) ?? f;
         }
 
         /// <summary>Fallback owner of a visited map with no player pawn spawned: lowest-loadID real player caravan on its tile, else null.</summary>
@@ -65,7 +66,7 @@ namespace Multiplayer.Compat
             {
                 if (c.Tile != map.Tile) continue;
                 var f = c.Faction;
-                if (f == null || !f.IsPlayer || f.def == null || !f.def.isPlayer) continue;
+                if (f == null || !f.IsPlayer || f.def == null || !f.def.isPlayer || FullCust3.IsSpectator(f)) continue;
                 if (best == null || f.loadID < best.loadID) best = f;
             }
             return best;
@@ -76,7 +77,27 @@ namespace Multiplayer.Compat
     [MpCompatFor("mortstrudel.mortideology")]
     class FullMortLeader
     {
-        public FullMortLeader(ModContentPack mod) => FullCust10.PatchTech("MortsIdeologies.MI_WorldComponent_LeaderTracker:WorldComponentTick", "Morts Ideologies leader tracker");
+        public FullMortLeader(ModContentPack mod)
+        {
+            const string spec = "MortsIdeologies.MI_WorldComponent_LeaderTracker:WorldComponentTick";
+            FullCust10.PatchTech(spec, "Morts Ideologies leader tracker");
+            var m = AccessTools.Method(spec);
+            if (m != null)
+            {
+                MpCompat.harmony.Patch(m,
+                    prefix: new HarmonyMethod(typeof(FullMortLeader), nameof(PreWorldComponentTick)) { priority = Priority.First });
+                Log.Message(FullCust10.Log10 + "Morts Ideologies leader tracker: null/leaderless primary ideo guard registered");
+            }
+        }
+
+        private static bool PreWorldComponentTick()
+        {
+            var f = MP.IsInMultiplayer ? FullSemiRandomResearch.TechFaction() : Faction.OfPlayer;
+            var ideo = f?.ideos?.PrimaryIdeo;
+            if (ideo == null || !(ideo.GetPrecept(PreceptDefOf.IdeoRole_Leader) is Precept_Role))
+                return false;
+            return true;
+        }
     }
 
     /// <summary>Family Tree (rizryn.familytree): GameComponent_TechEraHistory.GameComponentTick reads the tech level of Faction.OfPlayer.def.</summary>
