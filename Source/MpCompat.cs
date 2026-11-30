@@ -31,6 +31,7 @@ namespace Multiplayer.Compat
         {
             DebugActions.content = content;
             LabOff.Touch();
+            AuditHarmonyDedup.InstallEarly(harmony);
 
             if (!MP.enabled) {
                 Log.Warning("MPCompat :: Multiplayer is disabled.");

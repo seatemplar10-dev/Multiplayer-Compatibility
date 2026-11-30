@@ -1196,4 +1196,120 @@ namespace Multiplayer.Compat
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 8. BackCompatibility.FactionManagerPostLoadInit MP join-point / resync guard
+    // On Game.LoadGame() (joiner load, resync, replay), vanilla Odyssey's
+    // BackCompatibility.FactionManagerPostLoadInit() spontaneously spawns
+    // TradersGuild + SpaceSettlement + Ideo + ~37 Things whenever the host
+    // world didn't have TradersGuild (e.g. WorldTechLevel capped-era world or
+    // quicktest), shifting UniqueIDsManager.nextThingID (+12..+37) and causing
+    // join/resync desyncs. In MP, the host's snapshot is canonical.
+    // -------------------------------------------------------------------------
+    [StaticConstructorOnStartup]
+    public static class AuditBackCompatFactionGuard
+    {
+        static AuditBackCompatFactionGuard()
+        {
+            try
+            {
+                var m = AccessTools.DeclaredMethod(typeof(BackCompatibility), nameof(BackCompatibility.FactionManagerPostLoadInit));
+                if (m != null)
+                {
+                    MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(AuditBackCompatFactionGuard), nameof(PreFactionPostLoad)));
+                    AuditGameplayUtil.Ok("BackCompatibility", "FactionManagerPostLoadInit guarded in MP (prevents join/resync phantom faction + ThingID shift)");
+                }
+            }
+            catch (Exception e)
+            {
+                AuditGameplayUtil.Fail("BackCompatibility", "FactionManagerPostLoadInit guard", e);
+            }
+        }
+
+        private static bool PreFactionPostLoad()
+        {
+            if (MP.IsInMultiplayer)
+                return false;
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. [Og] Immersive Filter (Og.Immersive.Filter, 3735827910)
+    // 1.6-only post-processing CommandBuffer shader throws NRE in Start() on
+    // 1.7 Waylith and then spams LateUpdate() with NRE every frame.
+    // Catch Start() failure and cleanly disable the Behaviour so it stops
+    // throwing per-frame error storms on windowed clients.
+    // -------------------------------------------------------------------------
+    [MpCompatFor("Og.Immersive.Filter")]
+    public class AuditImmersiveFilterGuard
+    {
+        private static FieldInfo fMatFull;
+        private static FieldInfo fFilterBuf;
+
+        public AuditImmersiveFilterGuard(ModContentPack mod)
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("Og_ImmersiveFilter.OgImmersiveFilter");
+                if (t == null) return;
+                fMatFull = AccessTools.Field(t, "material_full");
+                fFilterBuf = AccessTools.Field(t, "filterBuffer");
+                var mStart = AccessTools.DeclaredMethod(t, "Start");
+                var mLate = AccessTools.DeclaredMethod(t, "LateUpdate");
+                int patched = 0;
+                if (mStart != null)
+                {
+                    MpCompat.harmony.Patch(mStart, finalizer: new HarmonyMethod(typeof(AuditImmersiveFilterGuard), nameof(FinalStart)));
+                    patched++;
+                }
+                if (mLate != null)
+                {
+                    MpCompat.harmony.Patch(mLate,
+                        prefix: new HarmonyMethod(typeof(AuditImmersiveFilterGuard), nameof(PreLateUpdate)),
+                        finalizer: new HarmonyMethod(typeof(AuditImmersiveFilterGuard), nameof(FinalLateUpdate)));
+                    patched++;
+                }
+                if (patched > 0)
+                    AuditGameplayUtil.Ok("ImmersiveFilter", $"Waylith 1.7 LateUpdate/CommandBuffer NRE guard active ({patched} hooks)");
+            }
+            catch (Exception e)
+            {
+                AuditGameplayUtil.Fail("ImmersiveFilter", "guard setup", e);
+            }
+        }
+
+        private static Exception FinalStart(object __instance, Exception __exception)
+        {
+            if (__exception != null)
+            {
+                if (__instance is Behaviour b)
+                    b.enabled = false;
+                AuditGameplayUtil.Warn("ImmersiveFilter", "disabled incompatible 1.6 shader filter on 1.7 Waylith (" + __exception.GetType().Name + ")");
+            }
+            return null;
+        }
+
+        private static bool PreLateUpdate(object __instance)
+        {
+            if (__instance == null) return false;
+            if (Current.ProgramState != ProgramState.Playing || Find.World == null || Find.World.renderer == null)
+                return false;
+            if ((fMatFull != null && fMatFull.GetValue(__instance) == null)
+                || (fFilterBuf != null && fFilterBuf.GetValue(__instance) == null))
+            {
+                if (__instance is Behaviour b)
+                    b.enabled = false;
+                return false;
+            }
+            return true;
+        }
+
+        private static Exception FinalLateUpdate(object __instance, Exception __exception)
+        {
+            if (__exception != null && __instance is Behaviour b)
+                b.enabled = false;
+            return null;
+        }
+    }
 }
