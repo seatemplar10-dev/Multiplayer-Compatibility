@@ -144,12 +144,12 @@ namespace Multiplayer.Compat
                     prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreWiTabFillTab)));
             }
 
-            var wiTabDesc = AccessTools.Method("WorldTechLevel.Patches.Patch_WITab_Planet:GetDesc_Postfix");
+            var wiTabDesc = AccessTools.PropertyGetter(typeof(WITab_Planet), "Desc");
             if (wiTabDesc != null)
             {
                 MpCompat.harmony.Patch(
                     wiTabDesc,
-                    postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWiTabGetDesc)));
+                    postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWiTabGetDesc)) { priority = Priority.Last });
             }
 
             var addFactionsDoWindow = AccessTools.Method(windowAddFactionsType, "DoWindowContents", new[] { typeof(Rect) });
