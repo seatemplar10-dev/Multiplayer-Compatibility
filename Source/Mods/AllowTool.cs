@@ -335,12 +335,13 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer)
                 return true;
 
-            var mult = Find.TickManager.TickRateMultiplier;
-            if (mult <= 0.15f)
-                mult = 0.15f;
-            // The original method re-caches once a second. We check every 60 ticks multiplied by tick rate multiplier, so it will end up roughly every second no matter the game speed.
-            // Also handle the situation of the game being paused by assuming the multiplier is 0.15 (small value to potentially force re-cache)
-            __result = ___createdTime > 0 && ___createdTime < currentTime + (60 * mult);
+            // Expire deterministically on 60-tick boundaries without depending on local TickRateMultiplier.
+            // Previously inverted (`___createdTime < currentTime + ...`), which kept cache entries valid forever
+            // and caused Host vs Joiner divergence on WorkGiver_HaulUrgently after joins/resyncs.
+            __result = ___createdTime > 0f
+                && currentTime >= ___createdTime
+                && currentTime < ___createdTime + 60f
+                && Mathf.FloorToInt(currentTime / 60f) == Mathf.FloorToInt(___createdTime / 60f);
             return false;
         }
 

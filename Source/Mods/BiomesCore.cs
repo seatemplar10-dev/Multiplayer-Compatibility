@@ -9,6 +9,7 @@ namespace Multiplayer.Compat
     /// <see href="https://github.com/biomes-team/BiomesCore"/>
     /// <see href="https://steamcommunity.com/workshop/filedetails/?id=2038000893"/>
     [MpCompatFor("BiomesTeam.BiomesCore")]
+    [MpCompatFor("biomesteam.coreframework")]
     public class BiomesCore
     {
         public BiomesCore(ModContentPack mod)
@@ -27,7 +28,10 @@ namespace Multiplayer.Compat
                 };
 
                 foreach (var type in typeNames)
-                    MpCompat.RegisterLambdaMethod(type, nameof(ThingComp.CompGetGizmosExtra), 0).SetDebugOnly();
+                {
+                    if (AccessTools.TypeByName(type) != null)
+                        MpCompat.RegisterLambdaMethod(type, nameof(ThingComp.CompGetGizmosExtra), 0).SetDebugOnly();
+                }
 
                 var methodNames = new[]
                 {
@@ -37,24 +41,31 @@ namespace Multiplayer.Compat
                 };
 
                 foreach (var method in methodNames)
-                    MP.RegisterSyncMethod(AccessTools.DeclaredMethod(method)).SetDebugOnly();
+                {
+                    var m = AccessTools.DeclaredMethod(method);
+                    if (m != null)
+                        MP.RegisterSyncMethod(m).SetDebugOnly();
+                }
             }
 
-            // Current map usage
+            // Current map usage (removed in newer biomesteam.coreframework builds — guard missing methods)
             {
-                PatchingUtilities.ReplaceCurrentMapUsage("BiomesCore.GameCondition_Earthquake:GameConditionTick");
-                PatchingUtilities.ReplaceCurrentMapUsage("BiomesCore.IncidentWorker_Earthquake:TryExecuteWorker");
+                PatchingUtilities.ReplaceCurrentMapUsage("BiomesCore.GameCondition_Earthquake:GameConditionTick", logIfMissingMethod: false);
+                PatchingUtilities.ReplaceCurrentMapUsage("BiomesCore.IncidentWorker_Earthquake:TryExecuteWorker", logIfMissingMethod: false);
             }
 
             // RNG + GenView.ShouldSpawnMotesAt
             {
-                PatchingUtilities.PatchSystemRand(new[]
+                var valleyPostfix = AccessTools.DeclaredMethod("BiomesCore.GenSteps.ValleyPatch:Postfix");
+                if (valleyPostfix != null)
                 {
                     // Two 'new Random()' calls, one is never used
-                    "BiomesCore.GenSteps.ValleyPatch:Postfix",
-                }, false);
+                    PatchingUtilities.PatchSystemRand(valleyPostfix, false);
+                }
 
-                PatchingUtilities.PatchPushPopRand("BiomesCore.CompPlantReleaseSpore:ThrowPoisonSmoke");
+                var throwPoisonSmoke = AccessTools.DeclaredMethod("BiomesCore.CompPlantReleaseSpore:ThrowPoisonSmoke");
+                if (throwPoisonSmoke != null)
+                    PatchingUtilities.PatchPushPopRand(throwPoisonSmoke);
             }
         }
     }

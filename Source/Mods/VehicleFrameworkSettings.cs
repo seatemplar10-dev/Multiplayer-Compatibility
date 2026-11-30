@@ -102,8 +102,9 @@ namespace Multiplayer.Compat
         private static Type modType, settingsType, mainType, vehiclesType, debugType, vehicleDefType, propsType, vehiclePawnType, sectionType;
         private static Type saveableFieldType, savedFieldObjType;
 
-        // Fields of VehiclesModSettings and the sections
+        // Fields/properties of VehiclesModSettings and the sections
         private static FieldInfo staticSettingsField, currentSectionField, selectedDefField, modInstanceSettingsField;
+        private static PropertyInfo currentSectionProp;
         private static FieldInfo fMain, fVehicles, fUpgrades, fDebug, fColor, fShowAll, fPrompt;
         private static FieldInfo fFieldSettings, fVehicleStats, fDefaultValues, fDefaultGraphics;
         private static FieldInfo[] simMain, simDebug, copyMain, copyDebug;
@@ -189,15 +190,6 @@ namespace Multiplayer.Compat
                     return;
                 }
 
-                var local = LocalSettings();
-                if (local == null)
-                {
-                    Log.Warning("[MPCompat] Vehicle Framework settings: the Vehicle Framework mod instance has no settings object yet, skipping the settings sync");
-                    return;
-                }
-
-                bakedRiverMult = RiverMultiplierOf(local);
-                startupRiverMult = bakedRiverMult;
                 MP.RegisterSyncMethod(typeof(VehicleFrameworkSettings), nameof(SyncedSetSettings)).CancelIfAnyArgNull();
 
                 // IL sizes (live 1.7 build of Vehicle Framework / RimWorld): VehicleMod.DoSettingsWindowContents 201, VehicleMod.WriteSettings 70 (an
@@ -226,7 +218,29 @@ namespace Multiplayer.Compat
                 else
                     Log.Warning("[MPCompat] Vehicle Framework settings: couldn't find Multiplayer.Client.Multiplayer:StopMultiplayer, the settings pointer is reset on the next single-player load instead");
 
-                Active = true;
+                var local = LocalSettings();
+                if (local != null)
+                {
+                    bakedRiverMult = RiverMultiplierOf(local);
+                    startupRiverMult = bakedRiverMult;
+                    Active = true;
+                }
+                else
+                {
+                    // MPCompat loads before Vehicle Framework in ModsConfig; snapshot local settings once all Mod constructors finish.
+                    LongEventHandler.ExecuteWhenFinished(() =>
+                    {
+                        var deferredLocal = LocalSettings();
+                        if (deferredLocal == null)
+                        {
+                            Log.Warning("[MPCompat] Vehicle Framework settings: the Vehicle Framework mod instance still has no settings object after startup, skipping the settings sync");
+                            return;
+                        }
+                        bakedRiverMult = RiverMultiplierOf(deferredLocal);
+                        startupRiverMult = bakedRiverMult;
+                        Active = true;
+                    });
+                }
             }
             catch (Exception e)
             {
@@ -282,7 +296,13 @@ namespace Multiplayer.Compat
             statSettingsType = windowTypes[0];
 
             staticSettingsField = F(modType, "settings");
-            currentSectionField = F(modType, "currentSection");
+            // RimWorld 1.7 Vehicle Framework renamed field currentSection to property CurrentSection.
+            currentSectionProp = AccessTools.Property(modType, "CurrentSection");
+            if (currentSectionProp == null || !currentSectionProp.CanRead || !currentSectionProp.CanWrite)
+            {
+                currentSectionProp = null;
+                currentSectionField = F(modType, "currentSection");
+            }
             selectedDefField = F(modType, "selectedDef");
             modInstanceSettingsField = AccessTools.Field(typeof(Verse.Mod), "modSettings");
             if (modInstanceSettingsField == null) missing.Add("Verse.Mod.modSettings");
@@ -1235,13 +1255,30 @@ namespace Multiplayer.Compat
             return !(Active && MP.IsInMultiplayer && ownedDrawDepth > 0);
         }
 
+        private static object GetCurrentSection()
+            => currentSectionProp != null ? currentSectionProp.GetValue(null) : currentSectionField.GetValue(null);
+
+        private static void SetCurrentSection(object target)
+        {
+            if (currentSectionProp != null)
+            {
+                // CurrentSection setter already calls OnClose()/OnOpen().
+                currentSectionProp.SetValue(null, target);
+            }
+            else
+            {
+                currentSectionField.SetValue(null, target);
+                sectionOnOpen.Invoke(target, null);
+            }
+        }
+
         // VehicleMod.CurrentSection is a static that VehiclesModSettings.OpenWithContext sets (from the vehicle inspector) while the static still points
         // at the session object, so it can hold a SESSION section. Map it back to the local section before the tabs and OnGUI use it.
         private static void FixCurrentSection(object local)
         {
             if (SessionObject == null)
                 return;
-            var current = currentSectionField.GetValue(null);
+            var current = GetCurrentSection();
             if (current == null)
                 return;
 
@@ -1251,8 +1288,7 @@ namespace Multiplayer.Compat
                     continue;
 
                 var target = field.GetValue(local);
-                currentSectionField.SetValue(null, target);
-                sectionOnOpen.Invoke(target, null);
+                SetCurrentSection(target);
                 if (field == fVehicles && selectedDefField.GetValue(null) != null)
                     sectionVehicleSelected.Invoke(target, null);
                 return;

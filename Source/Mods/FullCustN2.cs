@@ -303,12 +303,14 @@ namespace Multiplayer.Compat
         }
     }
 
-    // Worksites Expanded: two Caravan gizmos run CaravanArrivalAction_*.Arrived(caravan) directly. The existing modules for this
-    // packageId (FullCust3 FullMiningOutpostCu3, FullCustG1 FullG1Worksites) cover the defense tracker and cache buckets, not these.
+    // Worksites Expanded: Caravan gizmos run CaravanArrivalAction_*.Arrived(caravan) directly
+    // (AidWorksiteDefense, EnterOrbitalPlatform, TradeWithOutpost, ParleyWithOutpost, and Attack/VisitSite).
+    // The existing modules for this packageId (FullCust3 FullMiningOutpostCu3, FullCustG1 FullG1Worksites)
+    // cover the defense tracker and cache buckets, not these.
     [MpCompatFor("godsfathermixtape.worksitesexpanded")]
     class FullN2Worksites
     {
-        static Type aidT, orbitT;
+        static Type aidT, orbitT, tradeT, parleyT;
 
         public FullN2Worksites(ModContentPack mod)
         {
@@ -316,11 +318,13 @@ namespace Multiplayer.Compat
             {
                 aidT = FullCustN2.FindType("MiningOutpost.CaravanArrivalAction_AidWorksiteDefense", "CaravanArrivalAction_AidWorksiteDefense");
                 orbitT = FullCustN2.FindType("MiningOutpost.CaravanArrivalAction_EnterOrbitalPlatform", "MiningOutpost.Orbital.CaravanArrivalAction_EnterOrbitalPlatform", "CaravanArrivalAction_EnterOrbitalPlatform");
-                if (aidT == null || orbitT == null) { Log.Error(FullCustN2.Tag + "Worksites Expanded: arrival action types not found"); return; }
+                tradeT = FullCustN2.FindType("MiningOutpost.Parley.CaravanArrivalAction_TradeWithOutpost", "MiningOutpost.CaravanArrivalAction_TradeWithOutpost", "CaravanArrivalAction_TradeWithOutpost");
+                parleyT = FullCustN2.FindType("MiningOutpost.Parley.CaravanArrivalAction_ParleyWithOutpost", "MiningOutpost.CaravanArrivalAction_ParleyWithOutpost", "CaravanArrivalAction_ParleyWithOutpost");
+                if (aidT == null && orbitT == null && tradeT == null && parleyT == null) { Log.Error(FullCustN2.Tag + "Worksites Expanded: arrival action types not found"); return; }
                 MP.RegisterSyncMethod(typeof(FullN2Worksites), nameof(SyncArrive));
                 MpCompat.harmony.Patch(AccessTools.Method(typeof(Caravan), nameof(Caravan.GetGizmos)),
                     postfix: new HarmonyMethod(typeof(FullN2Worksites), nameof(Post)) { priority = Priority.Last });
-                FullCustN2.Ok("Worksites Expanded", "aid / enter orbital platform caravan gizmo sync method (caravan, site, orbital)");
+                FullCustN2.Ok("Worksites Expanded", $"caravan gizmo sync method (aid={aidT != null}, orbit={orbitT != null}, trade={tradeT != null}, parley={parleyT != null}, attack=true)");
             }
             catch (Exception e) { FullCustN2.Fail("Worksites Expanded", "caravan gizmo sync", e); }
         }
@@ -331,21 +335,30 @@ namespace Multiplayer.Compat
             {
                 if (g is Command_Action c && c.action != null)
                 {
-                    bool aid = FullCustN2.FromName(c.action, "Patch_Caravan_GetGizmos_AidWorksite");
-                    bool orbit = !aid && FullCustN2.FromName(c.action, "Patch_Caravan_GetGizmos_OrbitalRelabel");
+                    int kind = -1;
+                    if (aidT != null && FullCustN2.FromName(c.action, "Patch_Caravan_GetGizmos_AidWorksite"))
+                        kind = 0;
+                    else if (orbitT != null && FullCustN2.FromName(c.action, "Patch_Caravan_GetGizmos_OrbitalRelabel"))
+                        kind = 1;
+                    else if (FullCustN2.FromName(c.action, "Patch_Caravan_GetGizmos"))
+                    {
+                        if (tradeT != null && c.defaultLabel == "Trade") kind = 2;
+                        else if (parleyT != null && c.defaultLabel == "Parley") kind = 3;
+                        else if (c.defaultLabel == "Attack") kind = 4;
+                    }
                     Site site = null;
-                    if ((aid || orbit) && c.action.Target != null)
+                    if (kind >= 0 && c.action.Target != null)
                         foreach (var f in c.action.Target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
                             if (typeof(Site).IsAssignableFrom(f.FieldType)) { site = f.GetValue(c.action.Target) as Site; break; }
                     if (site != null)
                     {
                         var caravan = __instance;
                         var s = site;
-                        var o = orbit;
+                        var k = kind;
                         var orig = c.action;
                         c.action = () =>
                         {
-                            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand) SyncArrive(caravan, s, o);
+                            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand) SyncArrive(caravan, s, k);
                             else orig();
                         };
                     }
@@ -354,10 +367,21 @@ namespace Multiplayer.Compat
             }
         }
 
-        static void SyncArrive(Caravan caravan, Site site, bool orbital)
+        static void SyncArrive(Caravan caravan, Site site, int kind)
         {
             if (caravan == null || caravan.Destroyed || site == null || site.Destroyed) return;
-            var action = (CaravanArrivalAction)Activator.CreateInstance(orbital ? orbitT : aidT, site);
+            Type targetType;
+            switch (kind)
+            {
+                case 0: targetType = aidT; break;
+                case 1: targetType = orbitT; break;
+                case 2: targetType = tradeT; break;
+                case 3: targetType = parleyT; break;
+                case 4: targetType = typeof(CaravanArrivalAction_VisitSite); break;
+                default: return;
+            }
+            if (targetType == null) return;
+            var action = (CaravanArrivalAction)Activator.CreateInstance(targetType, site);
             action.Arrived(caravan);
         }
     }
