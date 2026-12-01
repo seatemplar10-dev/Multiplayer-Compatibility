@@ -79,6 +79,8 @@ namespace Multiplayer.Compat
             RunStep("HMDissection disabled-worktype guard", () => InstallHMDissectionGuard(harmony));
             RunStep("SimpleLeadership invalid-tile guard", () => InstallSimpleLeadershipTileGuard(harmony));
             RunStep("VEF.Weapons unspawned warcasket-drop guard", () => InstallVefApparelRemovedSpawnedGuard(harmony));
+            RunStep("BetterAutocastVPE save-time AreaID guard", () => InstallBetterAutocastSaveAreaGuard(harmony));
+            RunStep("Pawn_EquipmentTracker destroyed bondedWeapon cleanup", () => InstallBondedWeaponSaveCleanup(harmony));
         }
 
         private static void RunStep(string name, Action action)
@@ -869,6 +871,51 @@ namespace Multiplayer.Compat
         {
             Pawn p = __instance?.pawn;
             return p != null && p.Spawned && p.Map != null && p.Position.IsValid;
+        }
+
+        #endregion
+
+        #region 15. BetterAutocastVPE save-time Area_ColdZone / UniqueIDsManager guard
+
+        private static void InstallBetterAutocastSaveAreaGuard(Harmony harmony)
+        {
+            var patchType = AccessTools.TypeByName("BetterAutocastVPE.Patches.AddMissingAreas");
+            var postfix = patchType != null ? AccessTools.DeclaredMethod(patchType, "Postfix") : null;
+            if (postfix == null)
+                return;
+
+            harmony.Patch(
+                postfix,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreBetterAutocastAddMissingAreas)) { priority = Priority.First });
+            Log.Message($"{Tag}BetterAutocastVPE: restricted AddMissingAreas to LoadSaveMode.PostLoadInit (no save-time AreaID allocation)");
+        }
+
+        private static bool PreBetterAutocastAddMissingAreas() => Scribe.mode == LoadSaveMode.PostLoadInit;
+
+        #endregion
+
+        #region 16. Pawn_EquipmentTracker destroyed bondedWeapon cleanup on save
+
+        private static void InstallBondedWeaponSaveCleanup(Harmony harmony)
+        {
+            var exposeData = AccessTools.Method(typeof(Pawn_EquipmentTracker), nameof(Pawn_EquipmentTracker.ExposeData));
+            if (exposeData == null)
+                return;
+
+            harmony.Patch(
+                exposeData,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PrePawnEquipmentTrackerExposeData)) { priority = Priority.First });
+            Log.Message($"{Tag}Pawn_EquipmentTracker: clearing destroyed/discarded bondedWeapon refs before saving");
+        }
+
+        private static void PrePawnEquipmentTrackerExposeData(Pawn_EquipmentTracker __instance)
+        {
+            if (Scribe.mode == LoadSaveMode.Saving
+                && __instance?.bondedWeapon != null
+                && (__instance.bondedWeapon.Destroyed || __instance.bondedWeapon.Discarded))
+            {
+                __instance.bondedWeapon = null;
+            }
         }
 
         #endregion
