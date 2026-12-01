@@ -103,15 +103,65 @@ namespace Multiplayer.Compat
         public FullBioReactor(ModContentPack mod) => FullKE.PatchCurrentMap("BioReactor", CurrentMapMethods);
     }
 
-    /// <summary>Visit Settlements: Frame.CompleteConstruction postfix reads Find.CurrentMap.Tile; the helper swaps it for __instance.Map.</summary>
+    /// <summary>Visit Settlements: Frame.CompleteConstruction destroys the Frame before postfixes run, so __instance.Map is null in VS_PenalizeForBuilding:Postfix. Capture the frame/worker map in a Prefix and substitute Find.CurrentMap safely.</summary>
     [MpCompatFor("ninagoblin.visitsettlements")]
     class FullVisitSettlements
     {
-        private static readonly string[] CurrentMapMethods = { "VS_PenalizeForBuilding:Postfix" };
+        private static readonly MethodInfo CurrentMapGetter = AccessTools.PropertyGetter(typeof(Find), nameof(Find.CurrentMap));
+        private static readonly MethodInfo SafeMapGetter = AccessTools.DeclaredMethod(typeof(FullVisitSettlements), nameof(GetCompletedFrameMap));
+
+        [ThreadStatic]
+        private static Map capturedFrameMap;
+
         public FullVisitSettlements(ModContentPack mod)
         {
-            FullKE.PatchCurrentMap("Visit Settlements", CurrentMapMethods);
+            var postfix = AccessTools.DeclaredMethod("VS_PenalizeForBuilding:Postfix") ?? AccessTools.Method("VS_PenalizeForBuilding:Postfix");
+            var completeConstruction = AccessTools.Method(typeof(RimWorld.Frame), nameof(RimWorld.Frame.CompleteConstruction), new[] { typeof(Pawn) });
+            if (postfix != null && completeConstruction != null)
+            {
+                MpCompat.harmony.Patch(
+                    completeConstruction,
+                    prefix: new HarmonyMethod(typeof(FullVisitSettlements), nameof(CaptureFrameMapPrefix)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(FullVisitSettlements), nameof(RestoreFrameMapFinalizer)) { priority = Priority.Last });
+                MpCompat.harmony.Patch(
+                    postfix,
+                    prefix: new HarmonyMethod(typeof(FullVisitSettlements), nameof(GuardCompletedFrameMapPrefix)) { priority = Priority.First },
+                    transpiler: new HarmonyMethod(typeof(FullVisitSettlements), nameof(SafeCurrentMapTranspiler)));
+                Log.Message("[MPCompat - FULL1127 KE] Visit Settlements: VS_PenalizeForBuilding:Postfix wired to pre-destroy Frame.Map (0 NRE)");
+            }
+            else
+            {
+                Log.Warning("[MPCompat - FULL1127 KE] Visit Settlements: VS_PenalizeForBuilding:Postfix or Frame.CompleteConstruction not found");
+            }
             FullVisitRaidCu3.Init();
+        }
+
+        private static void CaptureFrameMapPrefix(RimWorld.Frame __instance, Pawn worker, out Map __state)
+        {
+            __state = capturedFrameMap;
+            capturedFrameMap = __instance?.Map ?? worker?.Map;
+        }
+
+        private static void RestoreFrameMapFinalizer(Map __state)
+        {
+            capturedFrameMap = __state;
+        }
+
+        private static Map GetCompletedFrameMap() => capturedFrameMap ?? Find.CurrentMap;
+
+        private static bool GuardCompletedFrameMapPrefix() => GetCompletedFrameMap() != null;
+
+        private static IEnumerable<CodeInstruction> SafeCurrentMapTranspiler(IEnumerable<CodeInstruction> instr)
+        {
+            foreach (var ci in instr)
+            {
+                if (ci.Calls(CurrentMapGetter))
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = SafeMapGetter;
+                }
+                yield return ci;
+            }
         }
     }
 

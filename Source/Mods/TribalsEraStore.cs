@@ -67,7 +67,7 @@ namespace Multiplayer.Compat
 
         static FieldInfo fPoints, fTech, fEthos, fEthosLocked, fCorner, fFireTicks, fFireUpdate, fLastResearch, fFinished;
         static bool fieldsBound, hooksInstalled, errorLogged;
-        static FieldInfo multifactionField, spectatorField;
+        static FieldInfo multifactionField, mpGameField, spectatorField;
         static int activeLogged = -1;
         static bool activeLookupDone, spectatorLookupDone;
         static Func<object> gameCompGetter, worldCompGetter;
@@ -495,12 +495,14 @@ namespace Multiplayer.Compat
                     activeLookupDone = true;
                     // 27 Nov field fault: the class is Multiplayer.Client.Comp.MultiplayerGameComp in MP 1.7 (the old name found nothing, so this was always false)
                     multifactionField = AccessTools.Field("Multiplayer.Client.Comp.MultiplayerGameComp:multifaction");
+                    mpGameField = AccessTools.Field("Multiplayer.Client.Multiplayer:game");
                     var getter = AccessTools.PropertyGetter("Multiplayer.Client.Multiplayer:GameComp");
                     gameCompGetter = getter == null ? null : (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), getter);
                     if (multifactionField == null || gameCompGetter == null)
                         Log.Warning(logPrefix + "row 523: MultiplayerGameComp.multifaction not found, one era per game as before");
                 }
                 if (multifactionField == null || gameCompGetter == null) return false;
+                if (mpGameField != null && mpGameField.GetValue(null) == null) return false;
                 var gc = gameCompGetter();
                 if (gc == null) return false;
                 var on = (bool)multifactionField.GetValue(gc);

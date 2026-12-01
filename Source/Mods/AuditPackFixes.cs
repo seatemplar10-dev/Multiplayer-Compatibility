@@ -72,6 +72,13 @@ namespace Multiplayer.Compat
             RunStep("BiomeDef.CommonalityOfAnimal dedup", () => InstallBiomeCommonalityFix(harmony));
             RunStep("NanoRepairTech XML migration", () => InstallNanoRepairStatMigration(harmony));
             RunStep("MIM-WH40k <-> VehicleFramework bridge", () => InstallMimWeaponsVehicleBridge(harmony));
+            RunStep("DesignatorShapes <-> UIRethemed.Architect bridge", () => InstallDesignatorShapesBridge(harmony));
+            RunStep("PsycastSynergies save prune", () => InstallPsycastSynergiesSavePrune(harmony));
+            RunStep("Verb.TryCastNextBurstShot NRE shield", () => InstallVerbBurstNreGuard(harmony));
+            RunStep("AnyPawnCanRepairMechs EverWork guard", () => InstallAnyPawnRepairMechsGuard(harmony));
+            RunStep("HMDissection disabled-worktype guard", () => InstallHMDissectionGuard(harmony));
+            RunStep("SimpleLeadership invalid-tile guard", () => InstallSimpleLeadershipTileGuard(harmony));
+            RunStep("VEF.Weapons unspawned warcasket-drop guard", () => InstallVefApparelRemovedSpawnedGuard(harmony));
         }
 
         private static void RunStep(string name, Action action)
@@ -527,6 +534,341 @@ namespace Multiplayer.Compat
                 return mimApplyExplosionDamage(target, dinfo, explosion);
 
             return target != null ? target.TakeDamage(dinfo) : new DamageWorker.DamageResult();
+        }
+
+        #endregion
+
+        #region 8. DesignatorShapes <-> UIRethemed.Architect two-way bridge & drag bounds guard
+
+        private static bool preferVanillaDrawStyle = true;
+        private static int inDesignatorSelectDepth;
+        private static int inDsAutoSelectDepth;
+        private static FieldInfo draggerLastUpdateFrameField;
+
+        private static void InstallDesignatorShapesBridge(Harmony harmony)
+        {
+            // Always guard DesignationDragger.TryAddDragCell against out-of-bounds cells (e.g. (-1,0,-1) from DesignatorShapes + MedievalOverhaul)
+            var tryAddDragCell = AccessTools.Method(typeof(DesignationDragger), "TryAddDragCell", new[] { typeof(IntVec3) });
+            if (tryAddDragCell != null)
+            {
+                harmony.Patch(
+                    tryAddDragCell,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreTryAddDragCellBounds)) { priority = Priority.First });
+            }
+
+            var dsMainType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.DesignatorShapes");
+            var dsDraggerPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignationDragger_UpdateDragCellsIfNeeded");
+            var dsSelectPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignatorManager_Select");
+            if (dsMainType == null || dsDraggerPatchType == null)
+                return;
+
+            var selectDesignator = AccessTools.Method(typeof(DesignatorManager), nameof(DesignatorManager.Select), new[] { typeof(Designator) });
+            var setSelectedStyle = AccessTools.PropertySetter(typeof(DesignatorManager), nameof(DesignatorManager.SelectedStyle));
+            var dsSelectTool = AccessTools.DeclaredMethod(dsMainType, "SelectTool");
+            var dsDraggerPrefix = AccessTools.DeclaredMethod(dsDraggerPatchType, "Prefix");
+            var dsSelectPostfix = dsSelectPatchType != null ? AccessTools.DeclaredMethod(dsSelectPatchType, "Postfix") : null;
+            draggerLastUpdateFrameField = AccessTools.Field(typeof(DesignationDragger), "lastUpdateFrame");
+
+            if (setSelectedStyle == null || dsSelectTool == null || dsDraggerPrefix == null)
+            {
+                Log.Warning($"{Tag}DesignatorShapes bridge: target method lookup incomplete, skipped");
+                return;
+            }
+
+            if (selectDesignator != null)
+            {
+                harmony.Patch(
+                    selectDesignator,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDesignatorSelectDepth)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(AuditPackFixes), nameof(FinDesignatorSelectDepth)) { priority = Priority.Last });
+            }
+
+            harmony.Patch(
+                setSelectedStyle,
+                postfix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PostSetSelectedStyle)));
+
+            harmony.Patch(
+                dsSelectTool,
+                postfix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PostDsSelectTool)));
+
+            if (dsSelectPostfix != null)
+            {
+                harmony.Patch(
+                    dsSelectPostfix,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsAutoSelectPostfix)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(AuditPackFixes), nameof(FinDsAutoSelectPostfix)) { priority = Priority.Last });
+            }
+
+            harmony.Patch(
+                dsDraggerPrefix,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsDraggerUpdatePrefix)) { priority = Priority.First });
+
+            Log.Message($"{Tag}DesignatorShapes <-> UIRethemed.Architect: two-way shape bridge & drag bounds guard active");
+        }
+
+        private static bool PreTryAddDragCellBounds(IntVec3 c)
+        {
+            Map map = Find.CurrentMap;
+            return map != null && c.InBounds(map);
+        }
+
+        private static void PreDesignatorSelectDepth() => inDesignatorSelectDepth++;
+        private static void FinDesignatorSelectDepth() { if (inDesignatorSelectDepth > 0) inDesignatorSelectDepth--; }
+
+        private static void PostSetSelectedStyle(DesignatorManager __instance, DrawStyleDef value)
+        {
+            if (inDesignatorSelectDepth > 0 || value == null)
+                return;
+
+            preferVanillaDrawStyle = true;
+            if (__instance?.Dragger != null && draggerLastUpdateFrameField != null)
+            {
+                draggerLastUpdateFrameField.SetValue(__instance.Dragger, -1);
+                __instance.Dragger.UpdateDragCellsIfNeeded();
+            }
+        }
+
+        private static bool PreDsAutoSelectPostfix(out bool __state)
+        {
+            if (preferVanillaDrawStyle)
+            {
+                __state = false;
+                return false;
+            }
+            inDsAutoSelectDepth++;
+            __state = true;
+            return true;
+        }
+
+        private static void FinDsAutoSelectPostfix(bool __state)
+        {
+            if (__state && inDsAutoSelectDepth > 0)
+                inDsAutoSelectDepth--;
+        }
+
+        private static void PostDsSelectTool(object __0)
+        {
+            if (inDsAutoSelectDepth > 0 || __0 == null)
+                return;
+
+            preferVanillaDrawStyle = false;
+            var dragger = Find.DesignatorManager?.Dragger;
+            if (dragger != null && draggerLastUpdateFrameField != null)
+            {
+                draggerLastUpdateFrameField.SetValue(dragger, -1);
+                dragger.UpdateDragCellsIfNeeded();
+            }
+        }
+
+        private static bool PreDsDraggerUpdatePrefix() => !preferVanillaDrawStyle;
+
+        #endregion
+
+        #region 9. PsycastSynergies save prune (126x null-key load errors)
+
+        private static FieldInfo psySpecsField;
+        private static FieldInfo psyMedDataField;
+
+        private static void InstallPsycastSynergiesSavePrune(Harmony harmony)
+        {
+            var gcType = AccessTools.TypeByName("PsycastSynergies.GameComponent_PsycastSynergies");
+            if (gcType == null)
+                return;
+
+            var exposeData = AccessTools.DeclaredMethod(gcType, "ExposeData");
+            psySpecsField = AccessTools.Field(gcType, "specs");
+            psyMedDataField = AccessTools.Field(gcType, "medData");
+            if (exposeData == null || (psySpecsField == null && psyMedDataField == null))
+                return;
+
+            harmony.Patch(
+                exposeData,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PrePsycastSynergiesExposeData)) { priority = Priority.First });
+            Log.Message($"{Tag}PsycastSynergies: pruning null/destroyed pawn keys from specs & medData before saving");
+        }
+
+        private static void PrePsycastSynergiesExposeData(object __instance)
+        {
+            if (__instance == null || Scribe.mode != LoadSaveMode.Saving)
+                return;
+
+            PruneDeadPawnKeys(psySpecsField?.GetValue(__instance) as IDictionary);
+            PruneDeadPawnKeys(psyMedDataField?.GetValue(__instance) as IDictionary);
+        }
+
+        private static void PruneDeadPawnKeys(IDictionary dict)
+        {
+            if (dict == null || dict.Count == 0)
+                return;
+
+            List<object> toRemove = null;
+            foreach (DictionaryEntry kv in dict)
+            {
+                if (!(kv.Key is Pawn p) || p.Destroyed || p.Discarded)
+                {
+                    if (toRemove == null) toRemove = new List<object>();
+                    toRemove.Add(kv.Key);
+                }
+            }
+
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                    dict.Remove(toRemove[i]);
+            }
+        }
+
+        #endregion
+
+        #region 10. Verb.TryCastNextBurstShot NRE shield (protects RedThirst hediff & melee attacks)
+
+        private static void InstallVerbBurstNreGuard(Harmony harmony)
+        {
+            var tryCastNext = AccessTools.Method(typeof(Verb), "TryCastNextBurstShot");
+            if (tryCastNext == null)
+                return;
+
+            harmony.Patch(
+                tryCastNext,
+                finalizer: new HarmonyMethod(typeof(AuditPackFixes), nameof(FinVerbTryCastNextBurstShot)) { priority = Priority.Last });
+            Log.Message($"{Tag}Verb.TryCastNextBurstShot: NRE shield active (resets verb state to prevent hediff deletion)");
+        }
+
+        private static Exception FinVerbTryCastNextBurstShot(Verb __instance, Exception __exception)
+        {
+            if (__exception == null)
+                return null;
+
+            if (__exception is NullReferenceException)
+            {
+                try
+                {
+                    string owner = __instance?.DirectOwner?.GetType().FullName ?? "null";
+                    string caster = __instance?.Caster?.LabelShortCap ?? "null";
+                    string verbType = __instance?.GetType().FullName ?? "null";
+                    string eq = __instance?.EquipmentSource?.def?.defName ?? "null";
+                    string target = __instance?.CurrentTarget.ToString() ?? "null";
+                    Log.WarningOnce(
+                        $"{Tag}Verb.TryCastNextBurstShot NRE caught & verb reset (verb={verbType}, owner={owner}, caster={caster}, eq={eq}, target={target}): {__exception.Message}",
+                        0x5A3F19 ^ verbType.GetHashCode());
+                    __instance?.Reset();
+                }
+                catch
+                {
+                    // Never escalate inside finalizer
+                }
+                return null;
+            }
+
+            return __exception;
+        }
+
+        #endregion
+
+        #region 11. Leo.AnyPawnCanRepairMechs EverWork guard
+
+        private static void InstallAnyPawnRepairMechsGuard(Harmony harmony)
+        {
+            var patchType = AccessTools.TypeByName("Leo.AnyPawnCanRepairMechs.Patch_StatWorker_Mechanitor_ShouldShowFor");
+            var postfix = patchType != null ? AccessTools.DeclaredMethod(patchType, "Postfix") : null;
+            if (postfix == null)
+                return;
+
+            harmony.Patch(
+                postfix,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreAnyPawnRepairMechsPostfix)) { priority = Priority.First });
+            Log.Message($"{Tag}AnyPawnCanRepairMechs: guarded WorkIsActive with EverWork check");
+        }
+
+        private static bool PreAnyPawnRepairMechsPostfix(ref bool __result, StatRequest req)
+        {
+            if (__result)
+                return false;
+
+            if (req.Thing is Pawn p && p.workSettings != null && !p.workSettings.EverWork)
+            {
+                if (p.RaceProps != null && p.RaceProps.IsMechanoid && p.RaceProps.mechEnabledWorkTypes != null
+                    && p.RaceProps.mechEnabledWorkTypes.Contains(WorkTypeDefOf.Smithing))
+                {
+                    __result = true;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        #endregion
+
+        #region 12. HMDissection MedicalTraining disabled-worktype guard
+
+        private static FieldInfo hmDissectionMedicalTrainingField;
+
+        private static void InstallHMDissectionGuard(Harmony harmony)
+        {
+            var patchType = AccessTools.TypeByName("HMDissection.WorkSettingsPatches");
+            var defOfType = AccessTools.TypeByName("HMDissection.DissectionDefOf");
+            var target = patchType != null ? AccessTools.DeclaredMethod(patchType, "SetDissectionPriorityForPassionatedPawns", new[] { typeof(Pawn) }) : null;
+            hmDissectionMedicalTrainingField = defOfType != null ? AccessTools.Field(defOfType, "MedicalTraining") : null;
+            if (target == null || hmDissectionMedicalTrainingField == null)
+                return;
+
+            harmony.Patch(
+                target,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreHMDissectionSetPriority)) { priority = Priority.First });
+            Log.Message($"{Tag}HMDissection: guarded MedicalTraining priority against disabled worktypes");
+        }
+
+        private static bool PreHMDissectionSetPriority(Pawn pawn)
+        {
+            if (pawn?.workSettings == null || !pawn.workSettings.EverWork)
+                return false;
+            var wt = hmDissectionMedicalTrainingField?.GetValue(null) as WorkTypeDef;
+            return wt != null && !pawn.WorkTypeIsDisabled(wt);
+        }
+
+        #endregion
+
+        #region 13. SimpleLeadership invalid-tile (-1) guard
+
+        private static void InstallSimpleLeadershipTileGuard(Harmony harmony)
+        {
+            var patchType = AccessTools.TypeByName("SimpleLeadership.PawnGroupMakerUtility_GeneratePawns_Patch");
+            var prefix = patchType != null ? AccessTools.DeclaredMethod(patchType, "Prefix") : null;
+            if (prefix == null)
+                return;
+
+            harmony.Patch(
+                prefix,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreSimpleLeadershipGeneratePawns)) { priority = Priority.First });
+            Log.Message($"{Tag}SimpleLeadership: guarded GeneratePawns prefix against invalid tile (-1)");
+        }
+
+        private static bool PreSimpleLeadershipGeneratePawns(PawnGroupMakerParms parms)
+        {
+            return parms != null && parms.tile.Valid;
+        }
+
+        #endregion
+
+        #region 14. VEF.Weapons unspawned world-pawn warcasket-drop guard
+
+        private static void InstallVefApparelRemovedSpawnedGuard(Harmony harmony)
+        {
+            var patchType = AccessTools.TypeByName("VEF.Weapons.VanillaExpandedFramework_Pawn_ApparelTracker_Notify_ApparelRemoved_Patch");
+            var postfix = patchType != null ? AccessTools.DeclaredMethod(patchType, "Postfix") : null;
+            if (postfix == null)
+                return;
+
+            harmony.Patch(
+                postfix,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreVefNotifyApparelRemoved)) { priority = Priority.First });
+            Log.Message($"{Tag}VEF.Weapons: guarded Notify_ApparelRemoved heavy-weapon drop for unspawned world pawns");
+        }
+
+        private static bool PreVefNotifyApparelRemoved(Pawn_ApparelTracker __instance)
+        {
+            Pawn p = __instance?.pawn;
+            return p != null && p.Spawned && p.Map != null && p.Position.IsValid;
         }
 
         #endregion
