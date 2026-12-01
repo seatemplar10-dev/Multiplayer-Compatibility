@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
@@ -60,6 +62,32 @@ namespace Multiplayer.Compat
         internal static Type techLevelUtilityType;
         internal static FieldInfo allSelectableTechLevelsField;
         internal static MethodInfo selectionLabelMethod;
+        internal static FieldInfo wtlSettingsField;
+        internal static MethodInfo applyLevelsMethod;
+        internal static MethodInfo applyFiltersMethod;
+        internal static FieldInfo questRetryStatsField;
+
+        internal static readonly string[] SyncedFilterFieldNames =
+        {
+            "Filter_Factions", "Filter_Research", "Filter_Items", "Filter_Quests",
+            "Filter_Incidents", "Filter_PawnKinds", "Filter_Apparel", "Filter_Weapons",
+            "Filter_Possessions", "Filter_Prosthetics", "Filter_Backstories", "Filter_Traits",
+            "Filter_Diseases", "Filter_Addictions", "Filter_DamageTypes", "Filter_Ideoligions",
+            "Filter_Xenotypes", "Filter_BuildingMaterials", "Filter_MineableResources",
+            "Filter_GenSteps", "Filter_WorldGenSteps", "Filter_UserInterface"
+        };
+
+        internal sealed class WtlSettingsSnapshot
+        {
+            public readonly Dictionary<string, bool> filters = new Dictionary<string, bool>(StringComparer.Ordinal);
+            public bool alwaysAllowOffworld;
+            public readonly Dictionary<string, TechLevel> overrides = new Dictionary<string, TechLevel>(StringComparer.Ordinal);
+            public readonly List<string> factionsExcluded = new List<string>();
+        }
+
+        private static WtlSettingsSnapshot localSettingsBackup;
+        private static bool sessionSettingsApplied;
+        [ThreadStatic] private static bool inSettingsWindow;
 
         // VFE Tribals optional reflection handles (for Solo / AdvanceToEra bridge).
         private static Type vfetCompType;
@@ -116,6 +144,11 @@ namespace Multiplayer.Compat
             techLevelUtilityType = AccessTools.TypeByName("WorldTechLevel.TechLevelUtility");
             allSelectableTechLevelsField = AccessTools.Field(techLevelUtilityType, "AllSelectableTechLevels");
             selectionLabelMethod = AccessTools.Method(techLevelUtilityType, "SelectionLabel", new[] { typeof(TechLevel) });
+            wtlSettingsField = AccessTools.Field(wtlModType, "Settings");
+            applyLevelsMethod = settingsType != null ? AccessTools.Method(settingsType, "ApplyLevels") : null;
+            applyFiltersMethod = settingsType != null ? AccessTools.Method(settingsType, "ApplyFilters") : null;
+            var retryType = AccessTools.TypeByName("WorldTechLevel.QuestRetrySafeguard");
+            questRetryStatsField = retryType != null ? AccessTools.Field(retryType, "_retryStats") : null;
 
             // Optional VFE Tribals handles.
             vfetCompType = AccessTools.TypeByName("VFETribals.GameComponent_Tribals");
@@ -134,6 +167,7 @@ namespace Multiplayer.Compat
             // 1) Sync methods (primitive/string[] arguments -> 100% serializer-safe).
             MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(SetWorldTechLevelSynced));
             MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(AddWorldFactionsSynced));
+            MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(SyncWtlSettingsSynced));
 
             // 2) Patch WTL UI: Planet tab tech-level button & description + Window_AddFactions confirm.
             var wiTabFill = AccessTools.Method("WorldTechLevel.Patches.Patch_WITab_Planet:FillTab_Postfix");
@@ -158,6 +192,41 @@ namespace Multiplayer.Compat
                 MpCompat.harmony.Patch(
                     addFactionsDoWindow,
                     prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreAddFactionsDoWindowContents)));
+            }
+
+            // 2b) WTL-1: QuestRetrySafeguard worldTicks transpiler + BanditCamp non-Spectator player + host-synced settings.
+            if (retryType != null)
+            {
+                var getRetry = AccessTools.Method(retryType, "GetRetryCount", new[] { typeof(QuestScriptDef) });
+                var checkRetry = AccessTools.Method(retryType, "Check", new[] { typeof(QuestScriptDef), typeof(bool) });
+                var retryTr = new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(TranspileRetryTicks));
+                if (getRetry != null) MpCompat.harmony.Patch(getRetry, transpiler: retryTr);
+                if (checkRetry != null) MpCompat.harmony.Patch(checkRetry, transpiler: retryTr);
+            }
+
+            var banditCanUse = AccessTools.Method("WorldTechLevel.Patches.Patch_QuestNode_Root_Mission_BanditCamp:CanUseFaction");
+            if (banditCanUse != null)
+            {
+                MpCompat.harmony.Patch(
+                    banditCanUse,
+                    transpiler: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(TranspileBanditCanUseFaction)));
+            }
+
+            var doSettings = AccessTools.Method(wtlModType, "DoSettingsWindowContents", new[] { typeof(Rect) });
+            if (doSettings != null)
+            {
+                MpCompat.harmony.Patch(
+                    doSettings,
+                    prefix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreDoSettingsWindow)),
+                    finalizer: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(FinalizerDoSettingsWindow)));
+            }
+
+            var writeSettings = AccessTools.Method(wtlModType, "WriteSettings");
+            if (writeSettings != null)
+            {
+                MpCompat.harmony.Patch(
+                    writeSettings,
+                    postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWriteSettings)));
             }
 
             // 3) Patch FactionContext Push / Pop / ChangeRealPlayerFaction (NOT FactionContext.Set, which can inline)
@@ -294,12 +363,343 @@ namespace Multiplayer.Compat
                     object wc = mpWorldCompProp.GetValue(null);
                     spec = wc != null ? mpSpectatorField.GetValue(wc) as Faction : null;
                 }
-                return spec != null && faction.loadID == spec.loadID;
+                if (spec != null)
+                    return faction.loadID == spec.loadID;
+                return MP.IsInMultiplayer && faction.IsPlayer && faction.Hidden && faction.Name == "Spectator";
             }
             catch
             {
                 return false;
             }
+        }
+
+        internal static bool IsSpectatorId(int factionId)
+        {
+            try
+            {
+                Faction spec = TribalsEraStore.HooksInstalled ? TribalsEraStore.Spectator?.Invoke() : null;
+                if (spec == null && mpWorldCompProp != null && mpSpectatorField != null)
+                {
+                    object wc = mpWorldCompProp.GetValue(null);
+                    spec = wc != null ? mpSpectatorField.GetValue(wc) as Faction : null;
+                }
+                if (spec != null)
+                    return factionId == spec.loadID;
+                if (!MP.IsInMultiplayer || Find.FactionManager == null)
+                    return false;
+                var list = Find.FactionManager.AllFactionsListForReading;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var f = list[i];
+                    if (f != null && f.loadID == factionId)
+                        return f.IsPlayer && f.Hidden && f.Name == "Spectator";
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int WorldTicks() => TribalsEraTick.FireClock();
+
+        public static Faction ResolveBanditCampPlayer()
+        {
+            var cur = Faction.OfPlayer;
+            if (!MP.IsInMultiplayer || cur == null || !IsSpectator(cur))
+                return cur;
+            Faction best = null;
+            var all = Find.FactionManager?.AllFactionsListForReading;
+            if (all != null)
+            {
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var f = all[i];
+                    if (f != null && f.IsPlayer && !IsSpectator(f) && (best == null || f.loadID < best.loadID))
+                        best = f;
+                }
+            }
+            return best ?? cur;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileRetryTicks(IEnumerable<CodeInstruction> instr)
+        {
+            var getTicks = AccessTools.PropertyGetter(typeof(TickManager), nameof(TickManager.TicksGame));
+            var worldTicks = AccessTools.Method(typeof(WorldTechLevelCompat), nameof(WorldTicks));
+            foreach (var ci in instr)
+            {
+                if (ci.Calls(getTicks))
+                {
+                    var pop = new CodeInstruction(OpCodes.Pop);
+                    pop.labels.AddRange(ci.labels);
+                    pop.blocks.AddRange(ci.blocks);
+                    yield return pop;
+                    yield return new CodeInstruction(OpCodes.Call, worldTicks);
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileBanditCanUseFaction(IEnumerable<CodeInstruction> instr)
+        {
+            var ofPlayer = AccessTools.PropertyGetter(typeof(Faction), nameof(Faction.OfPlayer));
+            var resolve = AccessTools.Method(typeof(WorldTechLevelCompat), nameof(ResolveBanditCampPlayer));
+            foreach (var ci in instr)
+            {
+                if (ci.Calls(ofPlayer))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, resolve);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    yield return repl;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+        }
+
+        // ---- WTL Host-Synced Settings Helpers ----
+
+        private static object GetEntryObj(object settings, string fieldName)
+        {
+            if (settings == null || settingsType == null) return null;
+            return AccessTools.Field(settingsType, fieldName)?.GetValue(settings);
+        }
+
+        private static object ReadEntryValue(object entry)
+        {
+            if (entry == null) return null;
+            var t = entry.GetType();
+            var f = AccessTools.Field(t, "Value");
+            if (f != null) return f.GetValue(entry);
+            var p = AccessTools.Property(t, "Value");
+            return p?.GetValue(entry);
+        }
+
+        private static void WriteEntryValue(object entry, object value)
+        {
+            if (entry == null) return;
+            var t = entry.GetType();
+            var f = AccessTools.Field(t, "Value");
+            if (f != null) { f.SetValue(entry, value); return; }
+            var p = AccessTools.Property(t, "Value");
+            p?.SetValue(entry, value);
+        }
+
+        internal static WtlSettingsSnapshot CaptureLiveSettings()
+        {
+            var snap = new WtlSettingsSnapshot();
+            var settings = wtlSettingsField?.GetValue(null);
+            if (settings == null) return snap;
+
+            for (int i = 0; i < SyncedFilterFieldNames.Length; i++)
+            {
+                var name = SyncedFilterFieldNames[i];
+                var val = ReadEntryValue(GetEntryObj(settings, name));
+                snap.filters[name] = val is bool b ? b : true;
+            }
+            var off = ReadEntryValue(GetEntryObj(settings, "AlwaysAllowOffworld"));
+            snap.alwaysAllowOffworld = off is bool ob && ob;
+
+            if (ReadEntryValue(GetEntryObj(settings, "Overrides")) is Dictionary<string, TechLevel> ov)
+            {
+                foreach (var kv in ov)
+                    snap.overrides[kv.Key] = kv.Value;
+            }
+            if (ReadEntryValue(GetEntryObj(settings, "FactionsExcluded")) is List<string> ex)
+            {
+                snap.factionsExcluded.AddRange(ex);
+            }
+            return snap;
+        }
+
+        private static bool SnapshotsEqual(WtlSettingsSnapshot a, WtlSettingsSnapshot b)
+        {
+            if (a == null || b == null) return false;
+            if (a.alwaysAllowOffworld != b.alwaysAllowOffworld) return false;
+            if (a.filters.Count != b.filters.Count) return false;
+            foreach (var kv in a.filters)
+            {
+                if (!b.filters.TryGetValue(kv.Key, out var bv) || bv != kv.Value) return false;
+            }
+            if (a.overrides.Count != b.overrides.Count) return false;
+            foreach (var kv in a.overrides)
+            {
+                if (!b.overrides.TryGetValue(kv.Key, out var bv) || bv != kv.Value) return false;
+            }
+            if (a.factionsExcluded.Count != b.factionsExcluded.Count) return false;
+            for (int i = 0; i < a.factionsExcluded.Count; i++)
+            {
+                if (!string.Equals(a.factionsExcluded[i], b.factionsExcluded[i], StringComparison.Ordinal)) return false;
+            }
+            return true;
+        }
+
+        internal static void ApplySettingsSnapshot(WtlSettingsSnapshot snap, bool isSessionApply)
+        {
+            if (snap == null || !IsReady) return;
+            var settings = wtlSettingsField?.GetValue(null);
+            if (settings == null) return;
+
+            if (isSessionApply && localSettingsBackup == null)
+                localSettingsBackup = CaptureLiveSettings();
+
+            var before = CaptureLiveSettings();
+            bool filtersChanged = false;
+            bool levelsChanged = false;
+
+            for (int i = 0; i < SyncedFilterFieldNames.Length; i++)
+            {
+                var name = SyncedFilterFieldNames[i];
+                if (!snap.filters.TryGetValue(name, out var targetVal)) continue;
+                if (!before.filters.TryGetValue(name, out var curVal) || curVal != targetVal)
+                {
+                    WriteEntryValue(GetEntryObj(settings, name), targetVal);
+                    filtersChanged = true;
+                }
+            }
+
+            if (before.alwaysAllowOffworld != snap.alwaysAllowOffworld)
+                WriteEntryValue(GetEntryObj(settings, "AlwaysAllowOffworld"), snap.alwaysAllowOffworld);
+
+            if (ReadEntryValue(GetEntryObj(settings, "Overrides")) is Dictionary<string, TechLevel> liveOv)
+            {
+                bool ovDiff = liveOv.Count != snap.overrides.Count;
+                if (!ovDiff)
+                {
+                    foreach (var kv in snap.overrides)
+                    {
+                        if (!liveOv.TryGetValue(kv.Key, out var cur) || cur != kv.Value) { ovDiff = true; break; }
+                    }
+                }
+                if (ovDiff)
+                {
+                    liveOv.Clear();
+                    foreach (var kv in snap.overrides)
+                        liveOv[kv.Key] = kv.Value;
+                    levelsChanged = true;
+                }
+            }
+
+            if (ReadEntryValue(GetEntryObj(settings, "FactionsExcluded")) is List<string> liveEx)
+            {
+                liveEx.Clear();
+                liveEx.AddRange(snap.factionsExcluded);
+            }
+
+            if (isSessionApply) sessionSettingsApplied = true;
+
+            try
+            {
+                if (levelsChanged) applyLevelsMethod?.Invoke(settings, null);
+                if (filtersChanged) applyFiltersMethod?.Invoke(settings, null);
+            }
+            catch (Exception e)
+            {
+                LogOnce("ApplySettingsSnapshot refresh failed: " + e.Message);
+            }
+        }
+
+        private static void RestoreLocalSettings()
+        {
+            if (!sessionSettingsApplied || localSettingsBackup == null) return;
+            var backup = localSettingsBackup;
+            sessionSettingsApplied = false;
+            localSettingsBackup = null;
+            ApplySettingsSnapshot(backup, isSessionApply: false);
+        }
+
+        private static void PreDoSettingsWindow()
+        {
+            if (!MP.IsInMultiplayer || !sessionSettingsApplied || localSettingsBackup == null || inSettingsWindow)
+                return;
+            inSettingsWindow = true;
+            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false);
+        }
+
+        private static Exception FinalizerDoSettingsWindow(Exception __exception)
+        {
+            if (inSettingsWindow)
+            {
+                inSettingsWindow = false;
+                localSettingsBackup = CaptureLiveSettings();
+                var comp = GameComponent_WorldTechLevelEras.Instance;
+                if (MP.IsInMultiplayer && comp != null && comp.HasSyncedSettings)
+                    ApplySettingsSnapshot(comp.ToSettingsSnapshot(), isSessionApply: true);
+            }
+            return __exception;
+        }
+
+        private static void PostWriteSettings()
+        {
+            try
+            {
+                if (!IsReady || Current.Game == null) return;
+                var comp = GameComponent_WorldTechLevelEras.Instance;
+                if (comp == null) return;
+
+                if (!MP.IsInMultiplayer)
+                {
+                    comp.CaptureLocalSettings();
+                    return;
+                }
+                if (!MP.InInterface) return;
+
+                var localSnap = localSettingsBackup ?? CaptureLiveSettings();
+                if (comp.HasSyncedSettings && SnapshotsEqual(localSnap, comp.ToSettingsSnapshot()))
+                    return;
+
+                var fNames = new List<string>(SyncedFilterFieldNames.Length);
+                var fVals = new List<bool>(SyncedFilterFieldNames.Length);
+                for (int i = 0; i < SyncedFilterFieldNames.Length; i++)
+                {
+                    var n = SyncedFilterFieldNames[i];
+                    fNames.Add(n);
+                    fVals.Add(localSnap.filters.TryGetValue(n, out var v) ? v : true);
+                }
+                var ovOrdered = localSnap.overrides.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList();
+                var ovKeys = ovOrdered.Select(kv => kv.Key).ToArray();
+                var ovVals = ovOrdered.Select(kv => (int)kv.Value).ToArray();
+                var excl = localSnap.factionsExcluded.ToArray();
+
+                SyncWtlSettingsSynced(fNames.ToArray(), fVals.ToArray(), localSnap.alwaysAllowOffworld, ovKeys, ovVals, excl);
+            }
+            catch (Exception e)
+            {
+                LogOnce("PostWriteSettings failed: " + e.Message);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncWtlSettingsSynced(string[] filterNames, bool[] filterVals, bool alwaysAllowOffworld, string[] overrideKeys, int[] overrideVals, string[] factionsExcluded)
+        {
+            var comp = GameComponent_WorldTechLevelEras.Instance;
+            if (comp == null || !IsReady) return;
+            var snap = new WtlSettingsSnapshot { alwaysAllowOffworld = alwaysAllowOffworld };
+            if (filterNames != null && filterVals != null)
+            {
+                int n = Math.Min(filterNames.Length, filterVals.Length);
+                for (int i = 0; i < n; i++)
+                    if (!filterNames[i].NullOrEmpty()) snap.filters[filterNames[i]] = filterVals[i];
+            }
+            if (overrideKeys != null && overrideVals != null)
+            {
+                int n = Math.Min(overrideKeys.Length, overrideVals.Length);
+                for (int i = 0; i < n; i++)
+                    if (!overrideKeys[i].NullOrEmpty()) snap.overrides[overrideKeys[i]] = (TechLevel)overrideVals[i];
+            }
+            if (factionsExcluded != null)
+            {
+                for (int i = 0; i < factionsExcluded.Length; i++)
+                    if (!factionsExcluded[i].NullOrEmpty()) snap.factionsExcluded.Add(factionsExcluded[i]);
+            }
+            comp.ApplyFromSyncedSnapshot(snap);
         }
 
         /// <summary>
@@ -401,23 +801,30 @@ namespace Multiplayer.Compat
 
         private static void PostFactionPush(Faction __result)
         {
-            if (__result != null)
+            if (__result != null && Scribe.mode == LoadSaveMode.Inactive)
                 GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
         }
 
         private static void PostFactionPop(Faction __result)
         {
-            if (__result != null)
+            if (__result != null && Scribe.mode == LoadSaveMode.Inactive)
                 GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
         }
 
         private static void PostFactionChange()
         {
-            GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
+            if (Scribe.mode == LoadSaveMode.Inactive)
+                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
         }
 
         private static void PostClearAllMapsAndWorld()
         {
+            try
+            {
+                (questRetryStatsField?.GetValue(null) as IDictionary)?.Clear();
+            }
+            catch { }
+            RestoreLocalSettings();
             GameComponent_WorldTechLevelEras.Instance = null;
         }
 
@@ -703,6 +1110,106 @@ namespace Multiplayer.Compat
         private int activeFactionId = -1;
         private int lastResearchUiFactionId = -1;
 
+        // Host-synced WorldTechLevelSettings persisted with the game.
+        private bool settingsCaptured;
+        private List<string> syncedFilterNames;
+        private List<bool> syncedFilterValues;
+        private bool syncedAlwaysAllowOffworld;
+        private List<string> syncedOverrideKeys;
+        private List<int> syncedOverrideValues;
+        private List<string> syncedFactionsExcluded;
+
+        public bool HasSyncedSettings => settingsCaptured;
+
+        public void CaptureLocalSettings()
+        {
+            var snap = WorldTechLevelCompat.CaptureLiveSettings();
+            StoreSnapshot(snap);
+        }
+
+        internal void ApplyFromSyncedSnapshot(WorldTechLevelCompat.WtlSettingsSnapshot snap)
+        {
+            StoreSnapshot(snap);
+            if (MP.IsInMultiplayer)
+                WorldTechLevelCompat.ApplySettingsSnapshot(snap, isSessionApply: true);
+        }
+
+        private void StoreSnapshot(WorldTechLevelCompat.WtlSettingsSnapshot snap)
+        {
+            settingsCaptured = true;
+            syncedFilterNames = new List<string>(WorldTechLevelCompat.SyncedFilterFieldNames.Length);
+            syncedFilterValues = new List<bool>(WorldTechLevelCompat.SyncedFilterFieldNames.Length);
+            for (int i = 0; i < WorldTechLevelCompat.SyncedFilterFieldNames.Length; i++)
+            {
+                var n = WorldTechLevelCompat.SyncedFilterFieldNames[i];
+                syncedFilterNames.Add(n);
+                syncedFilterValues.Add(snap.filters.TryGetValue(n, out var v) ? v : true);
+            }
+            syncedAlwaysAllowOffworld = snap.alwaysAllowOffworld;
+            var ov = snap.overrides.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList();
+            syncedOverrideKeys = ov.Select(kv => kv.Key).ToList();
+            syncedOverrideValues = ov.Select(kv => (int)kv.Value).ToList();
+            syncedFactionsExcluded = new List<string>(snap.factionsExcluded);
+        }
+
+        internal WorldTechLevelCompat.WtlSettingsSnapshot ToSettingsSnapshot()
+        {
+            var snap = new WorldTechLevelCompat.WtlSettingsSnapshot
+            {
+                alwaysAllowOffworld = syncedAlwaysAllowOffworld
+            };
+            if (syncedFilterNames != null && syncedFilterValues != null)
+            {
+                int n = Math.Min(syncedFilterNames.Count, syncedFilterValues.Count);
+                for (int i = 0; i < n; i++)
+                    if (!syncedFilterNames[i].NullOrEmpty()) snap.filters[syncedFilterNames[i]] = syncedFilterValues[i];
+            }
+            if (syncedOverrideKeys != null && syncedOverrideValues != null)
+            {
+                int n = Math.Min(syncedOverrideKeys.Count, syncedOverrideValues.Count);
+                for (int i = 0; i < n; i++)
+                    if (!syncedOverrideKeys[i].NullOrEmpty()) snap.overrides[syncedOverrideKeys[i]] = (TechLevel)syncedOverrideValues[i];
+            }
+            if (syncedFactionsExcluded != null)
+                snap.factionsExcluded.AddRange(syncedFactionsExcluded);
+            return snap;
+        }
+
+        private void SyncSessionSettingsOnLoad()
+        {
+            if (!WorldTechLevelCompat.IsReady) return;
+            if (!MP.IsInMultiplayer)
+            {
+                CaptureLocalSettings();
+                return;
+            }
+            if (!settingsCaptured && MP.IsHosting)
+                CaptureLocalSettings();
+            if (settingsCaptured)
+                WorldTechLevelCompat.ApplySettingsSnapshot(ToSettingsSnapshot(), isSessionApply: true);
+        }
+
+        private void StripSpectatorRecords()
+        {
+            if (records == null || records.Count == 0) return;
+            List<int> bad = null;
+            foreach (var kv in records)
+            {
+                if (WorldTechLevelCompat.IsSpectatorId(kv.Key))
+                {
+                    if (bad == null) bad = new List<int>();
+                    bad.Add(kv.Key);
+                }
+            }
+            if (bad != null)
+            {
+                for (int i = 0; i < bad.Count; i++)
+                    records.Remove(bad[i]);
+            }
+            if (activeFactionId >= 0 && WorldTechLevelCompat.IsSpectatorId(activeFactionId))
+                activeFactionId = -1;
+        }
+
         public GameComponent_WorldTechLevelEras(Game game)
         {
             Instance = this;
@@ -811,7 +1318,7 @@ namespace Multiplayer.Compat
 
         public void ApplyFactionContext(Faction newFaction)
         {
-            if (!WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.FactionManager == null)
                 return;
 
             FlushActiveResearchLevels();
@@ -900,8 +1407,9 @@ namespace Multiplayer.Compat
 
         private void SeedAllPlayerFactions()
         {
-            if (!WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.FactionManager == null)
                 return;
+            StripSpectatorRecords();
             EnsureWorldBaseCaptured();
             var factions = Find.FactionManager.AllFactionsListForReading;
             for (int i = 0; i < factions.Count; i++)
@@ -919,6 +1427,7 @@ namespace Multiplayer.Compat
             base.StartedNewGame();
             Instance = this;
             activeFactionId = -1;
+            SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
         }
@@ -928,6 +1437,7 @@ namespace Multiplayer.Compat
             base.LoadedGame();
             Instance = this;
             activeFactionId = -1;
+            SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
         }
@@ -936,6 +1446,7 @@ namespace Multiplayer.Compat
         {
             base.FinalizeInit();
             Instance = this;
+            SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
         }
@@ -950,15 +1461,22 @@ namespace Multiplayer.Compat
             if (Scribe.mode == LoadSaveMode.Saving)
             {
                 FlushActiveResearchLevels();
-                SeedAllPlayerFactions();
+                StripSpectatorRecords();
             }
 
             List<int> ids = null;
             List<WtlFactionEraRecord> vals = null;
             if (Scribe.mode == LoadSaveMode.Saving)
             {
-                ids = records.Keys.ToList();
-                vals = records.Values.ToList();
+                ids = new List<int>(records.Count);
+                vals = new List<WtlFactionEraRecord>(records.Count);
+                foreach (var kv in records)
+                {
+                    if (WorldTechLevelCompat.IsSpectatorId(kv.Key))
+                        continue;
+                    ids.Add(kv.Key);
+                    vals.Add(kv.Value);
+                }
             }
 
             Scribe_Collections.Look(ref ids, "wtlFactionIds", LookMode.Value);
@@ -966,6 +1484,14 @@ namespace Multiplayer.Compat
             Scribe_Values.Look(ref worldBaseEra, "worldBaseEra", TechLevel.Undefined);
             Scribe_Values.Look(ref manualWorldFloor, "manualWorldFloor", TechLevel.Undefined);
             Scribe_Values.Look(ref lastAppliedWorldEra, "lastAppliedWorldEra", TechLevel.Undefined);
+
+            Scribe_Values.Look(ref settingsCaptured, "wtlSettingsCaptured", false, true);
+            Scribe_Collections.Look(ref syncedFilterNames, "wtlFilterNames", LookMode.Value);
+            Scribe_Collections.Look(ref syncedFilterValues, "wtlFilterValues", LookMode.Value);
+            Scribe_Values.Look(ref syncedAlwaysAllowOffworld, "wtlAlwaysAllowOffworld", false, true);
+            Scribe_Collections.Look(ref syncedOverrideKeys, "wtlOverrideKeys", LookMode.Value);
+            Scribe_Collections.Look(ref syncedOverrideValues, "wtlOverrideValues", LookMode.Value);
+            Scribe_Collections.Look(ref syncedFactionsExcluded, "wtlFactionsExcluded", LookMode.Value);
 
             if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
             {
@@ -975,7 +1501,7 @@ namespace Multiplayer.Compat
                     int n = Math.Min(ids.Count, vals.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (vals[i] != null)
+                        if (vals[i] != null && !WorldTechLevelCompat.IsSpectatorId(ids[i]))
                             rebuilt[ids[i]] = vals[i];
                     }
                     records = rebuilt;
@@ -986,8 +1512,7 @@ namespace Multiplayer.Compat
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
                 activeFactionId = -1;
-                SeedAllPlayerFactions();
-                ReapplyCurrentContext();
+                StripSpectatorRecords();
             }
         }
     }

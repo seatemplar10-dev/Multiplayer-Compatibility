@@ -1,24 +1,25 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using UnityEngine;
 using Verse;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
-    /// <summary>Progression: Core by Ferny</summary>
-    /// <see href="https://steamcommunity.com/sharedfiles/filedetails/?id=3301868772"/>
+    /// <summary>Progression: Core by Ferny (ferny.progressioncore, 3301868772) — Row 522 + PC-1 fixes.</summary>
     /// <remarks>
-    /// FIXES row 522 (27 Nov 2026). ProgressionCoreSettings.allPointsToSelectedProject (bool) and researchComplectionPercent (float) are static fields
-    /// loaded from each PC's own mod settings file. The simulation reads them: RitualOutcomeEffectWorker_TribalGathering_Apply_Patch.GatheringProjects
-    /// (allPointsToSelectedProject, tribal gathering Apply) and RitualObligationTargetWorker_AnyGatherSpotForAdvancement_CanUseTargetInternal_Patch
-    /// .NoEnoughResearchProjectsFinished (researchComplectionPercent, advancement gather spot target check). Different values on two PCs = a desync.
-    /// Multiplayer ships the host's settings file at join only (Fix and restart, optional), and a mid-game edit is never synced (row 512 only warns).
-    /// Fix, multiplayer only: a GameComponent keeps the 2 values in the save (the host captures its own values; joiners get them in the host's
-    /// save), both sim methods run with the static fields temporarily set to those values (prefix/finalizer), and a player closing the settings
-    /// window pushes the values through one synced method that sets the component on every PC. Single player reads the local statics exactly as before.
+    /// - Host-syncs ProgressionCoreSettings (allPointsToSelectedProject, researchComplectionPercent) globally in MP (backed up and restored on
+    ///   DoSettingsWindowContents and MemoryUtility.ClearAllMapsAndWorld), plus synced on settings window close.
+    /// - Guards ProgressionCore.ResearchManager_FinishProject_Patch Prefix/Postfix against Spectator.
+    /// - Scopes ProgressionCore.VFETribals_ResearchManager_FinishProject_Patch.RegisterLetter per real player faction via persisted
+    ///   cultureLetterSentFactions instead of inspecting client-local Find.LetterStack.letters (prevents nextLetterID desync).
     /// </remarks>
     [MpCompatFor("ferny.progressioncore")]
     public class ProgressionCore
@@ -26,6 +27,14 @@ namespace Multiplayer.Compat
         private const string LogPrefix = "[MPCompat - Progression Core] ";
         internal static FieldInfo percentField, allField;
         internal static Type modType;
+        private static FieldInfo vfetCultureDefField;
+
+        // Local settings backup restored during DoSettingsWindowContents and on ClearAllMapsAndWorld.
+        private static bool localBackupCaptured;
+        private static float localPercentBackup = 1f;
+        private static bool localAllBackup = true;
+        [ThreadStatic] private static bool inSettingsWindow;
+
         // Set last: until then the component and every patch method return at once.
         internal static volatile bool Active;
 
@@ -52,20 +61,170 @@ namespace Multiplayer.Compat
                 return;
             }
 
+            var defsOfType = AccessTools.TypeByName("ProgressionCore.DefsOf");
+            vfetCultureDefField = defsOfType == null ? null : AccessTools.Field(defsOfType, "VFET_Culture");
+
+            var h = MpCompat.harmony;
+
+            // Keep existing UseSyncedPrefix/RestorePostfix safety wrappers on both sim methods as defense in depth.
             var swap = new HarmonyMethod(typeof(ProgressionCore), nameof(UseSyncedPrefix));
             var restore = new HarmonyMethod(typeof(ProgressionCore), nameof(RestorePostfix));
-            MpCompat.harmony.Patch(gather, prefix: swap, postfix: restore);
-            MpCompat.harmony.Patch(target, prefix: swap, postfix: restore);
-            // Dialog_ModSettings.PreClose calls Mod.WriteSettings; ProgressionCoreMod does not override it. The postfix filters on its mod type.
-            MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Mod), nameof(Mod.WriteSettings)),
+            h.Patch(gather, prefix: swap, postfix: restore);
+            h.Patch(target, prefix: swap, postfix: restore);
+
+            // Global settings window backup/restore + WriteSettings push + ClearAllMapsAndWorld restore.
+            var doSettings = AccessTools.DeclaredMethod(modType, "DoSettingsWindowContents");
+            if (doSettings != null)
+                h.Patch(doSettings,
+                    prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreDoSettingsWindow)),
+                    finalizer: new HarmonyMethod(typeof(ProgressionCore), nameof(FinalizerDoSettingsWindow)));
+
+            h.Patch(AccessTools.DeclaredMethod(typeof(Mod), nameof(Mod.WriteSettings)),
                 postfix: new HarmonyMethod(typeof(ProgressionCore), nameof(WriteSettingsPostfix)));
+
+            var clearAll = AccessTools.Method(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+                h.Patch(clearAll, postfix: new HarmonyMethod(typeof(ProgressionCore), nameof(PostClearAllMapsAndWorld)));
+
+            // PC-1: Spectator guard on ProgressionCore.ResearchManager_FinishProject_Patch Prefix/Postfix.
+            var finPre = AccessTools.Method("ProgressionCore.ResearchManager_FinishProject_Patch:Prefix");
+            var finPost = AccessTools.Method("ProgressionCore.ResearchManager_FinishProject_Patch:Postfix");
+            if (finPre != null)
+                h.Patch(finPre, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreFinishPatchPrefix)));
+            if (finPost != null)
+                h.Patch(finPost, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreFinishPatchPostfix)));
+
+            // PC-1: Per-faction deterministic RegisterLetter (never branch on client-local Find.LetterStack.letters!).
+            var regLetter = AccessTools.Method("ProgressionCore.VFETribals_ResearchManager_FinishProject_Patch:RegisterLetter");
+            if (regLetter != null)
+                h.Patch(regLetter, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreRegisterCultureLetter)));
+
             MP.RegisterSyncMethod(typeof(ProgressionCore), nameof(SyncedSet));
             Active = true;
-            Log.Message(LogPrefix + "row 522: allPointsToSelectedProject and researchComplectionPercent are saved with the game, synced on a settings window close, and read from there in multiplayer");
+            Log.Message(LogPrefix + "row 522 + PC-1: global synced settings, Spectator guards, and per-faction Culture letter tracking active.");
         }
 
         internal static float LocalPercent => (float)percentField.GetValue(null);
         internal static bool LocalAll => (bool)allField.GetValue(null);
+
+        internal static void ApplySessionSettingsGlobally(float percent, bool all)
+        {
+            if (!Active) return;
+            if (!localBackupCaptured)
+            {
+                localPercentBackup = LocalPercent;
+                localAllBackup = LocalAll;
+                localBackupCaptured = true;
+            }
+            percentField.SetValue(null, percent);
+            allField.SetValue(null, all);
+        }
+
+        internal static void RestoreLocalSettings()
+        {
+            if (!localBackupCaptured || !Active) return;
+            localBackupCaptured = false;
+            percentField.SetValue(null, localPercentBackup);
+            allField.SetValue(null, localAllBackup);
+        }
+
+        private static void PreDoSettingsWindow()
+        {
+            if (!MP.IsInMultiplayer || !localBackupCaptured || inSettingsWindow) return;
+            inSettingsWindow = true;
+            percentField.SetValue(null, localPercentBackup);
+            allField.SetValue(null, localAllBackup);
+        }
+
+        private static Exception FinalizerDoSettingsWindow(Exception __exception)
+        {
+            if (inSettingsWindow)
+            {
+                inSettingsWindow = false;
+                localPercentBackup = LocalPercent;
+                localAllBackup = LocalAll;
+                var synced = ProgressionCoreSyncedSettings.Instance;
+                if (MP.IsInMultiplayer && synced != null && synced.captured)
+                {
+                    percentField.SetValue(null, synced.percent);
+                    allField.SetValue(null, synced.all);
+                }
+            }
+            return __exception;
+        }
+
+        private static void PostClearAllMapsAndWorld()
+        {
+            RestoreLocalSettings();
+            ProgressionCoreSyncedSettings.Instance = null;
+        }
+
+        private static bool IsSpectatorContext()
+        {
+            var f = Faction.OfPlayerSilentFail;
+            return f == null || !f.IsPlayer || TribalsEraStore.IsSpectator(f, TribalsEraStore.Spectator());
+        }
+
+        private static bool PreFinishPatchPrefix(out bool __0)
+        {
+            __0 = false;
+            if (MP.IsInMultiplayer && IsSpectatorContext())
+                return false;
+            return true;
+        }
+
+        private static bool PreFinishPatchPostfix()
+        {
+            if (MP.IsInMultiplayer && IsSpectatorContext())
+                return false;
+            return true;
+        }
+
+        private static bool PreRegisterCultureLetter(ResearchProjectDef researchProjectDef)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (IsSpectatorContext()) return false;
+
+            var cultureDef = vfetCultureDefField?.GetValue(null) as ResearchProjectDef;
+            if (cultureDef == null || researchProjectDef != cultureDef) return false;
+
+            var synced = ProgressionCoreSyncedSettings.Instance;
+            var activeFaction = Faction.OfPlayerSilentFail;
+            if (synced == null || activeFaction == null) return false;
+            if (synced.cultureLetterSentFactions.Contains(activeFaction.loadID)) return false;
+
+            var republics = Find.FactionManager.GetFactions(allowHidden: false, allowDefeated: false, allowNonHumanlike: true, minTechLevel: TechLevel.Undefined, allowTemporary: false)
+                .Where(x => x?.def != null && (x.def.defName == "VFEC_EasternRepublic" || x.def.defName == "VFEC_CentralRepublic" || x.def.defName == "VFEC_WesternRepublic"))
+                .OrderBy(x => x.loadID)
+                .ToList();
+
+            if (republics.Count == 0) return false;
+
+            synced.cultureLetterSentFactions.Add(activeFaction.loadID);
+            int delayTicks = Current.ProgramState == ProgramState.Playing ? 60000 : 360000;
+            string formatted = FormatFactionList(republics);
+            Find.LetterStack.ReceiveLetter(
+                "CultureLetterTitle".Translate(),
+                "CultureLetterTitleDesc".Translate(formatted).Resolve(),
+                LetterDefOf.NeutralEvent,
+                null,
+                delayTicks,
+                true);
+            return false;
+        }
+
+        private static string FormatFactionList(List<Faction> factions)
+        {
+            if (factions == null || factions.Count == 0) return "";
+            var sb = new StringBuilder();
+            for (int i = 0; i < factions.Count; i++)
+            {
+                sb.AppendTagged(factions[i].NameColored);
+                if (i < factions.Count - 2) sb.Append(", ");
+                else if (i == factions.Count - 2) sb.Append(" and ");
+            }
+            return sb.ToString();
+        }
 
         // Prefix of both sim methods. MP off or no component: nothing changes (single player reads the local statics as before).
         internal static void UseSyncedPrefix(out (float percent, bool all)? __state)
@@ -81,8 +240,6 @@ namespace Multiplayer.Compat
             allField.SetValue(null, synced.all);
         }
 
-        // Postfix: the two sim methods only read the fields and do not throw in normal play; the next call sets the fields again anyway.
-        // (A Harmony finalizer here dropped the original return value in the D2 run, so a postfix is used.)
         internal static void RestorePostfix((float percent, bool all)? __state)
         {
             if (__state == null)
@@ -99,18 +256,19 @@ namespace Multiplayer.Compat
                 if (!Active || Current.Game == null || __instance == null || __instance.GetType() != modType)
                     return;
                 var synced = ProgressionCoreSyncedSettings.Instance;
+                float pct = (MP.IsInMultiplayer && localBackupCaptured) ? localPercentBackup : LocalPercent;
+                bool all = (MP.IsInMultiplayer && localBackupCaptured) ? localAllBackup : LocalAll;
+
                 if (!MP.IsInMultiplayer)
                 {
-                    // Single player: keep the component current so a game hosted later carries the latest values.
-                    synced?.CaptureLocal();
+                    synced?.StoreValues(pct, all);
                     return;
                 }
-                // Outside the interface (a long event) Multiplayer does not sync, the call would run on this PC only.
                 if (!MP.InInterface || synced == null)
                     return;
-                if (synced.captured && synced.percent == LocalPercent && synced.all == LocalAll)
+                if (synced.captured && synced.percent == pct && synced.all == all)
                     return;
-                SyncedSet(LocalPercent, LocalAll);
+                SyncedSet(pct, all);
             }
             catch (Exception e)
             {
@@ -125,15 +283,15 @@ namespace Multiplayer.Compat
             var synced = ProgressionCoreSyncedSettings.Instance;
             if (synced == null)
                 return;
-            synced.percent = percent;
-            synced.all = all;
-            synced.captured = true;
+            synced.StoreValues(percent, all);
+            if (MP.IsInMultiplayer)
+                ApplySessionSettingsGlobally(percent, all);
             Messages.Message(LogPrefix + "settings changed by a player: " + GenText.ToStringPercent(percent) + " research needed, all gathering points to the selected project: " + all,
                 MessageTypeDefOf.NeutralEvent, false);
         }
     }
 
-    /// <summary>The 2 Progression: Core values the simulation uses in multiplayer, saved with the game (row 522). Inert unless the module is active.</summary>
+    /// <summary>The 2 Progression: Core values + per-faction Culture letter tracker saved with the game (row 522 + PC-1). Inert unless active.</summary>
     public class ProgressionCoreSyncedSettings : GameComponent
     {
         public static ProgressionCoreSyncedSettings Instance;
@@ -141,42 +299,58 @@ namespace Multiplayer.Compat
         public float percent = 1f;
         public bool all = true;
         public bool captured;
+        public HashSet<int> cultureLetterSentFactions = new HashSet<int>();
 
         public ProgressionCoreSyncedSettings(Game game) { }
 
-        public void CaptureLocal()
+        public void StoreValues(float pct, bool allPts)
         {
-            percent = ProgressionCore.LocalPercent;
-            all = ProgressionCore.LocalAll;
+            percent = pct;
+            all = allPts;
             captured = true;
         }
 
-        public override void FinalizeInit()
+        public void CaptureLocal()
         {
-            base.FinalizeInit();
+            StoreValues(ProgressionCore.LocalPercent, ProgressionCore.LocalAll);
+        }
+
+        private void InitSession()
+        {
             Instance = this;
             if (!ProgressionCore.Active)
                 return;
-            // Single player, or the host: take the local values (a game hosted from a single-player load, as RunAndGun row 395 does).
-            // A joiner gets the host's saved values in the host's save and keeps them.
-            if (!MP.IsInMultiplayer || (!captured && MP.IsHosting))
+            if (!MP.IsInMultiplayer)
+            {
+                CaptureLocal();
+                return;
+            }
+            if (!captured && MP.IsHosting)
                 CaptureLocal();
             else if (!captured)
             {
                 captured = true;
                 Log.Message("[MPCompat - Progression Core] row 522: no saved values in this multiplayer save, using the mod defaults on every PC. A player can push theirs by closing the settings window.");
             }
+            if (captured)
+                ProgressionCore.ApplySessionSettingsGlobally(percent, all);
         }
+
+        public override void StartedNewGame() { base.StartedNewGame(); InitSession(); }
+        public override void LoadedGame() { base.LoadedGame(); InitSession(); }
+        public override void FinalizeInit() { base.FinalizeInit(); InitSession(); }
 
         public override void ExposeData()
         {
             base.ExposeData();
-            // forceSave: a value equal to the default must still be written, or a joiner would fall back to its own local value.
+            Instance = this;
             if (!ProgressionCore.Active)
                 return;
             Scribe_Values.Look(ref captured, "captured", false, true);
             Scribe_Values.Look(ref percent, "percent", 1f, true);
             Scribe_Values.Look(ref all, "all", true, true);
+            Scribe_Collections.Look(ref cultureLetterSentFactions, "pcCultureLetterSentFactions", LookMode.Value);
+            cultureLetterSentFactions ??= new HashSet<int>();
         }
     }
 }

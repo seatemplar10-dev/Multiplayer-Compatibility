@@ -970,7 +970,9 @@ namespace Multiplayer.Compat
 
         #region Unsafe long event cancelling
 
-        public static bool AllowedToRunLongEvents { get; private set; } = true;
+        private static int longEventDisallowDepth;
+        private static FieldInfo loadPatchGameToLoadField;
+        public static bool AllowedToRunLongEvents => longEventDisallowDepth == 0;
         private static bool longEventMarkerPatchActive = false;
 
         /// <summary>Patches the methods to cancel the call if it's unsafe to start long events</summary>
@@ -1017,21 +1019,81 @@ namespace Multiplayer.Compat
 
             longEventMarkerPatchActive = true;
 
-            // Patch to MP to mark when to stop long events Perspective: Ores
-            MpCompat.harmony.Patch(AccessTools.DeclaredMethod("Multiplayer.Client.SaveLoad:LoadInMainThread"),
-                prefix: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetDisallowedToRun)),
-                finalizer: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetAllowedToRun)));
+            // Patch both Host (SaveLoad.LoadInMainThread) and Client join/rejoin (Loader.ReloadGame -> LoadPatch.Prefix -> Game.LoadGame)
+            // symmetrically using a nesting counter so Host and Client suppress unsafe long events (e.g. HugsLibController.OnMapInitFinalized,
+            // Perspective: Ores) identically on every MP load/rejoin.
+            var loadInMainThread = AccessTools.DeclaredMethod("Multiplayer.Client.SaveLoad:LoadInMainThread");
+            if (loadInMainThread != null)
+            {
+                MpCompat.harmony.Patch(loadInMainThread,
+                    prefix: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetDisallowedToRun)),
+                    finalizer: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetAllowedToRun)));
+            }
+
+            var loadPatchType = AccessTools.TypeByName("Multiplayer.Client.LoadPatch");
+            loadPatchGameToLoadField = loadPatchType == null ? null : AccessTools.DeclaredField(loadPatchType, "gameToLoad");
+            var loadPatchPrefix = loadPatchType == null ? null : AccessTools.DeclaredMethod(loadPatchType, "Prefix");
+            if (loadPatchPrefix != null)
+            {
+                MpCompat.harmony.Patch(loadPatchPrefix,
+                    prefix: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetDisallowedIfMpLoad)),
+                    finalizer: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetAllowedIfState)));
+            }
+
+            var gameLoadGame = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.LoadGame));
+            if (gameLoadGame != null)
+            {
+                MpCompat.harmony.Patch(gameLoadGame,
+                    prefix: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetDisallowedIfMp)),
+                    finalizer: new HarmonyMethod(typeof(PatchingUtilities), nameof(SetAllowedIfState)));
+            }
         }
 
-        private static void SetDisallowedToRun() => AllowedToRunLongEvents = false;
+        private static void SetDisallowedToRun() => longEventDisallowDepth++;
 
-        private static void SetAllowedToRun() => AllowedToRunLongEvents = true;
+        private static void SetAllowedToRun()
+        {
+            if (longEventDisallowDepth > 0)
+                longEventDisallowDepth--;
+        }
+
+        private static void SetDisallowedIfMpLoad(out bool __state)
+        {
+            bool isMpLoad = (loadPatchGameToLoadField != null && loadPatchGameToLoadField.GetValue(null) != null) || MP.IsInMultiplayer;
+            if (isMpLoad)
+            {
+                longEventDisallowDepth++;
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void SetDisallowedIfMp(out bool __state)
+        {
+            if (MP.IsInMultiplayer)
+            {
+                longEventDisallowDepth++;
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void SetAllowedIfState(bool __state)
+        {
+            if (__state && longEventDisallowDepth > 0)
+                longEventDisallowDepth--;
+        }
 
         private static bool StopSecondHostCall()
         {
-            // Stop the host from running it for the second time. It messes stuff up due to the place it's called from.
-            // It can cause the host to start generating non-local IDs when they should generate local ones. This causes
-            // the host to assign higher IDs than all the connected clients.
+            // Stop unsafe long events (e.g. HugsLibController.OnMapInitFinalized / AllowToolController.MapLoaded)
+            // symmetrically on Host and Client during MP load/rejoin.
             return AllowedToRunLongEvents;
         }
 

@@ -74,6 +74,23 @@ namespace Multiplayer.Compat
         static Func<Faction> realPlayerGetter;
         static FieldInfo instanceField;
         static FieldInfo originalTechLevelsField;
+        static readonly Dictionary<FactionDef, TechLevel> startupPristine = new Dictionary<FactionDef, TechLevel>();
+        static bool startupPristineCaptured;
+        [ThreadStatic] static bool inSwap;
+
+        static void CaptureStartupPristine()
+        {
+            if (startupPristineCaptured) return;
+            var all = DefDatabase<FactionDef>.AllDefsListForReading;
+            if (all == null || all.Count == 0) return;
+            startupPristine.Clear();
+            for (int i = 0; i < all.Count; i++)
+            {
+                var def = all[i];
+                if (def != null) startupPristine[def] = def.techLevel;
+            }
+            startupPristineCaptured = true;
+        }
 
         // ---- install (module constructor) ----
         public static void Install(Harmony harmony)
@@ -93,6 +110,8 @@ namespace Multiplayer.Compat
             originalTechLevelsField = startup == null ? null : AccessTools.DeclaredField(startup, "originalTechLevels");
             instanceField = AccessTools.DeclaredField(compType, "Instance");
 
+            LongEventHandler.ExecuteWhenFinished(CaptureStartupPristine);
+
             var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
             var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
             var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
@@ -105,6 +124,9 @@ namespace Multiplayer.Compat
             harmony.Patch(push, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(PushPostfix)));
             harmony.Patch(pop, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(PopPostfix)));
             harmony.Patch(change, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ChangePostfix)));
+            var clearAll = AccessTools.DeclaredMethod("Verse.Profile.MemoryUtility:ClearAllMapsAndWorld");
+            if (clearAll != null)
+                harmony.Patch(clearAll, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ClearAllPostfix)));
             hooksInstalled = true;
             Log.Message(logPrefix + "row 523: era, points, cornerstones and ethos are kept per player faction in multifaction");
             InstallSave(harmony, compType);
@@ -138,13 +160,46 @@ namespace Multiplayer.Compat
             }
             var expose = AccessTools.DeclaredMethod(compType, "ExposeData");
             if (expose == null) { Log.Error(logPrefix + "row 524: GameComponent_Tribals.ExposeData not found, era store not saved"); return; }
-            harmony.Patch(expose, prefix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ExposePrefix)),
-                postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ExposePostfix)));
+            harmony.Patch(expose,
+                prefix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ExposePrefix)),
+                postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ExposePostfix)),
+                finalizer: new HarmonyMethod(typeof(TribalsEraStore), nameof(ExposeFinalizer)));
             var unload = AccessTools.DeclaredMethod("Verse.Profile.MemoryUtility:UnloadUnusedUnityAssets");
             if (unload != null)
                 harmony.Patch(unload, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(UnloadPostfix)) { priority = Priority.Last });
             else Log.Warning(logPrefix + "row 524: MemoryUtility.UnloadUnusedUnityAssets not found, defs are not re-mirrored after it");
             Log.Message(logPrefix + "row 524: the per-faction era store is saved and loaded");
+        }
+
+        static void ClearAllPostfix()
+        {
+            suppressDef = null;
+            inSwap = false;
+            if (!startupPristineCaptured) return;
+            foreach (var kv in startupPristine)
+            {
+                if (kv.Key != null) kv.Key.techLevel = kv.Value;
+            }
+        }
+
+        static void StripSpectatorRecords(Store store, Faction spectator)
+        {
+            if (store == null) return;
+            List<int> toRemove = null;
+            foreach (var kv in store.records)
+            {
+                if (IsSpectatorId(kv.Key, spectator))
+                {
+                    if (toRemove == null) toRemove = new List<int>();
+                    toRemove.Add(kv.Key);
+                }
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++) store.records.Remove(toRemove[i]);
+            }
+            if (store.eraCurrentFactionId != -1 && IsSpectatorId(store.eraCurrentFactionId, spectator))
+                store.eraCurrentFactionId = -1;
         }
 
         static void ExposePrefix(object __instance)
@@ -155,8 +210,11 @@ namespace Multiplayer.Compat
                 if (Scribe.mode == LoadSaveMode.Saving)
                 {
                     // 1. before the stock nodes are written: the live fields become store[current]
-                    if (!IsActive() || !stores.TryGetValue(__instance, out var store) || store.eraCurrentFactionId == -1) return;
-                    if (!IsSpectatorId(store.eraCurrentFactionId, Spectator())) store.records[store.eraCurrentFactionId] = Snapshot(__instance, null);
+                    if (!IsActive() || !stores.TryGetValue(__instance, out var store)) return;
+                    var spec = Spectator();
+                    StripSpectatorRecords(store, spec);
+                    if (store.eraCurrentFactionId != -1 && !IsSpectatorId(store.eraCurrentFactionId, spec))
+                        store.records[store.eraCurrentFactionId] = Snapshot(__instance, null);
                 }
                 else if (Scribe.mode == LoadSaveMode.PostLoadInit && IsActive())
                 {
@@ -168,19 +226,37 @@ namespace Multiplayer.Compat
             catch (Exception e) { LogOnce("row 524: save/load prefix failed (logged once): " + e); }
         }
 
+        static Exception ExposeFinalizer(Exception __exception)
+        {
+            if (suppressDef != null)
+            {
+                suppressDef.techLevel = suppressLevel;
+                suppressDef = null;
+            }
+            return __exception;
+        }
+
         static void ExposePostfix(object __instance)
         {
             try
             {
-                if (suppressDef != null) { suppressDef.techLevel = suppressLevel; suppressDef = null; }
                 var mode = Scribe.mode;
                 if (mode == LoadSaveMode.Saving)
                 {
-                    if (!stores.TryGetValue(__instance, out var store) || store.eraCurrentFactionId == -1 || !IsActive()) return;
+                    if (!stores.TryGetValue(__instance, out var store) || !IsActive()) return;
+                    var spec = Spectator();
+                    StripSpectatorRecords(store, spec);
+                    if (store.eraCurrentFactionId == -1 && store.records.Count == 0) return;
                     int cur = store.eraCurrentFactionId;
+                    int saveCur = (cur != -1 && !IsSpectatorId(cur, spec)) ? cur : -2;
                     var list = new List<TribalsEraRecordData>();
-                    foreach (var kv in store.records) if (kv.Key != cur) list.Add(ToData(kv.Key, kv.Value));
-                    Scribe_Values.Look(ref cur, "eraCurrentFactionId", -1);
+                    foreach (var kv in store.records)
+                    {
+                        if (IsSpectatorId(kv.Key, spec)) continue;
+                        if (saveCur >= 0 && kv.Key == saveCur) continue;
+                        list.Add(ToData(kv.Key, kv.Value));
+                    }
+                    Scribe_Values.Look(ref saveCur, "eraCurrentFactionId", -1);
                     Scribe_Collections.Look(ref list, "eraStore", LookMode.Deep);
                 }
                 else if (mode == LoadSaveMode.LoadingVars)
@@ -193,6 +269,20 @@ namespace Multiplayer.Compat
                     if (p.currentId == -1) p.list = null;
                     pendings.Add(__instance, p);
                 }
+                else if (mode == LoadSaveMode.PostLoadInit && IsActive())
+                {
+                    // Self-heal existing saves that recorded the Spectator faction ID (e.g. factionId 35).
+                    var spec = Spectator();
+                    if (pendings.TryGetValue(__instance, out var pend))
+                    {
+                        if (pend.list != null)
+                            pend.list.RemoveAll(d => d == null || IsSpectatorId(d.factionId, spec));
+                        if (pend.currentId >= 0 && IsSpectatorId(pend.currentId, spec))
+                            pend.currentId = -2;
+                    }
+                    if (stores.TryGetValue(__instance, out var st))
+                        StripSpectatorRecords(st, spec);
+                }
             }
             catch (Exception e) { LogOnce("row 524: save/load failed (logged once): " + e); }
         }
@@ -201,7 +291,7 @@ namespace Multiplayer.Compat
         {
             try
             {
-                if (Current.Game == null || !fieldsBound || !IsActive()) return;
+                if (Current.Game == null || Scribe.mode != LoadSaveMode.Inactive || !fieldsBound || !IsActive()) return;
                 var comp = CompInstance();
                 if (comp == null || !stores.TryGetValue(comp, out var store) || store.eraCurrentFactionId == -1) return;
                 store.mirrored = false;      // the mod restores every def to its pristine era here; mirror again for the current faction
@@ -273,16 +363,31 @@ namespace Multiplayer.Compat
         /// the first Swap is the first reader of the store; the FinalizeInit loop is part 3). Returns false when no load data is waiting (new game, SP host).</summary>
         static bool SeedFromLoad(object comp, Store store, Faction spectator)
         {
+            if (Scribe.mode != LoadSaveMode.Inactive) return false;
             if (!pendings.TryGetValue(comp, out var pend)) return false;
             pendings.Remove(comp);
             var stock = Snapshot(comp, null);          // the stock nodes: the current faction's values
             if (pend.currentId != -1 && pend.list != null)
             {
+                bool currentIsReal = pend.currentId >= 0 && !IsSpectatorId(pend.currentId, spectator);
                 foreach (var d in pend.list)
-                    if (d.factionId != pend.currentId && !IsSpectatorId(d.factionId, spectator)) store.records[d.factionId] = FromData(d);
-                if (!IsSpectatorId(pend.currentId, spectator)) store.records[pend.currentId] = stock;
-                store.eraCurrentFactionId = pend.currentId;    // the live fields ARE store[currentId] already (same values on every PC)
-                store.seedFactionId = pend.currentId;
+                {
+                    if (d == null) continue;
+                    if (currentIsReal && d.factionId == pend.currentId) continue;
+                    if (IsSpectatorId(d.factionId, spectator)) continue;
+                    store.records[d.factionId] = FromData(d);
+                }
+                if (currentIsReal)
+                {
+                    store.records[pend.currentId] = stock;
+                    store.eraCurrentFactionId = pend.currentId;    // the live fields ARE store[currentId] already (same values on every PC)
+                    store.seedFactionId = pend.currentId;
+                }
+                else
+                {
+                    store.eraCurrentFactionId = -1;
+                    store.seedFactionId = -1;
+                }
             }
             else
             {
@@ -324,12 +429,13 @@ namespace Multiplayer.Compat
         }
 
         // ---- hooks ----
-        static void PushPostfix(Faction __result) { if (__result != null) SafeSwap(); }
-        static void PopPostfix(Faction __result) { if (__result != null) SafeSwap(); }
-        static void ChangePostfix() { SafeSwap(); }
+        static void PushPostfix(Faction __result) { if (__result != null && Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
+        static void PopPostfix(Faction __result) { if (__result != null && Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
+        static void ChangePostfix() { if (Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
 
         static void SafeSwap()
         {
+            if (Scribe.mode != LoadSaveMode.Inactive) return;
             try { Swap(Faction.OfPlayer); }
             catch (Exception e)
             {
@@ -342,7 +448,7 @@ namespace Multiplayer.Compat
         /// <summary>Start of every MPC sim entry of this module: the raw ofPlayer write of SidebarPatch.cs:14 does not go through Push/Pop.</summary>
         public static void Ensure()
         {
-            if (!fieldsBound || !IsActive()) return;
+            if (Scribe.mode != LoadSaveMode.Inactive || !fieldsBound || !IsActive()) return;
             var of = Faction.OfPlayer;
             if (of == null) return;
             var comp = CompInstance();
@@ -350,41 +456,137 @@ namespace Multiplayer.Compat
             SafeSwap();
         }
 
+        /// <summary>Forces a full re-swap and def mirror for the active faction (used after FinalizeInit or era updates).</summary>
+        public static void ForceRefresh()
+        {
+            if (Scribe.mode != LoadSaveMode.Inactive || !fieldsBound || !IsActive()) return;
+            var comp = CompInstance();
+            if (comp != null && stores.TryGetValue(comp, out var store))
+                store.mirrored = false;
+            SafeSwap();
+        }
+
+        /// <summary>Authoritatively updates a player faction's VFET era in both the store and live fields/def mirror.</summary>
+        public static void SetFactionEra(Faction faction, TechLevel newLevel)
+        {
+            if (faction == null || !faction.IsPlayer || !fieldsBound) return;
+            var comp = CompInstance();
+            if (comp == null) return;
+            var spec = Spectator();
+            if (IsSpectator(faction, spec)) return;
+
+            if (IsActive() && Scribe.mode == LoadSaveMode.Inactive)
+            {
+                var store = GetOrCreate(comp, faction, spec);
+                if (!store.records.TryGetValue(faction.loadID, out var rec))
+                    store.records[faction.loadID] = rec = PristineRecord(faction.def);
+                rec.playerTechLevel = newLevel;
+                if (store.eraCurrentFactionId == faction.loadID)
+                    fTech.SetValue(comp, (TechLevel?)newLevel);
+                store.mirrored = false;
+                SafeSwap();
+            }
+            else
+            {
+                fTech.SetValue(comp, (TechLevel?)newLevel);
+                if (faction.def != null) faction.def.techLevel = newLevel;
+            }
+        }
+
+        /// <summary>Reads a real player faction's authoritative era without mutating state.</summary>
+        public static TechLevel? GetFactionEra(Faction faction)
+        {
+            if (faction == null || !faction.IsPlayer) return null;
+            var spec = Spectator();
+            if (IsSpectator(faction, spec)) return null;
+            var comp = CompInstance();
+            if (comp != null && fieldsBound)
+            {
+                if (IsActive() && stores.TryGetValue(comp, out var store))
+                {
+                    if (store.eraCurrentFactionId == faction.loadID)
+                    {
+                        var live = (TechLevel?)fTech.GetValue(comp);
+                        if (live.HasValue && live.Value != TechLevel.Undefined) return live.Value;
+                    }
+                    if (store.records.TryGetValue(faction.loadID, out var rec) && rec.playerTechLevel.HasValue && rec.playerTechLevel.Value != TechLevel.Undefined)
+                        return rec.playerTechLevel.Value;
+                }
+                else if (faction == Faction.OfPlayerSilentFail)
+                {
+                    var live = (TechLevel?)fTech.GetValue(comp);
+                    if (live.HasValue && live.Value != TechLevel.Undefined) return live.Value;
+                }
+            }
+            return Pristine(faction.def) ?? faction.def?.techLevel;
+        }
+
+        /// <summary>Reads a real player faction's authoritative cornerstones list without mutating state.</summary>
+        public static List<Def> GetFactionCornerstones(Faction faction)
+        {
+            if (faction == null || !faction.IsPlayer || !fieldsBound) return null;
+            var spec = Spectator();
+            if (IsSpectator(faction, spec)) return null;
+            var comp = CompInstance();
+            if (comp == null) return null;
+            if (IsActive() && stores.TryGetValue(comp, out var store))
+            {
+                if (store.eraCurrentFactionId != faction.loadID)
+                {
+                    return store.records.TryGetValue(faction.loadID, out var rec) ? rec.cornerstones : null;
+                }
+            }
+            if (fCorner.GetValue(comp) is IEnumerable live)
+            {
+                var res = new List<Def>();
+                foreach (var o in live) if (o is Def d) res.Add(d);
+                return res;
+            }
+            return null;
+        }
+
         public static Store StoreOf(object comp) => comp != null && stores.TryGetValue(comp, out var s) ? s : null;
 
         // ---- the swap ----
         public static void Swap(Faction nw)
         {
-            if (nw == null || !fieldsBound || !IsActive()) return;
+            if (nw == null || Scribe.mode != LoadSaveMode.Inactive || !fieldsBound || !IsActive() || inSwap) return;
             var comp = CompInstance();
             if (comp == null) return;
-            var spectator = Spectator();
-            var store = GetOrCreate(comp, nw, spectator);
-            if (nw.loadID == store.eraCurrentFactionId && store.mirrored) return;
-            swapCount++;
-
-            // 1. write the live fields into the record of the faction that was current (never for the spectator, never def.techLevel)
-            if (store.eraCurrentFactionId != -1 && !IsSpectatorId(store.eraCurrentFactionId, spectator))
-                store.records[store.eraCurrentFactionId] = Snapshot(comp, null);
-
-            // 2. load the record of the new faction into the live fields
-            Record rec;
-            if (IsSpectator(nw, spectator)) rec = PristineRecord(nw.def);
-            else
+            inSwap = true;
+            try
             {
-                if (!store.records.TryGetValue(nw.loadID, out rec))
-                {
-                    // TODO(part 2): old saves (copy of the stock values) and joiners (pristine of the joiner's def) are decided in part 2.
-                    // Part 1: any faction without a record, other than the seeded one, gets the pristine record of its def.
-                    store.records[nw.loadID] = rec = PristineRecord(nw.def);
-                }
-            }
-            Load(comp, rec);
-            store.eraCurrentFactionId = nw.loadID;
+                var spectator = Spectator();
+                var store = GetOrCreate(comp, nw, spectator);
+                if (nw.loadID == store.eraCurrentFactionId && store.mirrored) return;
+                swapCount++;
 
-            // 3. mirror the defs: a function of the current faction only
-            Mirror(store, nw, rec, spectator);
-            store.mirrored = true;
+                // 1. write the live fields into the record of the faction that was current (never for the spectator, never def.techLevel)
+                if (store.eraCurrentFactionId != -1 && !IsSpectatorId(store.eraCurrentFactionId, spectator))
+                    store.records[store.eraCurrentFactionId] = Snapshot(comp, null);
+
+                // 2. load the record of the new faction into the live fields
+                Record rec;
+                if (IsSpectator(nw, spectator)) rec = PristineRecord(nw.def);
+                else
+                {
+                    if (!store.records.TryGetValue(nw.loadID, out rec))
+                    {
+                        store.records[nw.loadID] = rec = PristineRecord(nw.def);
+                    }
+                }
+                Load(comp, rec);
+                store.eraCurrentFactionId = nw.loadID;
+
+                // 3. mirror the defs: a function of the current faction only
+                store.mirrored = false;
+                Mirror(store, nw, rec, spectator);
+                store.mirrored = true;
+            }
+            finally
+            {
+                inSwap = false;
+            }
         }
 
         static Store GetOrCreate(object comp, Faction nw, Faction spectator)
@@ -411,24 +613,31 @@ namespace Multiplayer.Compat
 
         static void Mirror(Store store, Faction nw, Record rec, Faction spectator)
         {
-            if (!testMirrorNewOnly)
+            try
             {
-                var factions = Find.FactionManager.AllFactionsListForReading;
-                var byDef = new Dictionary<FactionDef, Faction>();
-                for (var i = 0; i < factions.Count; i++)
+                if (!testMirrorNewOnly)
                 {
-                    var f = factions[i];
-                    if (f == null || f.def == null || !f.IsPlayer || IsSpectator(f, spectator)) continue;
-                    if (!byDef.TryGetValue(f.def, out var c) || f.loadID < c.loadID) byDef[f.def] = f;
-                }
-                foreach (var kv in byDef)
-                {
-                    var c = kv.Value;
-                    if (!store.records.TryGetValue(c.loadID, out var cr)) store.records[c.loadID] = cr = PristineRecord(c.def);
-                    SetDef(c.def, cr.playerTechLevel);
+                    var factions = Find.FactionManager.AllFactionsListForReading;
+                    var byDef = new Dictionary<FactionDef, Faction>();
+                    for (var i = 0; i < factions.Count; i++)
+                    {
+                        var f = factions[i];
+                        if (f == null || f.def == null || !f.IsPlayer || IsSpectator(f, spectator)) continue;
+                        if (!byDef.TryGetValue(f.def, out var c) || f.loadID < c.loadID) byDef[f.def] = f;
+                    }
+                    foreach (var kv in byDef)
+                    {
+                        var c = kv.Value;
+                        if (!store.records.TryGetValue(c.loadID, out var cr)) store.records[c.loadID] = cr = PristineRecord(c.def);
+                        SetDef(c.def, cr.playerTechLevel);
+                    }
                 }
             }
-            SetDef(nw.def, rec.playerTechLevel);
+            finally
+            {
+                if (nw?.def != null)
+                    SetDef(nw.def, rec?.playerTechLevel);
+            }
         }
 
         static void SetDef(FactionDef def, TechLevel? era)
@@ -480,8 +689,30 @@ namespace Multiplayer.Compat
         }
 
         // ---- helpers ----
-        static bool IsSpectator(Faction f, Faction spectator) => spectator != null && f != null && f.loadID == spectator.loadID;
-        static bool IsSpectatorId(int id, Faction spectator) => spectator != null && spectator.loadID == id;
+        internal static bool IsSpectator(Faction f) => IsSpectator(f, Spectator?.Invoke());
+
+        internal static bool IsSpectator(Faction f, Faction spectator)
+        {
+            if (f == null) return false;
+            if (spectator != null) return f.loadID == spectator.loadID;
+            return MP.IsInMultiplayer && f.IsPlayer && f.Hidden && f.Name == "Spectator";
+        }
+
+        internal static bool IsSpectatorId(int id) => IsSpectatorId(id, Spectator?.Invoke());
+
+        internal static bool IsSpectatorId(int id, Faction spectator)
+        {
+            if (spectator != null) return spectator.loadID == id;
+            if (!MP.IsInMultiplayer || Find.FactionManager == null) return false;
+            var list = Find.FactionManager.AllFactionsListForReading;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var f = list[i];
+                if (f != null && f.loadID == id)
+                    return f.IsPlayer && f.Hidden && f.Name == "Spectator";
+            }
+            return false;
+        }
 
         static bool DefaultIsActive()
         {
@@ -550,8 +781,12 @@ namespace Multiplayer.Compat
 
         static TechLevel? DefaultPristine(FactionDef def)
         {
-            if (def == null || originalTechLevelsField == null) return null;
-            return originalTechLevelsField.GetValue(null) is Dictionary<FactionDef, TechLevel> table && table.TryGetValue(def, out var level) ? level : (TechLevel?)null;
+            if (def == null) return null;
+            if (originalTechLevelsField != null && originalTechLevelsField.GetValue(null) is Dictionary<FactionDef, TechLevel> table && table.TryGetValue(def, out var level))
+                return level;
+            if (startupPristineCaptured && startupPristine.TryGetValue(def, out var snap))
+                return snap;
+            return null;
         }
     }
 

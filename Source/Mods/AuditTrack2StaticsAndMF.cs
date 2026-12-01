@@ -112,6 +112,7 @@ namespace Multiplayer.Compat
 
         private static void RunResets()
         {
+            if (!MP.IsInMultiplayer) return;
             for (int i = 0; i < ResetCallbacks.Count; i++)
             {
                 try { ResetCallbacks[i](); }

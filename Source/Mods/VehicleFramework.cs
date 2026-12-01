@@ -4,12 +4,14 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
 using RimWorld.Planet;
+using Unity.Collections;
 using Verse;
 using Verse.Profile;
 
@@ -256,6 +258,18 @@ namespace Multiplayer.Compat
 
             // 12. Row 493: Vehicles.CellFinderExtended.mapEdgeCells reset on game load.
             PatchMapEdgeCellsReset();
+
+            // 13. Native memory leak fix (SP + MP): skip throwaway VehiclePathingSystem allocation during Map.ExposeData LoadingVars,
+            //     complete PathFinderManager.Dispose() (null-safe + HeuristicGrid + ScalarGrid + BuildingGrid event unsubscribe),
+            //     and complete VehiclePathingSystem.Dispose() / MapRemoved() (ReleaseThread + PathGridDebouncer + costGrid + ThreadLocal).
+            try
+            {
+                PatchNativeMemoryLeakFixes(pathingSystemType, regionGridType);
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}step 13 (native memory leak fixes) not installed: {e}");
+            }
         }
 
         // Row 493 (27 Nov 2026): Vehicles.CellFinderExtended keeps a static List<IntVec3> mapEdgeCells (+ mapEdgeCellsSize).
@@ -697,6 +711,398 @@ namespace Multiplayer.Compat
             if (current != null)
                 notifyTransferablesChanged.Invoke(current, null);
         }
+
+        #region Step 13: Native memory leak fixes (VehiclePathingSystem / PathFinderManager / VehiclePathGrid)
+
+        [ThreadStatic]
+        private static bool inMapConstructDuringLoad;
+
+        private static readonly ConditionalWeakTable<object, StrongBox<bool>> DisposedPathingSystems = new();
+
+        // Piece A: VehiclePathingSystem
+        private static Type vpsType;
+        private static FastInvokeHandler vpsConstructComponents;
+        private static FastInvokeHandler vpsReleaseThread;
+        private static FastInvokeHandler vpsGetPathData;
+        private static FastInvokeHandler vpsGetPathGridDebouncer;
+        private static FastInvokeHandler vpsSetPathGridDebouncer;
+
+        // Piece B: PathFinderManager & BuildingGrid
+        private static AccessTools.FieldRef<object, bool> pfmDisposedField;
+        private static AccessTools.FieldRef<object, Map> pfmMapField;
+        private static AccessTools.FieldRef<object, object> pfmCostGridsField;
+        private static AccessTools.FieldRef<object, object> pfmDirtyGridsField;
+        private static AccessTools.FieldRef<object, object> pfmPathFindersField;
+        private static FastInvokeHandler pfmGetModifierGrid;
+        private static FastInvokeHandler pfmSetModifierGrid;
+        private static FastInvokeHandler pfmGetHeuristicGrid;
+        private static FastInvokeHandler pfmSetHeuristicGrid;
+        private static FastInvokeHandler pfmGetScalarGrid;
+        private static FastInvokeHandler pfmSetScalarGrid;
+        private static Type buildingGridType;
+        private static MethodInfo buildingGridUpdateMethod;
+
+        // Piece C: PathDataContainer / PathData / VehiclePathGrid / RegionData / VehicleRegionGridManager / VehicleRegionGrid
+        private static AccessTools.FieldRef<object, object> pathDataContainerDatasField;
+        private static FastInvokeHandler pathDataGetVehiclePathGrid;
+        private static FastInvokeHandler pathDataGetIsOwner;
+        private static FastInvokeHandler pathDataGetRegionData;
+        private static AccessTools.FieldRef<object, object> regionDataGridManagerField;
+        private static AccessTools.FieldRef<object, object> regionGridManagerNormalField;
+        private static AccessTools.FieldRef<object, object> regionGridManagerBreachField;
+        private static AccessTools.FieldRef<object, object> regionGridAllRegionsYieldedField;
+        private static AccessTools.FieldRef<object, NativeArray<int>> vehiclePathGridCostGridField;
+
+        private static void PatchNativeMemoryLeakFixes(Type pathingSystemType, Type regionGridType)
+        {
+            vpsType = pathingSystemType;
+            var h = MpCompat.harmony;
+            var self = typeof(VehicleFramework);
+
+            // Piece A: prevent throwaway VehiclePathingSystem.ConstructComponents() during Map.ExposeData LoadingVars.
+            var mapConstruct = AccessTools.DeclaredMethod(typeof(Map), nameof(Map.ConstructComponents));
+            var mapExposeComponents = AccessTools.DeclaredMethod(typeof(Map), "ExposeComponents");
+            var vpsConstruct = AccessTools.DeclaredMethod(pathingSystemType, "ConstructComponents", Type.EmptyTypes);
+            var vpsPathDataProp = AccessTools.DeclaredProperty(pathingSystemType, "PathData");
+
+            if (mapConstruct != null && vpsConstruct != null && vpsPathDataProp?.GetGetMethod(true) != null)
+            {
+                vpsConstructComponents = MethodInvoker.GetHandler(vpsConstruct);
+                vpsGetPathData = MethodInvoker.GetHandler(vpsPathDataProp.GetGetMethod(true));
+
+                h.Patch(mapConstruct,
+                    prefix: new HarmonyMethod(self, nameof(PreMapConstructComponents)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(self, nameof(FinMapConstructComponents)) { priority = Priority.Last });
+                h.Patch(vpsConstruct,
+                    prefix: new HarmonyMethod(self, nameof(PreVpsConstructComponents)) { priority = Priority.First });
+                if (mapExposeComponents != null)
+                {
+                    h.Patch(mapExposeComponents,
+                        postfix: new HarmonyMethod(self, nameof(PostMapExposeComponentsEnsureVps)));
+                }
+            }
+
+            // Piece B: complete, null-safe PathFinderManager.Dispose() + HeuristicGrid + ScalarGrid + BuildingGrid event unsubscribe.
+            var pfmType = AccessTools.TypeByName("Vehicles.PathFinderManager");
+            if (pfmType != null)
+            {
+                var pfmDispose = AccessTools.DeclaredMethod(pfmType, "Dispose", Type.EmptyTypes);
+                var modProp = AccessTools.DeclaredProperty(pfmType, "ModifierGrid");
+                var heurProp = AccessTools.DeclaredProperty(pfmType, "HeuristicGrid");
+                var scalProp = AccessTools.DeclaredProperty(pfmType, "ScalarGrid");
+
+                if (pfmDispose != null
+                    && AccessTools.DeclaredField(pfmType, "disposed") != null
+                    && AccessTools.DeclaredField(pfmType, "map") != null
+                    && AccessTools.DeclaredField(pfmType, "costGrids") != null
+                    && AccessTools.DeclaredField(pfmType, "dirtyGrids") != null
+                    && AccessTools.DeclaredField(pfmType, "pathFinders") != null)
+                {
+                    pfmDisposedField = AccessTools.FieldRefAccess<bool>(pfmType, "disposed");
+                    pfmMapField = AccessTools.FieldRefAccess<Map>(pfmType, "map");
+                    pfmCostGridsField = AccessTools.FieldRefAccess<object>(pfmType, "costGrids");
+                    pfmDirtyGridsField = AccessTools.FieldRefAccess<object>(pfmType, "dirtyGrids");
+                    pfmPathFindersField = AccessTools.FieldRefAccess<object>(pfmType, "pathFinders");
+
+                    if (modProp?.GetGetMethod(true) != null) pfmGetModifierGrid = MethodInvoker.GetHandler(modProp.GetGetMethod(true));
+                    if (modProp?.GetSetMethod(true) != null) pfmSetModifierGrid = MethodInvoker.GetHandler(modProp.GetSetMethod(true));
+                    if (heurProp?.GetGetMethod(true) != null) pfmGetHeuristicGrid = MethodInvoker.GetHandler(heurProp.GetGetMethod(true));
+                    if (heurProp?.GetSetMethod(true) != null) pfmSetHeuristicGrid = MethodInvoker.GetHandler(heurProp.GetSetMethod(true));
+                    if (scalProp?.GetGetMethod(true) != null) pfmGetScalarGrid = MethodInvoker.GetHandler(scalProp.GetGetMethod(true));
+                    if (scalProp?.GetSetMethod(true) != null) pfmSetScalarGrid = MethodInvoker.GetHandler(scalProp.GetSetMethod(true));
+
+                    buildingGridType = AccessTools.TypeByName("Vehicles.BuildingGrid");
+                    if (buildingGridType != null)
+                        buildingGridUpdateMethod = AccessTools.DeclaredMethod(buildingGridType, "UpdateBuilding", new[] { typeof(Building) });
+
+                    h.Patch(pfmDispose, prefix: new HarmonyMethod(self, nameof(PrePathFinderManagerDispose)) { priority = Priority.First });
+                }
+            }
+
+            // Piece C: complete VehiclePathingSystem.Dispose() (idempotent) + call Dispose() from MapRemoved().
+            var vpsDispose = AccessTools.DeclaredMethod(pathingSystemType, "Dispose", Type.EmptyTypes);
+            var vpsMapRemoved = AccessTools.DeclaredMethod(pathingSystemType, "MapRemoved", Type.EmptyTypes);
+            var releaseThreadM = AccessTools.DeclaredMethod(pathingSystemType, "ReleaseThread", Type.EmptyTypes);
+            var debouncerProp = AccessTools.DeclaredProperty(pathingSystemType, "PathGridDebouncer");
+
+            if (releaseThreadM != null)
+                vpsReleaseThread = MethodInvoker.GetHandler(releaseThreadM);
+            if (debouncerProp?.GetGetMethod(true) != null)
+                vpsGetPathGridDebouncer = MethodInvoker.GetHandler(debouncerProp.GetGetMethod(true));
+            if (debouncerProp?.GetSetMethod(true) != null)
+                vpsSetPathGridDebouncer = MethodInvoker.GetHandler(debouncerProp.GetSetMethod(true));
+
+            var pathDataContainerType = AccessTools.TypeByName("Vehicles.PathDataContainer");
+            var pathDataType = AccessTools.TypeByName("Vehicles.PathData");
+            var vehiclePathGridType = AccessTools.TypeByName("Vehicles.VehiclePathGrid");
+            var regionDataType = AccessTools.TypeByName("Vehicles.RegionData");
+            var regionGridManagerType = AccessTools.TypeByName("Vehicles.VehicleRegionGridManager");
+
+            if (pathDataContainerType != null && AccessTools.DeclaredField(pathDataContainerType, "pathDatas") != null)
+                pathDataContainerDatasField = AccessTools.FieldRefAccess<object>(pathDataContainerType, "pathDatas");
+
+            if (pathDataType != null)
+            {
+                var vpgGetter = AccessTools.DeclaredPropertyGetter(pathDataType, "VehiclePathGrid");
+                var isOwnerGetter = AccessTools.DeclaredPropertyGetter(pathDataType, "IsOwner");
+                var rdGetter = AccessTools.DeclaredPropertyGetter(pathDataType, "RegionData");
+                if (vpgGetter != null) pathDataGetVehiclePathGrid = MethodInvoker.GetHandler(vpgGetter);
+                if (isOwnerGetter != null) pathDataGetIsOwner = MethodInvoker.GetHandler(isOwnerGetter);
+                if (rdGetter != null) pathDataGetRegionData = MethodInvoker.GetHandler(rdGetter);
+            }
+
+            if (vehiclePathGridType != null && AccessTools.DeclaredField(vehiclePathGridType, "costGrid") != null)
+                vehiclePathGridCostGridField = AccessTools.FieldRefAccess<NativeArray<int>>(vehiclePathGridType, "costGrid");
+
+            if (regionDataType != null && AccessTools.DeclaredField(regionDataType, "regionGridManager") != null)
+                regionDataGridManagerField = AccessTools.FieldRefAccess<object>(regionDataType, "regionGridManager");
+
+            if (regionGridManagerType != null)
+            {
+                if (AccessTools.DeclaredField(regionGridManagerType, "normal") != null)
+                    regionGridManagerNormalField = AccessTools.FieldRefAccess<object>(regionGridManagerType, "normal");
+                if (AccessTools.DeclaredField(regionGridManagerType, "breach") != null)
+                    regionGridManagerBreachField = AccessTools.FieldRefAccess<object>(regionGridManagerType, "breach");
+            }
+
+            if (regionGridType != null && AccessTools.DeclaredField(regionGridType, "allRegionsYielded") != null)
+                regionGridAllRegionsYieldedField = AccessTools.FieldRefAccess<object>(regionGridType, "allRegionsYielded");
+
+            if (vpsDispose != null)
+            {
+                h.Patch(vpsDispose,
+                    prefix: new HarmonyMethod(self, nameof(PreVpsDispose)) { priority = Priority.First },
+                    postfix: new HarmonyMethod(self, nameof(PostVpsDispose)));
+            }
+
+            if (vpsMapRemoved != null)
+            {
+                h.Patch(vpsMapRemoved,
+                    postfix: new HarmonyMethod(self, nameof(PostVpsMapRemoved)));
+            }
+
+            Log.Message($"{LogPrefix}step 13: native memory leak fixes installed (skip throwaway load alloc, full PathFinderManager/VehiclePathingSystem dispose)");
+        }
+
+        private static void PreMapConstructComponents(out bool __state)
+        {
+            if (Scribe.mode == LoadSaveMode.LoadingVars && !inMapConstructDuringLoad)
+            {
+                inMapConstructDuringLoad = true;
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void FinMapConstructComponents(bool __state)
+        {
+            if (__state)
+                inMapConstructDuringLoad = false;
+        }
+
+        private static bool PreVpsConstructComponents()
+        {
+            // During Map.ExposeData(LoadingVars) -> Map.ConstructComponents() -> FillComponents(),
+            // Map.ExposeComponents() immediately overwrites map.components with the scribed list (and re-runs FillComponents()
+            // with inMapConstructDuringLoad == false for any missing component). Skip the 1+ GB throwaway allocation here.
+            return !inMapConstructDuringLoad;
+        }
+
+        private static void PostMapExposeComponentsEnsureVps(Map __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.LoadingVars || __instance == null || vpsType == null || vpsGetPathData == null || vpsConstructComponents == null)
+                return;
+
+            var vps = __instance.GetComponent(vpsType);
+            if (vps != null && vpsGetPathData(vps) == null)
+                vpsConstructComponents(vps);
+        }
+
+        private static bool PrePathFinderManagerDispose(object __instance)
+        {
+            if (__instance == null)
+                return false;
+
+            if (pfmDisposedField(__instance))
+                return false;
+            pfmDisposedField(__instance) = true;
+
+            try
+            {
+                (pfmGetModifierGrid?.Invoke(__instance) as IDisposable)?.Dispose();
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.ModifierGrid dispose failed: {e.Message}"); }
+
+            try
+            {
+                (pfmGetHeuristicGrid?.Invoke(__instance) as IDisposable)?.Dispose();
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.HeuristicGrid dispose failed: {e.Message}"); }
+
+            try
+            {
+                (pfmGetScalarGrid?.Invoke(__instance) as IDisposable)?.Dispose();
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.ScalarGrid dispose failed: {e.Message}"); }
+
+            Map map = pfmMapField(__instance);
+            if (pfmCostGridsField(__instance) is Array costGrids)
+            {
+                for (int i = 0; i < costGrids.Length; i++)
+                {
+                    object cg = costGrids.GetValue(i);
+                    if (cg == null)
+                        continue;
+
+                    if (buildingGridType != null && buildingGridUpdateMethod != null && map?.events != null && buildingGridType.IsInstanceOfType(cg))
+                    {
+                        try
+                        {
+                            var handler = (Action<Building>)Delegate.CreateDelegate(typeof(Action<Building>), cg, buildingGridUpdateMethod);
+                            typeof(MapEvents).GetEvent("BuildingSpawned")?.RemoveEventHandler(map.events, handler);
+                            typeof(MapEvents).GetEvent("BuildingDespawned")?.RemoveEventHandler(map.events, handler);
+                            typeof(MapEvents).GetEvent("BuildingHitPointsChanged")?.RemoveEventHandler(map.events, handler);
+                        }
+                        catch (Exception e) { Log.Warning($"{LogPrefix}BuildingGrid event unsubscribe failed: {e.Message}"); }
+                    }
+
+                    try { (cg as IDisposable)?.Dispose(); }
+                    catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.costGrids[{i}] dispose failed: {e.Message}"); }
+                }
+            }
+
+            if (pfmDirtyGridsField(__instance) is Array dirtyGrids)
+            {
+                for (int i = 0; i < dirtyGrids.Length; i++)
+                {
+                    object dg = dirtyGrids.GetValue(i);
+                    if (dg == null)
+                        continue;
+                    try { (dg as IDisposable)?.Dispose(); }
+                    catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.dirtyGrids[{i}] dispose failed: {e.Message}"); }
+                }
+            }
+
+            if (pfmPathFindersField(__instance) is Array pathFinders)
+            {
+                for (int i = 0; i < pathFinders.Length; i++)
+                {
+                    object pf = pathFinders.GetValue(i);
+                    if (pf == null)
+                        continue;
+                    try { (pf as IDisposable)?.Dispose(); }
+                    catch (Exception e) { Log.Warning($"{LogPrefix}PathFinderManager.pathFinders[{i}] dispose failed: {e.Message}"); }
+                }
+            }
+
+            pfmSetModifierGrid?.Invoke(__instance, new object[] { null });
+            pfmSetHeuristicGrid?.Invoke(__instance, new object[] { null });
+            pfmSetScalarGrid?.Invoke(__instance, new object[] { null });
+            pfmCostGridsField(__instance) = null;
+            pfmDirtyGridsField(__instance) = null;
+            pfmPathFindersField(__instance) = null;
+            return false;
+        }
+
+        private static bool PreVpsDispose(object __instance)
+        {
+            if (__instance == null)
+                return false;
+
+            var flag = DisposedPathingSystems.GetOrCreateValue(__instance);
+            if (flag.Value)
+                return false;
+            flag.Value = true;
+            return true;
+        }
+
+        private static void PostVpsDispose(object __instance)
+        {
+            if (__instance == null)
+                return;
+
+            try { vpsReleaseThread?.Invoke(__instance); }
+            catch (Exception e) { Log.Warning($"{LogPrefix}VehiclePathingSystem.ReleaseThread failed: {e.Message}"); }
+
+            try
+            {
+                if (vpsGetPathGridDebouncer?.Invoke(__instance) is IDisposable debouncer)
+                {
+                    debouncer.Dispose();
+                    vpsSetPathGridDebouncer?.Invoke(__instance, new object[] { null });
+                }
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}VehiclePathingSystem.PathGridDebouncer dispose failed: {e.Message}"); }
+
+            try
+            {
+                object container = vpsGetPathData?.Invoke(__instance);
+                if (container != null && pathDataContainerDatasField != null && pathDataContainerDatasField(container) is Array pathDatas)
+                {
+                    for (int i = 0; i < pathDatas.Length; i++)
+                    {
+                        object pd = pathDatas.GetValue(i);
+                        if (pd == null)
+                            continue;
+
+                        // Dispose NativeArray<int> costGrid in place (~77 MB/map leak).
+                        if (pathDataGetVehiclePathGrid != null && vehiclePathGridCostGridField != null)
+                        {
+                            object vpg = pathDataGetVehiclePathGrid(pd);
+                            if (vpg != null)
+                            {
+                                try
+                                {
+                                    ref NativeArray<int> costGrid = ref vehiclePathGridCostGridField(vpg);
+                                    if (costGrid.IsCreated)
+                                        costGrid.Dispose();
+                                }
+                                catch (Exception e) { Log.Warning($"{LogPrefix}VehiclePathGrid.costGrid dispose failed: {e.Message}"); }
+                            }
+                        }
+
+                        // Dispose ThreadLocal<HashSet<VehicleRegion>> on owner normal & breach VehicleRegionGrids.
+                        if (pathDataGetIsOwner != null && (bool)pathDataGetIsOwner(pd)
+                            && pathDataGetRegionData != null && regionDataGridManagerField != null
+                            && regionGridAllRegionsYieldedField != null)
+                        {
+                            object rd = pathDataGetRegionData(pd);
+                            object rgm = rd != null ? regionDataGridManagerField(rd) : null;
+                            if (rgm != null)
+                            {
+                                if (regionGridManagerNormalField != null)
+                                    DisposeRegionGridThreadLocal(regionGridManagerNormalField(rgm));
+                                if (regionGridManagerBreachField != null)
+                                    DisposeRegionGridThreadLocal(regionGridManagerBreachField(rgm));
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}VehiclePathingSystem.PathData dispose failed: {e.Message}"); }
+        }
+
+        private static void DisposeRegionGridThreadLocal(object regionGrid)
+        {
+            if (regionGrid == null || regionGridAllRegionsYieldedField == null)
+                return;
+            try
+            {
+                (regionGridAllRegionsYieldedField(regionGrid) as IDisposable)?.Dispose();
+            }
+            catch (Exception e) { Log.Warning($"{LogPrefix}VehicleRegionGrid.allRegionsYielded dispose failed: {e.Message}"); }
+        }
+
+        private static void PostVpsMapRemoved(object __instance)
+        {
+            if (__instance is IDisposable disposable)
+                disposable.Dispose();
+        }
+
+        #endregion
 
         private static Type FindType(string name)
             => AccessTools.TypeByName(name) ?? throw new TypeLoadException($"{LogPrefix}type {name} not found");

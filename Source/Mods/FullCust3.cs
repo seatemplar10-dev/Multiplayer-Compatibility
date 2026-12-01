@@ -26,9 +26,34 @@ namespace Multiplayer.Compat
         public static bool NeedsRealPlayerOverride()
             => MP.IsInMultiplayer && (RightPlayerFaction.PlayerFactionCount() >= 2 || IsSpectator(Faction.OfPlayer));
 
+        static bool spectatorLooked, spectatorErrLogged, inInterfaceErrLogged, snapshotErrLogged, inSimErrLogged;
+        static FieldInfo mpGameField, spectatorFactionField;
+        static MethodInfo worldCompGetter;
+
         static Faction Spectator()
         {
-            try { return Traverse.CreateWithType("Multiplayer.Client.Multiplayer").Property("WorldComp").Field("spectatorFaction").GetValue<Faction>(); } catch { return null; }
+            if (!spectatorLooked)
+            {
+                spectatorLooked = true;
+                var mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
+                var wcType = AccessTools.TypeByName("Multiplayer.Client.MultiplayerWorldComp");
+                mpGameField = mpType == null ? null : AccessTools.DeclaredField(mpType, "game");
+                worldCompGetter = mpType == null ? null : AccessTools.DeclaredPropertyGetter(mpType, "WorldComp");
+                spectatorFactionField = wcType == null ? null : AccessTools.DeclaredField(wcType, "spectatorFaction");
+            }
+            if (mpGameField == null || worldCompGetter == null || spectatorFactionField == null)
+                return null;
+            try
+            {
+                if (mpGameField.GetValue(null) == null) return null;
+                var wc = worldCompGetter.Invoke(null, null);
+                return wc == null ? null : spectatorFactionField.GetValue(wc) as Faction;
+            }
+            catch (Exception e)
+            {
+                if (!spectatorErrLogged) { spectatorErrLogged = true; Log.Warning(Log3 + "Spectator lookup failed: " + e.GetType().Name + ": " + e.Message); }
+                return null;
+            }
         }
 
         public static bool IsSpectator(Faction f) => f != null && f == Spectator();
@@ -77,7 +102,12 @@ namespace Multiplayer.Compat
                 inInterfaceGetter = t == null ? null : AccessTools.PropertyGetter(t, "InInterface");
             }
             if (inInterfaceGetter == null) return false;   // cannot tell: act as not in the interface (no ids handed out)
-            try { return (bool)inInterfaceGetter.Invoke(null, null); } catch { return false; }
+            try { return (bool)inInterfaceGetter.Invoke(null, null); }
+            catch (Exception e)
+            {
+                if (!inInterfaceErrLogged) { inInterfaceErrLogged = true; Log.Warning(Log3 + "InInterface reflection failed: " + e.GetType().Name + ": " + e.Message); }
+                return false;
+            }
         }
 
         static void SetMapsFaction(Faction f)
@@ -131,6 +161,7 @@ namespace Multiplayer.Compat
         static MethodInfo getFactionIdM;
 
         // each map's current MP faction via MultiplayerMapComp.GetFactionId(map.zoneManager) (MP MultiplayerMapComp.cs:229-232)
+        // If any map fails to snapshot, record (map, null) so PopMaps restores it to Faction.OfPlayer instead of leaving it stuck on the pushed faction.
         static void SnapshotMaps(List<KeyValuePair<Map, Faction>> saved)
         {
             if (Find.Maps == null) return;
@@ -144,10 +175,20 @@ namespace Multiplayer.Compat
                     var comp = mpCompM.Invoke(null, new object[] { map });
                     if (comp == null) continue;
                     int id = (int)getFactionIdM.Invoke(comp, new object[] { map.zoneManager });
-                    var fac = Find.FactionManager.AllFactionsListForReading.Find(x => x.loadID == id);
-                    if (fac != null) saved.Add(new KeyValuePair<Map, Faction>(map, fac));
+                    var fac = Find.FactionManager?.AllFactionsListForReading.Find(x => x.loadID == id);
+                    if (fac != null)
+                        saved.Add(new KeyValuePair<Map, Faction>(map, fac));
+                    else
+                    {
+                        if (!snapshotErrLogged) { snapshotErrLogged = true; Log.Warning(Log3 + "SnapshotMaps: faction id " + id + " not found for map " + map + ", will fall back to Faction.OfPlayer on PopMaps"); }
+                        saved.Add(new KeyValuePair<Map, Faction>(map, null));
+                    }
                 }
-                catch { }
+                catch (Exception e)
+                {
+                    if (!snapshotErrLogged) { snapshotErrLogged = true; Log.Warning(Log3 + "SnapshotMaps failed for map " + map + " (will fall back to Faction.OfPlayer on PopMaps): " + e.GetType().Name + ": " + e.Message); }
+                    saved.Add(new KeyValuePair<Map, Faction>(map, null));
+                }
             }
         }
 
@@ -162,13 +203,16 @@ namespace Multiplayer.Compat
                 if (saved == null || saved.Count == 0) SetMapsFaction(Faction.OfPlayer);
                 else
                 {
+                    var fallback = Faction.OfPlayer;
                     foreach (var kv in saved)
                     {
                         if (kv.Key == null || Find.Maps == null || !Find.Maps.Contains(kv.Key)) continue;
+                        var restore = kv.Value ?? fallback;
+                        if (restore == null) continue;
                         try
                         {
                             var comp = mpCompM.Invoke(null, new object[] { kv.Key });
-                            if (comp != null) setFactionM.Invoke(comp, new object[] { kv.Value });
+                            if (comp != null) setFactionM.Invoke(comp, new object[] { restore });
                         }
                         catch (Exception e) { Log.Warning("[MPCompat - Simple Warrants] PopMaps: " + e.GetType().Name); }
                     }
@@ -192,7 +236,10 @@ namespace Multiplayer.Compat
                 if (tickingGetter != null && (bool)tickingGetter.Invoke(null, null)) return true;
                 if (execGetter != null && (bool)execGetter.Invoke(null, null)) return true;
             }
-            catch { }
+            catch (Exception e)
+            {
+                if (!inSimErrLogged) { inSimErrLogged = true; Log.Warning(Log3 + "InSimulation reflection failed: " + e.GetType().Name + ": " + e.Message); }
+            }
             return false;
         }
         static bool simLooked;
@@ -363,6 +410,7 @@ namespace Multiplayer.Compat
         static FieldInfo worldTileF;
         static MethodInfo siteOnTileM;
         static FieldInfo leaderF;
+        static bool ownerOfErrLogged;
 
         public static void Init()
         {
@@ -410,7 +458,10 @@ namespace Multiplayer.Compat
                 var site = siteOnTileM?.Invoke(null, new object[] { Convert.ToInt32(worldTileF.GetValue(def)) }) as MapParent;
                 map = site?.Map;
             }
-            catch { }
+            catch (Exception e)
+            {
+                if (!ownerOfErrLogged) { ownerOfErrLogged = true; Log.Warning(FullCust3.Log3 + "MiningOutpost OwnerOf site lookup failed: " + e.GetType().Name + ": " + e.Message); }
+            }
             if (map != null) best = FullVisitRaidCu3.VisitorFaction(map);
             if (best == null && map == null)
             {

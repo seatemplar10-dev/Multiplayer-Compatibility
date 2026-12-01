@@ -205,36 +205,3 @@ namespace Multiplayer.Compat
         }
     }
 }
-
-namespace Multiplayer.Compat
-{
-    /// <summary>Better Research Menu (ferny.noderesearch). ResearchQueueGroups.Sync rewrites the saved research queue (ResearchQueue.DefNames)
-    /// that ResearchQueue.StartNext turns into the active project, so it reaches the sim and the save. It had a Time.realtimeSinceStartup
-    /// 0.4 s throttle (skips at 3x speed and above, differs per PC) and a second caller in the research window (per PC UI). In multiplayer:
-    /// the tick caller (QueueTicker.GameComponentTick, every 60 ticks) always runs, the window caller does nothing.</summary>
-    [MpCompatFor("ferny.noderesearch")]
-    public class BetterResearchMenuCust1
-    {
-        [ThreadStatic] private static bool inTick;
-        public BetterResearchMenuCust1(ModContentPack mod)
-        {
-            var groups = AccessTools.TypeByName("BetterResearchMenu.ResearchQueueGroups");
-            var ticker = AccessTools.TypeByName("BetterResearchMenu.QueueTicker");
-            MpCompat.harmony.Patch(AccessTools.DeclaredMethod(ticker, "GameComponentTick"),
-                prefix: new HarmonyMethod(typeof(BetterResearchMenuCust1), nameof(TickPre)),
-                finalizer: new HarmonyMethod(typeof(BetterResearchMenuCust1), nameof(TickFin)));
-            MpCompat.harmony.Patch(AccessTools.DeclaredMethod(groups, "Sync"),
-                prefix: new HarmonyMethod(typeof(BetterResearchMenuCust1), nameof(SyncPre)));
-            Log.Message("[MPCompat - FULL1127 CU] Better Research Menu: queue group Sync per tick registered");
-        }
-        private static void TickPre() { inTick = true; }
-        private static void TickFin() { inTick = false; }
-        private static bool SyncPre(ref bool force)
-        {
-            if (!MP.IsInMultiplayer) return true;
-            if (!inTick) return false;
-            force = true;
-            return true;
-        }
-    }
-}

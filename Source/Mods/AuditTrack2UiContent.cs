@@ -1754,7 +1754,7 @@ namespace Multiplayer.Compat
     public class AuditT2_RealRuins
     {
         private static Type scannerType, trackerType;
-        private static FieldInfo scanningEnabledF, searchRunningF;
+        private static FieldInfo scanningEnabledF, searchRunningF, signalPendingF, scanDefF, scannerNameF, scanBuildingLabelF, mapIdF;
         private static MethodInfo createQuestM;
 
         public AuditT2_RealRuins(ModContentPack mod)
@@ -1777,13 +1777,31 @@ namespace Multiplayer.Compat
                     }
                 }
 
+                // When RealRuinsPerPcFiles (row 304) is active, BlueprintFinder always returns null and QuestNode_FindBlueprint fails in MP.
+                // Disable StartSearch symmetrically in MP instead of spawning a dead-end host search thread and sending empty CreateQuest(null, 0) commands.
+                bool perPcFilesActive = !LabOff.Row(304) && AccessTools.TypeByName("RealRuins.SnapshotStoreManager") != null;
+
                 trackerType = AccessTools.TypeByName("RealRuins.RuinsScanTracker");
                 if (trackerType != null)
                 {
                     searchRunningF = AccessTools.Field(trackerType, "searchRunning");
+                    signalPendingF = AccessTools.Field(trackerType, "signalPending");
+                    scanDefF = AccessTools.Field(trackerType, "scanDef");
+                    scannerNameF = AccessTools.Field(trackerType, "scannerName");
+                    scanBuildingLabelF = AccessTools.Field(trackerType, "scanBuildingLabel");
+                    mapIdF = AccessTools.Field(trackerType, "mapId");
+
                     var startSearchM = AccessTools.DeclaredMethod(trackerType, "StartSearch");
                     createQuestM = AccessTools.DeclaredMethod(trackerType, "CreateQuest", new[] { typeof(string), typeof(int) });
-                    if (startSearchM != null && createQuestM != null)
+                    if (perPcFilesActive)
+                    {
+                        if (startSearchM != null)
+                        {
+                            h.Patch(startSearchM, prefix: new HarmonyMethod(typeof(AuditT2_RealRuins), nameof(PreStartSearchDisabledByRow304)));
+                            patched++;
+                        }
+                    }
+                    else if (startSearchM != null && createQuestM != null)
                     {
                         MP.RegisterSyncMethod(typeof(AuditT2_RealRuins), nameof(SyncCreateRuinsQuest));
                         h.Patch(startSearchM, prefix: new HarmonyMethod(typeof(AuditT2_RealRuins), nameof(PreStartSearch)));
@@ -1792,7 +1810,9 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Track2UiLog.Ok("Real Ruins", $"synced {patched} scanner/tracker hooks");
+                Track2UiLog.Ok("Real Ruins", perPcFilesActive
+                    ? $"synced {patched} hook(s) (RuinsScanTracker search disabled in MP while row 304 RealRuinsPerPcFiles is active)"
+                    : $"synced {patched} scanner/tracker hooks");
             }
             catch (Exception e)
             {
@@ -1823,6 +1843,21 @@ namespace Multiplayer.Compat
         {
             if (comp != null && scannerType.IsInstanceOfType(comp))
                 scanningEnabledF.SetValue(comp, enabled);
+        }
+
+        private static bool PreStartSearchDisabledByRow304(object __instance)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (__instance != null)
+            {
+                searchRunningF?.SetValue(__instance, false);
+                signalPendingF?.SetValue(__instance, false);
+                scanDefF?.SetValue(__instance, null);
+                scannerNameF?.SetValue(__instance, null);
+                scanBuildingLabelF?.SetValue(__instance, null);
+                mapIdF?.SetValue(__instance, -1);
+            }
+            return false;
         }
 
         private static bool PreStartSearch(object __instance)

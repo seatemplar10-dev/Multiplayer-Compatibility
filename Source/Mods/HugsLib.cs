@@ -1,4 +1,6 @@
-﻿using Verse;
+﻿using HarmonyLib;
+using Multiplayer.API;
+using Verse;
 
 namespace Multiplayer.Compat;
 
@@ -10,7 +12,18 @@ public class HugsLib
 {
     public HugsLib(ModContentPack mod)
     {
-        // Stop the long event from running when it could break stuff.
+        // Stop HugsLibController.OnMapInitFinalized (e.g. AllowToolController.MapLoaded calling synced SetPriority)
+        // symmetrically on both Host and Client whenever MP loads/rejoins or runs in multiplayer.
         PatchingUtilities.CancelCallIfLongEventsAreUnsafe("HugsLib.HugsLibController:OnMapInitFinalized");
+
+        var onMapInitFinalized = AccessTools.Method("HugsLib.HugsLibController:OnMapInitFinalized");
+        if (onMapInitFinalized != null)
+        {
+            MpCompat.harmony.Patch(
+                onMapInitFinalized,
+                prefix: new HarmonyMethod(typeof(HugsLib), nameof(SuppressInMultiplayer)) { priority = Priority.First });
+        }
     }
+
+    private static bool SuppressInMultiplayer() => !MP.IsInMultiplayer;
 }

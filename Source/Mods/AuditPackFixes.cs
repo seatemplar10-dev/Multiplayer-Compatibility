@@ -9,8 +9,13 @@ using System.Xml;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using RimWorld.Planet;
+using Unity.Collections;
 using UnityEngine;
 using Verse;
+using Verse.AI;
+using Verse.AI.Group;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
@@ -81,6 +86,12 @@ namespace Multiplayer.Compat
             RunStep("VEF.Weapons unspawned warcasket-drop guard", () => InstallVefApparelRemovedSpawnedGuard(harmony));
             RunStep("BetterAutocastVPE save-time AreaID guard", () => InstallBetterAutocastSaveAreaGuard(harmony));
             RunStep("Pawn_EquipmentTracker destroyed bondedWeapon cleanup", () => InstallBondedWeaponSaveCleanup(harmony));
+            RunStep("Map/World ExposeComponents IDisposable cleanup", () => InstallExposeComponentsDisposeCleanup(harmony));
+            RunStep("TyranidMod AdvancedBarrierCache native grid dispose", () => InstallTyranidBarrierDispose(harmony));
+            RunStep("LordManager StencilDrawerForCells stale sourceLord cleanup", () => InstallLordStencilDrawerCleanup(harmony));
+            RunStep("AlteredCarbon NeuralData discarded pawn save prune", () => InstallAlteredCarbonSavePrune(harmony));
+            RunStep("GlittertechExpansion WorldComponent_GlittershipChunk singleton reset", () => InstallGlittershipChunkReset(harmony));
+            RunStep("Pawn_FlightTracker.Notify_JobStarted null-job guard", () => InstallFlightTrackerNullJobGuard(harmony));
         }
 
         private static void RunStep(string name, Action action)
@@ -934,6 +945,342 @@ namespace Multiplayer.Compat
                 __instance.bondedWeapon = null;
             }
         }
+
+        #endregion
+
+        #region 17. Universal Map/World.ExposeComponents IDisposable cleanup on LoadingVars
+
+        private static void InstallExposeComponentsDisposeCleanup(Harmony harmony)
+        {
+            var mapExpose = AccessTools.DeclaredMethod(typeof(Map), "ExposeComponents");
+            var worldExpose = AccessTools.DeclaredMethod(typeof(World), nameof(World.ExposeComponents));
+
+            if (mapExpose != null)
+            {
+                harmony.Patch(
+                    mapExpose,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreMapExposeComponentsDispose)) { priority = Priority.First });
+            }
+
+            if (worldExpose != null)
+            {
+                harmony.Patch(
+                    worldExpose,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreWorldExposeComponentsDispose)) { priority = Priority.First });
+            }
+
+            Log.Message($"{Tag}Map/World.ExposeComponents: disposing throwaway IDisposable components before LoadingVars overwrite");
+        }
+
+        private static void PreMapExposeComponentsDispose(Map __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.LoadingVars || __instance?.components == null)
+                return;
+
+            for (int i = __instance.components.Count - 1; i >= 0; i--)
+            {
+                MapComponent comp = __instance.components[i];
+                if (comp is IDisposable disposable)
+                {
+                    try { disposable.Dispose(); }
+                    catch (Exception e) { Log.Warning($"{Tag}Map.ExposeComponents dispose {comp.GetType().FullName} failed: {e.Message}"); }
+                    __instance.components.RemoveAt(i);
+                }
+            }
+        }
+
+        private static void PreWorldExposeComponentsDispose(World __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.LoadingVars)
+                return;
+
+            ClearGlittershipChunkInstance();
+
+            if (__instance?.components == null)
+                return;
+
+            for (int i = __instance.components.Count - 1; i >= 0; i--)
+            {
+                WorldComponent comp = __instance.components[i];
+                if (comp is IDisposable disposable)
+                {
+                    try { disposable.Dispose(); }
+                    catch (Exception e) { Log.Warning($"{Tag}World.ExposeComponents dispose {comp.GetType().FullName} failed: {e.Message}"); }
+                    __instance.components.RemoveAt(i);
+                }
+            }
+        }
+
+        #endregion
+
+        #region 18. TyranidMod.MapComponent_AdvancedBarrierCache native grid dispose on Map.Dispose
+
+        private static Type tyranidBarrierCacheType;
+        private static AccessTools.FieldRef<object, NativeArray<ushort>> tyranidBarrierGridField;
+        private static FieldInfo tyranidActiveCachesField;
+
+        private static void InstallTyranidBarrierDispose(Harmony harmony)
+        {
+            tyranidBarrierCacheType = AccessTools.TypeByName("TyranidMod.MapComponent_AdvancedBarrierCache");
+            if (tyranidBarrierCacheType == null)
+                return;
+
+            if (AccessTools.DeclaredField(tyranidBarrierCacheType, "enemyPathOffsetGrid") == null)
+                return;
+
+            tyranidBarrierGridField = AccessTools.FieldRefAccess<NativeArray<ushort>>(tyranidBarrierCacheType, "enemyPathOffsetGrid");
+            tyranidActiveCachesField = AccessTools.DeclaredField(tyranidBarrierCacheType, "activeCaches");
+
+            var mapDispose = AccessTools.DeclaredMethod(typeof(Map), nameof(Map.Dispose));
+            if (mapDispose == null)
+                return;
+
+            harmony.Patch(
+                mapDispose,
+                postfix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PostMapDisposeTyranidBarrier)));
+            Log.Message($"{Tag}TyranidMod: disposing MapComponent_AdvancedBarrierCache.enemyPathOffsetGrid on Map.Dispose");
+        }
+
+        private static void PostMapDisposeTyranidBarrier(Map __instance)
+        {
+            if (__instance == null || tyranidBarrierCacheType == null)
+                return;
+
+            try
+            {
+                if (tyranidActiveCachesField?.GetValue(null) is IDictionary activeCaches)
+                    activeCaches.Remove(__instance);
+
+                MapComponent comp = __instance.GetComponent(tyranidBarrierCacheType);
+                if (comp != null && tyranidBarrierGridField != null)
+                {
+                    ref NativeArray<ushort> grid = ref tyranidBarrierGridField(comp);
+                    if (grid.IsCreated)
+                        grid.Dispose();
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"{Tag}TyranidMod barrier cache dispose failed: {e.Message}");
+            }
+        }
+
+        #endregion
+
+        #region 19. LordManager StencilDrawerForCells stale sourceLord cleanup
+
+        private static void InstallLordStencilDrawerCleanup(Harmony harmony)
+        {
+            var removeLord = AccessTools.DeclaredMethod(typeof(LordManager), nameof(LordManager.RemoveLord), new[] { typeof(Lord) });
+            var exposeData = AccessTools.DeclaredMethod(typeof(LordManager), nameof(LordManager.ExposeData));
+
+            if (removeLord != null)
+            {
+                harmony.Patch(
+                    removeLord,
+                    postfix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PostLordManagerRemoveLord)));
+            }
+
+            if (exposeData != null)
+            {
+                harmony.Patch(
+                    exposeData,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreLordManagerExposeData)) { priority = Priority.First });
+            }
+
+            Log.Message($"{Tag}LordManager: clearing stale StencilDrawerForCells.sourceLord refs on RemoveLord and save");
+        }
+
+        private static void PostLordManagerRemoveLord(LordManager __instance, Lord oldLord)
+        {
+            if (__instance?.stencilDrawers == null || oldLord == null)
+                return;
+
+            var drawers = __instance.stencilDrawers;
+            for (int i = 0; i < drawers.Count; i++)
+            {
+                var sd = drawers[i];
+                if (sd != null && sd.sourceLord == oldLord)
+                    sd.sourceLord = null;
+            }
+        }
+
+        private static void PreLordManagerExposeData(LordManager __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.Saving || __instance?.stencilDrawers == null)
+                return;
+
+            var drawers = __instance.stencilDrawers;
+            var lords = __instance.lords;
+            for (int i = 0; i < drawers.Count; i++)
+            {
+                var sd = drawers[i];
+                if (sd?.sourceLord != null && (lords == null || !lords.Contains(sd.sourceLord)))
+                    sd.sourceLord = null;
+            }
+        }
+
+        #endregion
+
+        #region 20. AlteredCarbon.NeuralData discarded pawn save prune
+
+        private static FieldInfo acRelationsField;
+        private static FieldInfo acOtherPawnRelationsField;
+        private static FieldInfo acRelatedPawnsField;
+        private static FieldInfo acHostPawnField;
+        private static FieldInfo acRelativeRescueField;
+
+        private static void InstallAlteredCarbonSavePrune(Harmony harmony)
+        {
+            var ndType = AccessTools.TypeByName("AlteredCarbon.NeuralData");
+            if (ndType == null)
+                return;
+
+            var exposeData = AccessTools.DeclaredMethod(ndType, "ExposeData");
+            if (exposeData == null)
+                return;
+
+            acRelationsField = AccessTools.Field(ndType, "relations");
+            acOtherPawnRelationsField = AccessTools.Field(ndType, "otherPawnRelations");
+            acRelatedPawnsField = AccessTools.Field(ndType, "relatedPawns");
+            acHostPawnField = AccessTools.Field(ndType, "hostPawn");
+            acRelativeRescueField = AccessTools.Field(ndType, "relativeInvolvedInRescueQuest");
+
+            harmony.Patch(
+                exposeData,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreAlteredCarbonNeuralDataExposeData)) { priority = Priority.First });
+            Log.Message($"{Tag}AlteredCarbon: pruning discarded pawn references from NeuralData before saving");
+        }
+
+        private static void PreAlteredCarbonNeuralDataExposeData(object __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.Saving || __instance == null)
+                return;
+
+            if (acRelationsField?.GetValue(__instance) is List<DirectPawnRelation> relations)
+            {
+                for (int i = relations.Count - 1; i >= 0; i--)
+                {
+                    var r = relations[i];
+                    if (r == null || r.otherPawn == null || r.otherPawn.Discarded)
+                        relations.RemoveAt(i);
+                }
+            }
+
+            if (acOtherPawnRelationsField?.GetValue(__instance) is Dictionary<DirectPawnRelation, Pawn> otherRels && otherRels.Count > 0)
+            {
+                List<DirectPawnRelation> toRemove = null;
+                foreach (var kv in otherRels)
+                {
+                    if (kv.Key == null || kv.Key.otherPawn == null || kv.Key.otherPawn.Discarded
+                        || kv.Value == null || kv.Value.Discarded)
+                    {
+                        toRemove ??= new List<DirectPawnRelation>();
+                        toRemove.Add(kv.Key);
+                    }
+                }
+                if (toRemove != null)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                        otherRels.Remove(toRemove[i]);
+                }
+            }
+
+            if (acRelatedPawnsField?.GetValue(__instance) is List<Pawn> relatedPawns)
+            {
+                for (int i = relatedPawns.Count - 1; i >= 0; i--)
+                {
+                    var p = relatedPawns[i];
+                    if (p == null || p.Discarded)
+                        relatedPawns.RemoveAt(i);
+                }
+            }
+
+            if (acHostPawnField != null && acHostPawnField.GetValue(__instance) is Pawn hostPawn && hostPawn.Discarded)
+                acHostPawnField.SetValue(__instance, null);
+
+            if (acRelativeRescueField != null && acRelativeRescueField.GetValue(__instance) is Pawn relPawn && relPawn.Discarded)
+                acRelativeRescueField.SetValue(__instance, null);
+        }
+
+        #endregion
+
+        #region 21. USH_GE.WorldComponent_GlittershipChunk singleton reset
+
+        private static MethodInfo glitterChunkInstanceGetter;
+        private static MethodInfo glitterChunkInstanceSetter;
+
+        private static void InstallGlittershipChunkReset(Harmony harmony)
+        {
+            var chunkType = AccessTools.TypeByName("USH_GE.WorldComponent_GlittershipChunk");
+            if (chunkType == null)
+                return;
+
+            glitterChunkInstanceGetter = AccessTools.PropertyGetter(chunkType, "Instance");
+            glitterChunkInstanceSetter = AccessTools.PropertySetter(chunkType, "Instance");
+            if (glitterChunkInstanceSetter == null)
+                return;
+
+            var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+            {
+                harmony.Patch(
+                    clearAll,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(ClearGlittershipChunkInstance)));
+            }
+
+            var ctor = AccessTools.DeclaredConstructor(chunkType, new[] { typeof(World) });
+            if (ctor != null)
+            {
+                harmony.Patch(
+                    ctor,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreGlittershipChunkCtor)) { priority = Priority.First });
+            }
+
+            Log.Message($"{Tag}GlittertechExpansion: clearing stale WorldComponent_GlittershipChunk.Instance across world loads/unloads");
+        }
+
+        private static void ClearGlittershipChunkInstance()
+        {
+            if (glitterChunkInstanceSetter == null)
+                return;
+            try { glitterChunkInstanceSetter.Invoke(null, new object[] { null }); }
+            catch { }
+        }
+
+        private static void PreGlittershipChunkCtor(World world)
+        {
+            if (glitterChunkInstanceGetter == null || glitterChunkInstanceSetter == null)
+                return;
+
+            try
+            {
+                if (glitterChunkInstanceGetter.Invoke(null, null) is WorldComponent existing
+                    && (existing.world != world || Scribe.mode == LoadSaveMode.LoadingVars))
+                {
+                    glitterChunkInstanceSetter.Invoke(null, new object[] { null });
+                }
+            }
+            catch { }
+        }
+
+        #endregion
+
+        #region 22. Pawn_FlightTracker.Notify_JobStarted null-job guard
+
+        private static void InstallFlightTrackerNullJobGuard(Harmony harmony)
+        {
+            var notifyJobStarted = AccessTools.DeclaredMethod(typeof(Pawn_FlightTracker), nameof(Pawn_FlightTracker.Notify_JobStarted), new[] { typeof(Job) });
+            if (notifyJobStarted == null)
+                return;
+
+            harmony.Patch(
+                notifyJobStarted,
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreFlightTrackerNotifyJobStarted)) { priority = Priority.First });
+            Log.Message($"{Tag}Pawn_FlightTracker.Notify_JobStarted: silent null-job guard active");
+        }
+
+        private static bool PreFlightTrackerNotifyJobStarted(Job job) => job != null && job.def != null;
 
         #endregion
     }

@@ -107,13 +107,6 @@ namespace Multiplayer.Compat
         public FullFamilyTreeTech(ModContentPack mod) => FullCust10.PatchTech("FamilyTreeMod.GameComponent_TechEraHistory:GameComponentTick", "Family Tree tech era");
     }
 
-    /// <summary>VFE Tribals Auto Gathering (sk.tribalsautogathering): IsScheduledRitualTechLevelEligible reads the tech level of Faction.OfPlayer.def.</summary>
-    [MpCompatFor("sk.tribalsautogathering")]
-    class FullTribalsAutoTech
-    {
-        public FullTribalsAutoTech(ModContentPack mod) => FullCust10.PatchTech("VFE_Tribals_Auto_Gathering.AutoTribalGatheringGameComponent:IsScheduledRitualTechLevelEligible", "Tribals Auto Gathering tech level");
-    }
-
     /// <summary>UI Rethemed History (lazyfridaystudio.uirethemed.history): CombatRecord.Join/Follow (arg 1 = Threat) and FateOf (arg 1 = Map) test HostileTo(Faction.OfPlayer)
     /// from the game component tick. Each read becomes the faction owning the threat's / the target map (history record only).</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.history")]

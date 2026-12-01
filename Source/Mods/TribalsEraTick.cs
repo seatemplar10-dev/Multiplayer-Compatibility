@@ -79,9 +79,17 @@ namespace Multiplayer.Compat
                         finalizer: new HarmonyMethod(typeof(TribalsEraTick), nameof(ApplyFinalizer)));
                     n++;
                 }
+                // VFET-5: TribalGathering.Apply also reads/writes Find.ResearchManager and spawns VFET_Wildperson with Faction.OfPlayer.
+                var gatheringApply = AccessTools.DeclaredMethod(AccessTools.TypeByName("VFETribals.RitualOutcomeEffectWorker_TribalGathering"), "Apply");
+                if (gatheringApply != null)
+                {
+                    harmony.Patch(gatheringApply, prefix: new HarmonyMethod(typeof(TribalsEraTick), nameof(ApplyPrefix)),
+                        finalizer: new HarmonyMethod(typeof(TribalsEraTick), nameof(ApplyFinalizer)));
+                    n++;
+                }
                 var fp = AccessTools.DeclaredMethod(AccessTools.TypeByName("VFETribals.ResearchManager_FinishProject_Patch"), "Postfix");
                 if (fp != null) { harmony.Patch(fp, prefix: new HarmonyMethod(typeof(TribalsEraTick), nameof(FinishPrefix))); n++; }
-                Log.Message(logPrefix + "row 527: ritual Apply runs under the ritual's player faction and research bookkeeping skips the spectator (" + n + " methods)");
+                Log.Message(logPrefix + "row 527: ritual Apply (AdvanceTo* + TribalGathering) runs under the ritual's player faction and research bookkeeping skips the spectator (" + n + " methods)");
             }
 
             if (!LabOff.Row(528))
@@ -139,9 +147,9 @@ namespace Multiplayer.Compat
             var spectator = TribalsEraStore.Spectator();
             foreach (var id in ids)
             {
-                if (spectator != null && spectator.loadID == id && !testIncludeSpectator) continue;
+                if (!testIncludeSpectator && TribalsEraStore.IsSpectatorId(id, spectator)) continue;
                 var f = Find.FactionManager.AllFactionsListForReading.FirstOrDefault(x => x.loadID == id);
-                if (f != null && f.IsPlayer) result.Add(f);
+                if (f != null && f.IsPlayer && (testIncludeSpectator || !TribalsEraStore.IsSpectator(f, spectator))) result.Add(f);
             }
             return result;
         }
@@ -203,13 +211,18 @@ namespace Multiplayer.Compat
                     {
                         // stock body, under f: FinalizeInit :221-233 without the def write (the def mirror of part 1 owns def.techLevel)
                         if (Faction.OfPlayer.def.techLevel > TechLevel.Animal) researchAll?.Invoke(null, null);
-                        if (cultureField?.GetValue(null) is ResearchProjectDef culture && culture.IsFinished) anyCulture = true;
+                        if (cultureField?.GetValue(null) is ResearchProjectDef culture)
+                        {
+                            if (culture.IsFinished) anyCulture = true;
+                            else if (f?.ideos?.PrimaryIdeo != null) f.ideos.PrimaryIdeo.classicMode = true;
+                        }
                         tryRegister?.Invoke(__instance, null);
                     });
                 }
                 finally { inLoop = false; }
                 if (!ran) return true;
                 if (!anyCulture && Find.IdeoManager != null) Find.IdeoManager.classicMode = true;
+                TribalsEraStore.ForceRefresh();
                 return false;
             }
             catch (Exception e) { LogOnce("row 526: looped FinalizeInit failed (logged once): " + e); return !loopStarted; }   // failed before the loop: run stock
@@ -243,9 +256,9 @@ namespace Multiplayer.Compat
             var lj = jobRitual as LordJob_Ritual;
             var spectator = TribalsEraStore.Spectator();
             var org = lj?.Organizer?.Faction;
-            if (org != null && org.IsPlayer && (spectator == null || org.loadID != spectator.loadID)) return org;
+            if (org != null && org.IsPlayer && !TribalsEraStore.IsSpectator(org, spectator)) return org;
             var f = PlayerFactionForTick.ForMap(lj?.Map);
-            return f != null && f.IsPlayer && (spectator == null || f.loadID != spectator.loadID) ? f : null;
+            return f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f, spectator) ? f : null;
         }
 
         static bool FinishPrefix()
@@ -253,7 +266,7 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || !TribalsEraStore.IsActive()) return true;
             var spectator = TribalsEraStore.Spectator();
             var of = Faction.OfPlayer;
-            return !(spectator != null && of != null && of.loadID == spectator.loadID);
+            return !TribalsEraStore.IsSpectator(of, spectator);
         }
 
         // ---------------- row 528 ----------------
@@ -335,7 +348,7 @@ namespace Multiplayer.Compat
                 TribalsEraStore.Ensure();
                 var spectator = TribalsEraStore.Spectator();
                 var of = Faction.OfPlayer;
-                if (of == null || (spectator != null && of.loadID == spectator.loadID)) return;
+                if (of == null || TribalsEraStore.IsSpectator(of, spectator)) return;
                 if (of.def.techLevel > TechLevel.Animal) researchAll?.Invoke(null, null);
                 var comp = instanceField?.GetValue(null);
                 if (comp != null) tryRegister?.Invoke(comp, null);
