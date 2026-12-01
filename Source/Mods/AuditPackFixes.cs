@@ -560,6 +560,7 @@ namespace Multiplayer.Compat
 
             var dsMainType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.DesignatorShapes");
             var dsDraggerPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignationDragger_UpdateDragCellsIfNeeded");
+            var dsDraggerOnGuiType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignationDragger_DraggerOnGUI");
             var dsSelectPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignatorManager_Select");
             if (dsMainType == null || dsDraggerPatchType == null)
                 return;
@@ -568,6 +569,7 @@ namespace Multiplayer.Compat
             var setSelectedStyle = AccessTools.PropertySetter(typeof(DesignatorManager), nameof(DesignatorManager.SelectedStyle));
             var dsSelectTool = AccessTools.DeclaredMethod(dsMainType, "SelectTool");
             var dsDraggerPrefix = AccessTools.DeclaredMethod(dsDraggerPatchType, "Prefix");
+            var dsDraggerOnGuiPrefix = dsDraggerOnGuiType != null ? AccessTools.DeclaredMethod(dsDraggerOnGuiType, "Prefix") : null;
             var dsSelectPostfix = dsSelectPatchType != null ? AccessTools.DeclaredMethod(dsSelectPatchType, "Postfix") : null;
             draggerLastUpdateFrameField = AccessTools.Field(typeof(DesignationDragger), "lastUpdateFrame");
 
@@ -601,11 +603,23 @@ namespace Multiplayer.Compat
                     finalizer: new HarmonyMethod(typeof(AuditPackFixes), nameof(FinDsAutoSelectPostfix)) { priority = Priority.Last });
             }
 
+            // Note: in DesignatorShapes 1.6+, DesignationDragger_UpdateDragCellsIfNeeded.Prefix and DraggerOnGUI.Prefix
+            // return bool (true = run vanilla DesignationDragger, false = skip vanilla). Must set __result = true when bypassing!
+            string draggerPrefixMethod = dsDraggerPrefix.ReturnType == typeof(bool)
+                ? nameof(PreDsBoolPrefixPassThroughToVanilla)
+                : nameof(PreDsVoidPrefixSkip);
             harmony.Patch(
                 dsDraggerPrefix,
-                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsDraggerUpdatePrefix)) { priority = Priority.First });
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), draggerPrefixMethod) { priority = Priority.First });
 
-            Log.Message($"{Tag}DesignatorShapes <-> UIRethemed.Architect: two-way shape bridge & drag bounds guard active");
+            if (dsDraggerOnGuiPrefix != null && dsDraggerOnGuiPrefix.ReturnType == typeof(bool))
+            {
+                harmony.Patch(
+                    dsDraggerOnGuiPrefix,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsBoolPrefixPassThroughToVanilla)) { priority = Priority.First });
+            }
+
+            Log.Message($"{Tag}DesignatorShapes <-> UIRethemed.Architect: two-way shape bridge & drag bounds guard active (draggerReturn={dsDraggerPrefix.ReturnType.Name})");
         }
 
         private static bool PreTryAddDragCellBounds(IntVec3 c)
@@ -626,25 +640,19 @@ namespace Multiplayer.Compat
             if (__instance?.Dragger != null && draggerLastUpdateFrameField != null)
             {
                 draggerLastUpdateFrameField.SetValue(__instance.Dragger, -1);
-                __instance.Dragger.UpdateDragCellsIfNeeded();
+                if (__instance.Dragger.Dragging)
+                    __instance.Dragger.UpdateDragCellsIfNeeded();
             }
         }
 
-        private static bool PreDsAutoSelectPostfix(out bool __state)
+        private static void PreDsAutoSelectPostfix()
         {
-            if (preferVanillaDrawStyle)
-            {
-                __state = false;
-                return false;
-            }
             inDsAutoSelectDepth++;
-            __state = true;
-            return true;
         }
 
-        private static void FinDsAutoSelectPostfix(bool __state)
+        private static void FinDsAutoSelectPostfix()
         {
-            if (__state && inDsAutoSelectDepth > 0)
+            if (inDsAutoSelectDepth > 0)
                 inDsAutoSelectDepth--;
         }
 
@@ -658,11 +666,20 @@ namespace Multiplayer.Compat
             if (dragger != null && draggerLastUpdateFrameField != null)
             {
                 draggerLastUpdateFrameField.SetValue(dragger, -1);
-                dragger.UpdateDragCellsIfNeeded();
+                if (dragger.Dragging)
+                    dragger.UpdateDragCellsIfNeeded();
             }
         }
 
-        private static bool PreDsDraggerUpdatePrefix() => !preferVanillaDrawStyle;
+        private static bool PreDsBoolPrefixPassThroughToVanilla(ref bool __result)
+        {
+            if (!preferVanillaDrawStyle)
+                return true;
+            __result = true;
+            return false;
+        }
+
+        private static bool PreDsVoidPrefixSkip() => !preferVanillaDrawStyle;
 
         #endregion
 
@@ -782,17 +799,17 @@ namespace Multiplayer.Compat
             Log.Message($"{Tag}AnyPawnCanRepairMechs: guarded WorkIsActive with EverWork check");
         }
 
-        private static bool PreAnyPawnRepairMechsPostfix(ref bool __result, StatRequest req)
+        private static bool PreAnyPawnRepairMechsPostfix(ref bool __0, StatRequest __1)
         {
-            if (__result)
+            if (__0)
                 return false;
 
-            if (req.Thing is Pawn p && p.workSettings != null && !p.workSettings.EverWork)
+            if (__1.Thing is Pawn p && p.workSettings != null && !p.workSettings.EverWork)
             {
                 if (p.RaceProps != null && p.RaceProps.IsMechanoid && p.RaceProps.mechEnabledWorkTypes != null
                     && p.RaceProps.mechEnabledWorkTypes.Contains(WorkTypeDefOf.Smithing))
                 {
-                    __result = true;
+                    __0 = true;
                 }
                 return false;
             }
