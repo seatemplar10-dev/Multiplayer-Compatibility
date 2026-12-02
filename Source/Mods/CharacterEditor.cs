@@ -92,7 +92,9 @@ namespace Multiplayer.Compat
         public CharacterEditor(ModContentPack mod)
         {
             var editorType = AccessTools.TypeByName("CharacterEditor.CEditor");
-            PatchTraitTooltip(editorType, typeof(CharacterEditor));
+            var self = typeof(CharacterEditor);
+            PatchTraitTooltip(editorType, self);
+            PatchInGameMpBlock(editorType, self);
 
             if (LabOff.Row(193)) return;
             multifactionPageType = AccessTools.TypeByName("Multiplayer.Client.Factions.Page_ConfigureStartingPawns_Multifaction");
@@ -118,7 +120,6 @@ namespace Multiplayer.Compat
             ceAssembly = editorType.Assembly;
             gamePlusField = AccessTools.StaticFieldRefAccess<bool>(gamePlus);
 
-            var self = typeof(CharacterEditor);
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Page_ConfigureStartingPawns), nameof(Page_ConfigureStartingPawns.DoWindowContents)),
                 prefix: new HarmonyMethod(self, nameof(PrePageDoWindowContents)));
             // Base PreOpen (the multifaction page calls it): CE's GamePlusPreOpen postfix there must never see our flag,
@@ -353,7 +354,9 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static bool PageOpen => MP.IsInMultiplayer && Find.WindowStack != null && Find.WindowStack.IsOpen(multifactionPageType);
+        private static bool PageOpen => MP.IsInMultiplayer && multifactionPageType != null && Find.WindowStack != null && Find.WindowStack.IsOpen(multifactionPageType);
+
+        private static bool BlockInGameEditor => MP.IsInMultiplayer && Current.ProgramState == ProgramState.Playing && !PageOpen && !gamePlusSetByUs;
 
         private static void PrePageDoWindowContents(Page_ConfigureStartingPawns __instance)
         {
@@ -570,8 +573,40 @@ namespace Multiplayer.Compat
                 MpCompat.harmony.Patch(getTraitTooltip, prefix: new HarmonyMethod(self, nameof(PreGetTraitTooltip)));
         }
 
+        private static void PatchInGameMpBlock(Type editorType, Type self)
+        {
+            var pre = new HarmonyMethod(self, nameof(PreBlockInGameEditor));
+            if (editorType != null)
+            {
+                var startEditor = AccessTools.DeclaredMethod(editorType, "StartEditor", new[] { typeof(Pawn) })
+                    ?? AccessTools.DeclaredMethod(editorType, "StartEditor");
+                if (startEditor != null)
+                {
+                    MpCompat.harmony.Patch(startEditor, prefix: pre);
+                    patchedCeMethods.Add(startEditor);
+                }
+            }
+
+            var beginTeleport = AccessTools.DeclaredMethod("CharacterEditor.PlacingTool:BeginTeleportCustomPawn");
+            if (beginTeleport != null)
+            {
+                MpCompat.harmony.Patch(beginTeleport, prefix: pre);
+                patchedCeMethods.Add(beginTeleport);
+            }
+        }
+
+        private static bool PreBlockInGameEditor()
+        {
+            if (!BlockInGameEditor)
+                return true;
+            RejectOnPage("disabled during an active Multiplayer game (use it on the Settle page for preset loading).");
+            return false;
+        }
+
         private static bool PreGetTraitTooltip(Trait t, ref string __result)
         {
+            if (!MP.IsInMultiplayer)
+                return true;
             if (t == null)
             {
                 __result = "";

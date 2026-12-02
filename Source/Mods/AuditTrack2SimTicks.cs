@@ -743,7 +743,28 @@ namespace Multiplayer.Compat
                 else
                     Log.Warning($"{Track2SimHelpers.Tag} CustomBaseFramework: WorldObjectComp_Plan.CompInspectStringExtra or TryAssignForParent not found");
 
-                Log.Message($"{Track2SimHelpers.Tag} CustomBaseFramework: patched {patched} of 3 sites");
+                // B18 (F7): Plain 3-arg SyncMethod on Verliesmarsch.Starten(List<Pawn>, Map, IntVec3) + CancelIfAnyArgNull.
+                // The Map argument routes the command to that map's AsyncTime clock & issuer faction automatically.
+                var verlies = AccessTools.TypeByName("CustomBaseFramework.Verliesmarsch");
+                if (verlies != null)
+                {
+                    var starten3 = AccessTools.DeclaredMethod(verlies, "Starten", new[] { typeof(List<Pawn>), typeof(Map), typeof(IntVec3) });
+                    if (starten3 != null)
+                    {
+                        MP.RegisterSyncMethod(starten3).CancelIfAnyArgNull();
+                        patched++;
+                    }
+                    else
+                        Log.Warning($"{Track2SimHelpers.Tag} CustomBaseFramework: Verliesmarsch.Starten(List<Pawn>, Map, IntVec3) not found");
+
+                    var leeren = AccessTools.DeclaredMethod(verlies, "Leeren", Type.EmptyTypes);
+                    if (leeren != null)
+                        Track2SMF.RegisterReset(() => leeren.Invoke(null, null));
+                }
+                else
+                    Log.Warning($"{Track2SimHelpers.Tag} CustomBaseFramework: Verliesmarsch not found");
+
+                Log.Message($"{Track2SimHelpers.Tag} CustomBaseFramework: patched {patched} of 4 sites");
             });
         }
 

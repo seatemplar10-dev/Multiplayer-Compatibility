@@ -111,12 +111,7 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(typeof(ResearchPapersCompat), nameof(SyncSettings));
 
             // 1) FactionContext swap hooks for per-faction (papers, projects, ignored).
-            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
-            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
-            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
-            if (push != null) h.Patch(push, postfix: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(PostFactionPush)));
-            if (pop != null) h.Patch(pop, postfix: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(PostFactionPop)));
-            if (change != null) h.Patch(change, postfix: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(PostFactionChange)));
+            MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Normal, h);
 
             // 2) ResearchPapersGameComponent hooks: FinalizeInit, CleanUpPapers, AddPaper, RemovePaper, UpdateResearchProgress, ResetGrowingZones, DeleteBills, ResetPapers.
             var finInit = AccessTools.DeclaredMethod(gcType, "FinalizeInit");
@@ -275,22 +270,10 @@ namespace Multiplayer.Compat
 
         // ---- FactionContext Swap ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_ResearchPapersMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_ResearchPapersMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_ResearchPapersMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
+                GameComponent_ResearchPapersMp.Instance?.SwapToFaction(faction ?? Faction.OfPlayerSilentFail);
         }
 
         // ---- Deterministic Per-Faction FinalizeInit & Caravan-Safe CleanUp ----

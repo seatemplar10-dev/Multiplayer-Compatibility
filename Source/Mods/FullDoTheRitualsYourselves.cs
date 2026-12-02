@@ -170,13 +170,8 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(typeof(FullDoTheRitualsYourselves), nameof(SyncRenamePolicy));
             MP.RegisterSyncMethod(typeof(FullDoTheRitualsYourselves), nameof(SyncUpdatePolicy));
 
-            // 3) Per-faction isolation hooks (FactionContext + WorldComponentTick + RitualStarter.TryStart map scope + read-only UI GetRitualExtraData/GetRitualPolicy).
-            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
-            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
-            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
-            if (push != null) h.Patch(push, postfix: new HarmonyMethod(typeof(FullDoTheRitualsYourselves), nameof(PostFactionPush)));
-            if (pop != null) h.Patch(pop, postfix: new HarmonyMethod(typeof(FullDoTheRitualsYourselves), nameof(PostFactionPop)));
-            if (change != null) h.Patch(change, postfix: new HarmonyMethod(typeof(FullDoTheRitualsYourselves), nameof(PostFactionChange)));
+            // 3) Per-faction isolation hooks (MpLifecycleBridge + WorldComponentTick + RitualStarter.TryStart map scope + read-only UI GetRitualExtraData/GetRitualPolicy).
+            MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Normal, h);
 
             if (mAutoTick != null)
                 h.Patch(mAutoTick, prefix: new HarmonyMethod(typeof(FullDoTheRitualsYourselves), nameof(PreWorldComponentTick)));
@@ -293,22 +288,10 @@ namespace Multiplayer.Compat
 
         // ---- FactionContext Swap Hooks ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_DtryMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_DtryMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_DtryMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
+                GameComponent_DtryMp.Instance?.SwapToFaction(faction ?? Faction.OfPlayerSilentFail);
         }
 
         // ---- Per-Faction WorldComponentTick & Map-Scoped TryStart ----

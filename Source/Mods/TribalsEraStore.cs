@@ -112,18 +112,11 @@ namespace Multiplayer.Compat
 
             LongEventHandler.ExecuteWhenFinished(CaptureStartupPristine);
 
-            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
-            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
-            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
-            if (push == null || pop == null || change == null)
+            if (!MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Early, harmony))
             {
-                Log.Error(logPrefix + "row 523: FactionContext.Push/Pop or MultiplayerGame.ChangeRealPlayerFaction not found, era store not installed");
+                Log.Error(logPrefix + "row 523: MpLifecycleEvents / FactionContext hooks not found, era store not installed");
                 return;
             }
-            // NOT FactionContext.Set: it is a one-line method that Mono can inline into its callers, so a patch there may never run.
-            harmony.Patch(push, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(PushPostfix)));
-            harmony.Patch(pop, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(PopPostfix)));
-            harmony.Patch(change, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ChangePostfix)));
             var clearAll = AccessTools.DeclaredMethod("Verse.Profile.MemoryUtility:ClearAllMapsAndWorld");
             if (clearAll != null)
                 harmony.Patch(clearAll, postfix: new HarmonyMethod(typeof(TribalsEraStore), nameof(ClearAllPostfix)));
@@ -429,9 +422,7 @@ namespace Multiplayer.Compat
         }
 
         // ---- hooks ----
-        static void PushPostfix(Faction __result) { if (__result != null && Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
-        static void PopPostfix(Faction __result) { if (__result != null && Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
-        static void ChangePostfix() { if (Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
+        static void OnFactionContextChanged(Faction faction) { if (Scribe.mode == LoadSaveMode.Inactive) SafeSwap(); }
 
         static void SafeSwap()
         {

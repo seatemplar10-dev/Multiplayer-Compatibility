@@ -93,6 +93,7 @@ namespace Multiplayer.Compat
         private static DiscSettingsSnapshot localBackup;
         private static bool sessionApplied;
         [ThreadStatic] private static bool inSettingsWindow;
+        [ThreadStatic] private static DiscSettingsSnapshot preDrawLocalSnapshot;
         private static readonly Dictionary<Def, List<ResearchProjectDef>> localUiUnlockedResearch = new Dictionary<Def, List<ResearchProjectDef>>();
 
         public DiscoveriesFull1127(ModContentPack mod)
@@ -377,7 +378,7 @@ namespace Multiplayer.Compat
             return snap;
         }
 
-        internal static void ApplySettingsSnapshot(DiscSettingsSnapshot snap, bool isSessionApply)
+        internal static void ApplySettingsSnapshot(DiscSettingsSnapshot snap, bool isSessionApply, bool rebuildCaches = true)
         {
             if (snap == null || !Active) return;
             var s = fModSettings?.GetValue(null);
@@ -399,12 +400,15 @@ namespace Multiplayer.Compat
 
             if (isSessionApply) sessionApplied = true;
 
-            try
+            if (rebuildCaches)
             {
-                buildDiscoveryCache?.Invoke(null, null);
-                invalidateNiceBillTab?.Invoke(null, null);
+                try
+                {
+                    buildDiscoveryCache?.Invoke(null, null);
+                    invalidateNiceBillTab?.Invoke(null, null);
+                }
+                catch { }
             }
-            catch { }
         }
 
         private static bool SettingsEqual(DiscSettingsSnapshot a, DiscSettingsSnapshot b)
@@ -433,7 +437,8 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer || !sessionApplied || localBackup == null || inSettingsWindow) return;
             inSettingsWindow = true;
-            ApplySettingsSnapshot(localBackup, isSessionApply: false);
+            preDrawLocalSnapshot = localBackup;
+            ApplySettingsSnapshot(localBackup, isSessionApply: false, rebuildCaches: false);
         }
 
         private static Exception FinalizerDoSettingsWindow(Exception __exception)
@@ -441,10 +446,15 @@ namespace Multiplayer.Compat
             if (inSettingsWindow)
             {
                 inSettingsWindow = false;
-                localBackup = CaptureLiveSettings();
+                var afterLocal = CaptureLiveSettings();
+                bool localChanged = preDrawLocalSnapshot == null
+                    || !SettingsEqual(preDrawLocalSnapshot, afterLocal)
+                    || preDrawLocalSnapshot.saveToClient != afterLocal.saveToClient;
+                preDrawLocalSnapshot = null;
+                localBackup = afterLocal;
                 var comp = GameComponent_DiscoveriesMp.Instance;
                 if (MP.IsInMultiplayer && comp != null && comp.settingsCaptured)
-                    ApplySettingsSnapshot(comp.ToSnapshot(), isSessionApply: true);
+                    ApplySettingsSnapshot(comp.ToSnapshot(), isSessionApply: true, rebuildCaches: localChanged);
             }
             return __exception;
         }

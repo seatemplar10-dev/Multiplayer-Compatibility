@@ -455,7 +455,7 @@ namespace Multiplayer.Compat
             siteOnTileM = AccessTools.Method(tr, "GetSiteOnTile");
             var h = MpCompat.harmony;
             int n = 0;
-            foreach (var name in new[] { "IssueOffer", "ApplyTruce", "RestoreRelation", "DetermineAttacker", "SettleAttackerRelation", "OnDefenseSuccess" })
+            foreach (var name in new[] { "IssueOffer", "ApplyTruce", "RestoreRelation", "DetermineAttacker", "SettleAttackerRelation", "OnDefenseSuccess", "TurnHostile" })
             {
                 var m = AccessTools.Method(tr, name);
                 if (m == null) { Log.Error(FullCust3.Log3 + "MiningOutpost: " + name + " not found"); continue; }
@@ -488,9 +488,13 @@ namespace Multiplayer.Compat
         {
             Faction best = null;
             Map map = null;
+            int tile = -1;
+            bool hasTile = false;
             try
             {
-                var site = siteOnTileM?.Invoke(null, new object[] { Convert.ToInt32(worldTileF.GetValue(def)) }) as MapParent;
+                tile = Convert.ToInt32(worldTileF.GetValue(def));
+                hasTile = true;
+                var site = siteOnTileM?.Invoke(null, new object[] { tile }) as MapParent;
                 map = site?.Map;
             }
             catch (Exception e)
@@ -502,6 +506,7 @@ namespace Multiplayer.Compat
             {
                 foreach (var c in Find.WorldObjects.Caravans)
                 {
+                    if (c == null || (hasTile && c.Tile.tileId != tile)) continue;
                     var f = c.Faction;
                     if (f == null || !f.IsPlayer || !f.def.isPlayer || FullCust3.IsSpectator(f)) continue;
                     if (best == null || f.loadID < best.loadID) best = f;

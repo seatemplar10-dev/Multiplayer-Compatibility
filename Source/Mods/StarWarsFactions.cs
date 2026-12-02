@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -37,6 +38,7 @@ namespace Multiplayer.Compat
             public object dialog;
             public int step;
             public bool resolved;
+            public Faction targetFaction;
         }
 
         private static readonly List<DialogEntry> entries = new List<DialogEntry>();
@@ -100,7 +102,11 @@ namespace Multiplayer.Compat
                 entrySeq = 0;
             }
             entries.RemoveAll(e => !ReferenceEquals(e.game, game));
-            entries.Add(new DialogEntry { game = game, tick = tick, seq = entrySeq++, dialog = __instance });
+            var cur = Faction.OfPlayerSilentFail;
+            var targetFaction = (cur != null && cur.IsPlayer && !FullCust3.IsSpectator(cur))
+                ? cur
+                : FullCust3.LowestRealPlayer();
+            entries.Add(new DialogEntry { game = game, tick = tick, seq = entrySeq++, dialog = __instance, targetFaction = targetFaction });
             if (entries.Count > 64) entries.RemoveAt(0);
         }
 
@@ -134,7 +140,20 @@ namespace Multiplayer.Compat
             if (entry.resolved || entry.step != step) return;
             var options = (curNode.GetValue(entry.dialog) as DiaNode)?.options;
             if (options == null || index < 0 || index >= options.Count) return;
-            activate.Invoke(options[index], null);
+            bool pushed = false;
+            if (FullCust3.NeedsRealPlayerOverride() && entry.targetFaction != null && entry.targetFaction != Faction.OfPlayerSilentFail)
+            {
+                FullCust3.Push(null, entry.targetFaction);
+                pushed = true;
+            }
+            try
+            {
+                activate.Invoke(options[index], null);
+            }
+            finally
+            {
+                if (pushed) FullCust3.Pop(null);
+            }
         }
     }
 }

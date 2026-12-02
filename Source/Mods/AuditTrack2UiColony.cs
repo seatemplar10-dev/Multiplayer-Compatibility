@@ -1127,7 +1127,12 @@ namespace Multiplayer.Compat
                     var item = nodeItemField.GetValue(node) as ThingDef;
                     var targetPawn = nodePawnTargetField.GetValue(node) as Pawn;
                     if (def != null)
-                        SyncBestowReward(recipient, def, item, targetPawn);
+                    {
+                        var settings = modSettingsField?.GetValue(null);
+                        bool pawnSpecific = settings != null && settingsPawnSpecificField != null && (bool)settingsPawnSpecificField.GetValue(settings);
+                        bool rerollAll = settings != null && settingsRerollBubblesField != null && (bool)settingsRerollBubblesField.GetValue(settings);
+                        SyncBestowReward(recipient, def, item, targetPawn, pawnSpecific, rerollAll);
+                    }
                     SoundDefOf.Quest_Succeded.PlayOneShotOnCamera();
                     __instance.Close(true);
                     break;
@@ -1151,7 +1156,8 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        private static void SyncBestowReward(Pawn recipient, Def rewardDef, ThingDef item, Pawn targetPawn)
+        // B32: Pass pawnSpecific and rerollAll directly as sync arguments instead of reading local settings inside the synced body.
+        private static void SyncBestowReward(Pawn recipient, Def rewardDef, ThingDef item, Pawn targetPawn, bool pawnSpecific, bool rerollAll)
         {
             if (recipient == null || rewardDef == null || stateRewardNodesField == null || addQuirkMethod == null)
                 return;
@@ -1174,8 +1180,6 @@ namespace Multiplayer.Compat
             if (matchedNode == null)
                 return;
 
-            var settings = modSettingsField?.GetValue(null);
-            bool pawnSpecific = settings != null && settingsPawnSpecificField != null && (bool)settingsPawnSpecificField.GetValue(settings);
             if (pawnSpecific)
             {
                 var data = getWantsDataMethod?.Invoke(null, new object[] { recipient });
@@ -1193,7 +1197,6 @@ namespace Multiplayer.Compat
 
             addQuirkMethod.Invoke(null, new object[] { recipient, rewardDef, item, targetPawn });
 
-            bool rerollAll = settings != null && settingsRerollBubblesField != null && (bool)settingsRerollBubblesField.GetValue(settings);
             if (rerollAll)
             {
                 genGlobalBubblesMethod?.Invoke(null, null);
@@ -1756,6 +1759,14 @@ namespace Multiplayer.Compat
 
             if (textChanged)
                 textField.SetValue(__instance, __state.Text);
+
+            // B34 (Step 1): Restore exactPosition, rotation, and scale from __state on dragFinished before SyncUpdateMapText.
+            if (dragFinished)
+            {
+                exactPosField.SetValue(__instance, __state.ExactPos);
+                rotationField.SetValue(__instance, __state.Rotation);
+                scaleField.SetValue(__instance, __state.Scale);
+            }
 
             if (textChanged || dragFinished)
                 SyncUpdateMapText(__instance, newPos.x, newPos.y, newPos.z, newRot, newScale, newText);

@@ -93,6 +93,7 @@ namespace Multiplayer.Compat
         private static BrmSettingsSnapshot localSettingsBackup;
         private static bool sessionSettingsApplied;
         [ThreadStatic] private static bool inSettingsWindow;
+        [ThreadStatic] private static BrmSettingsSnapshot preDrawLocalSnapshot;
         [ThreadStatic] private static bool inTick;
         [ThreadStatic] private static bool inBrmSwap;
         [ThreadStatic] private static bool suppressStateExposeWrite;
@@ -244,12 +245,7 @@ namespace Multiplayer.Compat
                 h.Patch(setProjPost, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreSetCurrentProjectTip)));
 
             // 4) BRM-4 & Agent B: Per-faction queue store + QueueTicker + ResearchQueueGroups.Sync + synced UI actions.
-            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
-            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
-            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
-            if (push != null) h.Patch(push, postfix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PostFactionPush)));
-            if (pop != null) h.Patch(pop, postfix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PostFactionPop)));
-            if (change != null) h.Patch(change, postfix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PostFactionChange)));
+            MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Normal, h);
 
             var tickerTick = AccessTools.DeclaredMethod(queueTickerType, "GameComponentTick");
             if (tickerTick != null)
@@ -401,7 +397,7 @@ namespace Multiplayer.Compat
             return snap;
         }
 
-        internal static void ApplySettingsSnapshot(BrmSettingsSnapshot snap, bool isSessionApply)
+        internal static void ApplySettingsSnapshot(BrmSettingsSnapshot snap, bool isSessionApply, bool rebuildCaches = true)
         {
             if (snap == null || !Active) return;
             var s = modSettingsField?.GetValue(null);
@@ -426,8 +422,11 @@ namespace Multiplayer.Compat
 
             if (isSessionApply) sessionSettingsApplied = true;
 
-            try { updateEmergenceNodesMethod?.Invoke(null, null); }
-            catch (Exception e) { Log.Warning(LogPrefix + "UpdateEmergenceNodes failed: " + e.Message); }
+            if (rebuildCaches)
+            {
+                try { updateEmergenceNodesMethod?.Invoke(null, null); }
+                catch (Exception e) { Log.Warning(LogPrefix + "UpdateEmergenceNodes failed: " + e.Message); }
+            }
         }
 
         private static bool SettingsEqual(BrmSettingsSnapshot a, BrmSettingsSnapshot b)
@@ -460,7 +459,8 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer || !sessionSettingsApplied || localSettingsBackup == null || inSettingsWindow) return;
             inSettingsWindow = true;
-            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false);
+            preDrawLocalSnapshot = localSettingsBackup;
+            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false, rebuildCaches: false);
         }
 
         private static Exception FinalizerDoSettingsWindow(Exception __exception)
@@ -468,10 +468,13 @@ namespace Multiplayer.Compat
             if (inSettingsWindow)
             {
                 inSettingsWindow = false;
-                localSettingsBackup = CaptureLiveSettings();
+                var afterLocal = CaptureLiveSettings();
+                bool localChanged = preDrawLocalSnapshot == null || !SettingsEqual(preDrawLocalSnapshot, afterLocal);
+                preDrawLocalSnapshot = null;
+                localSettingsBackup = afterLocal;
                 var comp = GameComponent_BrmMultiplayer.Instance;
                 if (MP.IsInMultiplayer && comp != null && comp.settingsCaptured)
-                    ApplySettingsSnapshot(comp.ToSettingsSnapshot(), isSessionApply: true);
+                    ApplySettingsSnapshot(comp.ToSettingsSnapshot(), isSessionApply: true, rebuildCaches: localChanged);
             }
             return __exception;
         }
@@ -803,22 +806,10 @@ namespace Multiplayer.Compat
 
         // ---- BRM-4: Per-Faction Queue Swapping, QueueTicker, ResearchQueueGroups.Sync & Synced Queue UI ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_BrmMultiplayer.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_BrmMultiplayer.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_BrmMultiplayer.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
+                GameComponent_BrmMultiplayer.Instance?.SwapToFaction(faction ?? Faction.OfPlayerSilentFail);
         }
 
         private static bool PreQueueTickerTick(object __instance)

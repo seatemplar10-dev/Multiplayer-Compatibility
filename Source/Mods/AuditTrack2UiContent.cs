@@ -336,6 +336,7 @@ namespace Multiplayer.Compat
         private static PropertyInfo combatWcInstProp;
         private static MethodInfo payTributeM, spawnWarplatformM, getPlayerEngineM;
         private static FieldInfo engineLockedF, tributeDemandTickF, salvagerDelayDaysF;
+        private static System.WeakReference<Dialog_NodeTree> trackedTributeDialog;
 
         // Designator_GenerateEmptyOrbit
         private static Type genEmptyOrbitType, internalDefOfType;
@@ -695,13 +696,17 @@ namespace Multiplayer.Compat
             }
         }
 
+        // B28: Close ONLY the tracked VGE2 tribute dialog (never unrelated Dialog_NodeTree windows).
         private static void CloseTributeDialogs()
         {
-            var windows = Find.WindowStack?.Windows;
-            if (windows == null) return;
-            for (int i = windows.Count - 1; i >= 0; i--)
-                if (windows[i] is Dialog_NodeTree dlg)
+            var dlgRef = trackedTributeDialog;
+            trackedTributeDialog = null;
+            if (dlgRef != null && dlgRef.TryGetTarget(out var dlg) && dlg != null)
+            {
+                var windows = Find.WindowStack?.Windows;
+                if (windows != null && windows.Contains(dlg))
                     dlg.Close(false);
+            }
         }
 
         private static bool PrePayTribute(Map map)
@@ -736,10 +741,12 @@ namespace Multiplayer.Compat
 
         private static void PostShowTributeDialog(bool postponed)
         {
-            if (!MP.IsInMultiplayer || postponed) return;
+            if (!MP.IsInMultiplayer) return;
             var windows = Find.WindowStack?.Windows;
             if (windows == null || windows.Count == 0) return;
             if (windows[windows.Count - 1] is not Dialog_NodeTree dlg) return;
+            trackedTributeDialog = new System.WeakReference<Dialog_NodeTree>(dlg);
+            if (postponed) return;
             var curNode = AccessTools.Field(typeof(Dialog_NodeTree), "curNode")?.GetValue(dlg) as DiaNode;
             if (curNode?.options == null || curNode.options.Count < 3) return;
             // Option 0 = Pay (already calls PayTribute -> synced), Option 1 = Postpone, Option 2 = Refuse (calls SpawnActiveWarplatform -> synced)
@@ -779,19 +786,29 @@ namespace Multiplayer.Compat
             return false;
         }
 
+        // B27: Capture issuing Faction.OfPlayer BEFORE QueueLongEvent; set owner and push/pop around GenerateMap in try/finally.
         private static void SyncGenerateEmptyOrbit(PlanetTile orbitTile)
         {
             var objDef = emptySpaceObjDefF?.GetValue(null) as WorldObjectDef;
             var mapGen = emptySpaceMapGenF?.GetValue(null) as MapGeneratorDef;
             if (objDef == null || mapGen == null) return;
+            var owner = Faction.OfPlayer;
             LongEventHandler.QueueLongEvent(() =>
             {
                 var mp = WorldObjectMaker.MakeWorldObject(objDef) as MapParent;
                 if (mp == null) return;
                 mp.Tile = orbitTile;
-                mp.SetFaction(Faction.OfPlayer);
+                mp.SetFaction(owner);
                 Find.WorldObjects.Add(mp);
-                MapGenerator.GenerateMap(new IntVec3(250, 1, 250), mp, mapGen, null, null, false, false);
+                if (owner != null) FullCust3.Push(null, owner);
+                try
+                {
+                    MapGenerator.GenerateMap(new IntVec3(250, 1, 250), mp, mapGen, null, null, false, false);
+                }
+                finally
+                {
+                    if (owner != null) FullCust3.Pop(null);
+                }
             }, "GeneratingMap", true, null, true, false, null);
         }
     }
@@ -3056,7 +3073,11 @@ namespace Multiplayer.Compat
                                         outpostGridF.SetValue(comp, beforeGrid);
                                         powerLossF.SetValue(comp, beforeLoss);
                                         if (beforeGrid != null) setNewOutletM.Invoke(beforeGrid, new object[] { comp.parent });
-                                        SyncOutletConnect(comp, afterGrid);
+                                        int lossPerTiles = 0;
+                                        var settingsObj = settingsF?.GetValue(null);
+                                        if (settingsObj != null && lossPerTilesF != null)
+                                            lossPerTiles = (int)lossPerTilesF.GetValue(settingsObj);
+                                        SyncOutletConnect(comp, afterGrid, lossPerTiles);
                                     }
                                 };
                             }
@@ -3067,17 +3088,14 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static void SyncOutletConnect(ThingComp comp, WorldObject gridObj)
+        // B30: Pass lossPerTiles directly as a sync argument instead of reading local settings inside the synced body.
+        private static void SyncOutletConnect(ThingComp comp, WorldObject gridObj, int lossPerTiles)
         {
             if (comp == null || gridObj == null || !outletType.IsInstanceOfType(comp) || !gridType.IsInstanceOfType(gridObj))
                 return;
             var oldGrid = outpostGridF.GetValue(comp);
             if (oldGrid != null) setNewOutletM.Invoke(oldGrid, new object[] { null });
             outpostGridF.SetValue(comp, gridObj);
-            int lossPerTiles = 0;
-            var settingsObj = settingsF?.GetValue(null);
-            if (settingsObj != null && lossPerTilesF != null)
-                lossPerTiles = (int)lossPerTilesF.GetValue(settingsObj);
             float loss = 0f;
             if (lossPerTiles > 0 && comp.parent != null)
             {
@@ -3590,7 +3608,9 @@ namespace Multiplayer.Compat
                         var vDef = AccessTools.Property(vehicle.GetType(), "VehicleDef")?.GetValue(vehicle);
                         Action<LocalTargetInfo, Rot4> onPicked = (target, rot) =>
                         {
-                            SyncLocalFlightLaunch(vehicle, target.Cell, rot.AsByte);
+                            float chemfuelCost = chemfuelCostF != null ? (float)chemfuelCostF.GetValue(null) : 0f;
+                            bool fastFlight = fastFlightF != null && (bool)fastFlightF.GetValue(null);
+                            SyncLocalFlightLaunch(vehicle, target.Cell, rot.AsByte, chemfuelCost, fastFlight);
                         };
                         Func<LocalTargetInfo, bool> validator = ti =>
                         {
@@ -3604,13 +3624,13 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static void SyncLocalFlightLaunch(Pawn vehicle, IntVec3 cell, byte rotByte)
+        // B31: Pass chemfuelCost and fastFlight directly as sync arguments instead of reading local settings inside the synced body.
+        private static void SyncLocalFlightLaunch(Pawn vehicle, IntVec3 cell, byte rotByte, float chemfuelCost, bool fastFlight)
         {
             if (vehicle == null || vehicle.Destroyed || !vehicle.Spawned || vehicle.Map == null) return;
-            float cost = chemfuelCostF != null ? (float)chemfuelCostF.GetValue(null) : 0f;
             var fuelComp = AccessTools.Property(vehicle.GetType(), "CompFueledTravel")?.GetValue(vehicle);
-            if (cost > 0f && fuelComp != null)
-                AccessTools.Method(fuelComp.GetType(), "ConsumeFuel", new[] { typeof(float) })?.Invoke(fuelComp, new object[] { cost });
+            if (chemfuelCost > 0f && fuelComp != null)
+                AccessTools.Method(fuelComp.GetType(), "ConsumeFuel", new[] { typeof(float) })?.Invoke(fuelComp, new object[] { chemfuelCost });
 
             var launcherComp = AccessTools.Property(vehicle.GetType(), "CompVehicleLauncher")?.GetValue(vehicle);
             if (launcherComp == null || targetDataType == null) return;
@@ -3619,9 +3639,9 @@ namespace Multiplayer.Compat
                 tList.Add(new GlobalTargetInfo(vehicle));
 
             var rot = new Rot4(rotByte);
-            var arrType = cost == 0f ? freeArrivalType : landArrivalType;
+            var arrType = chemfuelCost == 0f ? freeArrivalType : landArrivalType;
             object arrival = arrType == null ? null : Activator.CreateInstance(arrType, new object[] { vehicle, vehicle.Map.Parent, cell, rot });
-            if (fastFlightF != null && (bool)fastFlightF.GetValue(null))
+            if (fastFlight)
                 markFastM?.Invoke(null, new object[] { vehicle });
 
             AccessTools.Method(launcherComp.GetType(), "Launch")?.Invoke(launcherComp, new[] { td, arrival });
@@ -4150,11 +4170,6 @@ namespace Multiplayer.Compat
         {
             if (caster == null || targetPawn == null || geneDef == null || caster.Destroyed || targetPawn.Destroyed || caster.Map == null)
                 return;
-            // Close any open FloatMenu on all clients
-            var windows = Find.WindowStack?.Windows;
-            if (windows != null)
-                for (int i = windows.Count - 1; i >= 0; i--)
-                    if (windows[i] is FloatMenu fm) fm.Close(false);
 
             var gp = (Genepack)ThingMaker.MakeThing(ThingDefOf.Genepack);
             gp.Initialize(new List<GeneDef> { geneDef });

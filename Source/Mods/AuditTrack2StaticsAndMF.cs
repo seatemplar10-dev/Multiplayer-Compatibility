@@ -112,7 +112,6 @@ namespace Multiplayer.Compat
 
         private static void RunResets()
         {
-            if (!MP.IsInMultiplayer) return;
             for (int i = 0; i < ResetCallbacks.Count; i++)
             {
                 try { ResetCallbacks[i](); }
@@ -1525,23 +1524,29 @@ namespace Multiplayer.Compat
     }
 
     // ===========================================================================================================
-    // 12a. oskarpotocki.vfe.empire (VFEEmpire.dll) — 4 Multifaction Spectator-69 fixes
+    // 12a. oskarpotocki.vfe.empire (VFEEmpire.dll) — Multifaction & Hierarchy fixes (B1, B2, B3)
     // ===========================================================================================================
     [MpCompatFor("oskarpotocki.vfe.empire")]
     internal class Track2VfeEmpire
     {
         private static FieldInfo fCheckTick, fColonistsWithTitle, fTitheLord, fAscensionStellarch;
         private static PropertyInfo pDeserter;
-        private static MethodInfo mIsColonistWithTitle;
+        private static MethodInfo mIsColonistWithTitle, mNotifyColonistsChanged, mRefreshPawns;
+        private static object removeOnlyHandling;
+        private static readonly Dictionary<int, List<Pawn>> titledByFaction = new Dictionary<int, List<Pawn>>();
+        private static readonly List<Pawn> EmptyPawns = new List<Pawn>(0);
         [ThreadStatic] private static bool inEmpireTickLoop;
+        [ThreadStatic] private static bool inHierarchyRefresh;
+        [ThreadStatic] private static bool inRebuildTitled;
 
         public Track2VfeEmpire(ModContentPack mod)
         {
             try
             {
                 var me = typeof(Track2VfeEmpire);
+                Track2SMF.RegisterReset(() => titledByFaction.Clear());
 
-                // 1) GameComponent_Empire.GameComponentTick + EmpireUtility.Notify_ColonistsChanged
+                // 1) GameComponent_Empire.GameComponentTick + EmpireUtility per-faction titled list (B2)
                 var gcT = AccessTools.TypeByName("VFEEmpire.GameComponent_Empire");
                 if (gcT != null)
                 {
@@ -1554,13 +1559,33 @@ namespace Multiplayer.Compat
                 {
                     fColonistsWithTitle = AccessTools.Field(utilT, "colonistsWithTitle");
                     mIsColonistWithTitle = AccessTools.DeclaredMethod(utilT, "IsColonistWithTitle");
-                    Track2SMF.Patch(AccessTools.DeclaredMethod(utilT, "Notify_ColonistsChanged"), me, prefix: nameof(NotifyColonistsPre), label: "VFEEmpire EmpireUtility.Notify_ColonistsChanged");
+                    mNotifyColonistsChanged = AccessTools.DeclaredMethod(utilT, "Notify_ColonistsChanged");
+                    Track2SMF.Patch(mNotifyColonistsChanged, me, prefix: nameof(NotifyColonistsPre), label: "VFEEmpire EmpireUtility.Notify_ColonistsChanged");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(utilT, "Notify_TitlesChanged"), me, postfix: nameof(NotifyTitlesChangedPost), label: "VFEEmpire EmpireUtility.Notify_TitlesChanged");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(utilT, "AllColonistsWithTitle"), me, prefix: nameof(AllColonistsWithTitlePre), label: "VFEEmpire EmpireUtility.AllColonistsWithTitle");
                 }
 
-                // 2) WorldComponent_Hierarchy.ShouldRemoveFromTitleHolders (pawn.HomeFaction == Faction.OfPlayer)
+                // 2) WorldComponent_Hierarchy.ShouldRemoveFromTitleHolders Prefix (B1/F5) + RefreshPawns union scope (B2)
                 var hierT = AccessTools.TypeByName("VFEEmpire.WorldComponent_Hierarchy");
                 if (hierT != null)
-                    Track2SMF.Patch(AccessTools.DeclaredMethod(hierT, "ShouldRemoveFromTitleHolders"), me, transpiler: nameof(TranspileHomeFaction), label: "VFEEmpire ShouldRemoveFromTitleHolders");
+                {
+                    var handlingEnumT = AccessTools.Inner(hierT, "PawnRemovalHandling");
+                    if (handlingEnumT != null && handlingEnumT.IsEnum)
+                    {
+                        removeOnlyHandling = Enum.IsDefined(handlingEnumT, "RemoveOnly")
+                            ? Enum.Parse(handlingEnumT, "RemoveOnly")
+                            : Enum.ToObject(handlingEnumT, 1);
+                    }
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(hierT, "ShouldRemoveFromTitleHolders"), me, prefix: nameof(ShouldRemoveTitleHolderPre), label: "VFEEmpire ShouldRemoveFromTitleHolders");
+
+                    mRefreshPawns = AccessTools.DeclaredMethod(hierT, "RefreshPawns", new[] { typeof(bool) });
+                    Track2SMF.Patch(mRefreshPawns, me, prefix: nameof(RefreshPawnsPre), finalizer: nameof(RefreshPawnsFin), label: "VFEEmpire WorldComponent_Hierarchy.RefreshPawns");
+                }
+
+                // 2b) RoyaltyTabWorker_Hierarchy.Notify_Open Transpiler (B3/F4): skip UI-only world mutation in MP
+                var tabHierT = AccessTools.TypeByName("VFEEmpire.RoyaltyTabWorker_Hierarchy");
+                if (tabHierT != null)
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(tabHierT, "Notify_Open"), me, transpiler: nameof(TranspileHierarchyNotifyOpen), label: "VFEEmpire RoyaltyTabWorker_Hierarchy.Notify_Open");
 
                 // 3) TitheWorker.Deliver (pushes info.Lord.Faction so DeliverInt's IsPlayerHome succeeds)
                 var titheWorkerT = AccessTools.TypeByName("VFEEmpire.TitheWorker");
@@ -1588,7 +1613,7 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Log.Message(Track2SMF.Tag + "oskarpotocki.vfe.empire: GameComponent_Empire, Hierarchy, TitheWorker, QuestPart_Ascension multifaction fixes active");
+                Log.Message(Track2SMF.Tag + "oskarpotocki.vfe.empire: GameComponent_Empire, per-faction titled list, Hierarchy (B1/B2/B3), TitheWorker, QuestPart_Ascension fixes active");
             }
             catch (Exception e)
             {
@@ -1605,6 +1630,9 @@ namespace Multiplayer.Compat
             var factions = Track2SMF.RealPlayerFactions();
             if (factions.Count == 0) return true;
 
+            // Refresh titled-colonist caches once before the per-faction loop so Notify_ColonistsChanged inside the loop is O(1) no-op.
+            RebuildTitledLists();
+
             inEmpireTickLoop = true;
             try
             {
@@ -1620,37 +1648,143 @@ namespace Multiplayer.Compat
             return false;
         }
 
+        private static bool RebuildTitledLists()
+        {
+            if (inRebuildTitled || fColonistsWithTitle == null || mIsColonistWithTitle == null || Find.FactionManager == null)
+                return false;
+            var col = fColonistsWithTitle.GetValue(null) as List<Pawn>;
+            if (col == null) return false;
+
+            inRebuildTitled = true;
+            try
+            {
+                col.Clear();
+                titledByFaction.Clear();
+
+                var factions = Track2SMF.RealPlayerFactions();
+                for (int f = 0; f < factions.Count; f++)
+                {
+                    var fac = factions[f];
+                    List<Pawn> facList = null;
+                    FullCust3.Push(null, fac);
+                    try
+                    {
+                        var list = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists;
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            var p = list[i];
+                            if (p != null && (bool)mIsColonistWithTitle.Invoke(null, new object[] { p }))
+                            {
+                                col.Add(p);
+                                (facList ??= new List<Pawn>()).Add(p);
+                            }
+                        }
+                    }
+                    finally { FullCust3.Pop(null); }
+
+                    if (facList != null)
+                        titledByFaction[fac.loadID] = facList;
+                }
+                return true;
+            }
+            finally { inRebuildTitled = false; }
+        }
+
         private static bool NotifyColonistsPre()
         {
-            if (!Track2SMF.IsMultifactionMp() || fColonistsWithTitle == null || mIsColonistWithTitle == null) return true;
-            var col = fColonistsWithTitle.GetValue(null);
-            if (col == null) return true;
-            Track2SMF.ClearCollection(col);
-            var addM = AccessTools.Method(col.GetType(), "Add", new[] { typeof(Pawn) });
-            if (addM == null) return true;
+            if (!Track2SMF.IsMultifactionMp()) return true;
+            if (inEmpireTickLoop) return false;
+            return !RebuildTitledLists();
+        }
 
-            var factions = Track2SMF.RealPlayerFactions();
-            for (int f = 0; f < factions.Count; f++)
-            {
-                FullCust3.Push(null, factions[f]);
-                try
-                {
-                    var list = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists;
-                    foreach (var p in list)
-                    {
-                        if (p != null && (bool)mIsColonistWithTitle.Invoke(null, new object[] { p }))
-                            addM.Invoke(col, new object[] { p });
-                    }
-                }
-                finally { FullCust3.Pop(null); }
-            }
+        private static void NotifyTitlesChangedPost()
+        {
+            if (!Track2SMF.IsMultifactionMp() || Scribe.mode != LoadSaveMode.Inactive) return;
+            RebuildTitledLists();
+        }
+
+        private static bool AllColonistsWithTitlePre(ref IEnumerable<Pawn> __result)
+        {
+            if (!Track2SMF.IsMultifactionMp() || inHierarchyRefresh) return true;
+            var cur = Faction.OfPlayerSilentFail;
+            if (!Track2SMF.IsRealPlayerFaction(cur)) return true;
+            __result = titledByFaction.TryGetValue(cur.loadID, out var list) ? (IEnumerable<Pawn>)list : EmptyPawns;
             return false;
         }
 
-        private static IEnumerable<CodeInstruction> TranspileHomeFaction(IEnumerable<CodeInstruction> instr)
+        private static void RefreshPawnsPre(out bool __state)
         {
-            var homeGetter = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.HomeFaction));
-            return Track2SMF.TranspileResolveAfterGetter(instr, homeGetter, out _);
+            __state = inHierarchyRefresh;
+            inHierarchyRefresh = true;
+        }
+
+        private static void RefreshPawnsFin(bool __state)
+        {
+            inHierarchyRefresh = __state;
+        }
+
+        // B1 (F5): mirrors VFEEmpire.cs:3292-3296 for every real player faction (bypassing MP-scoped pawn.IsColonist).
+        private static bool ShouldRemoveTitleHolderPre(Pawn pawn, ref object __result)
+        {
+            if (!Track2SMF.IsMultifactionMp() || pawn == null || removeOnlyHandling == null) return true;
+            var fac = pawn.Faction;
+            if (Track2SMF.IsRealPlayerFaction(fac)
+                && pawn.RaceProps != null && pawn.RaceProps.Humanlike
+                && (!pawn.IsSlave || (pawn.guest != null && pawn.guest.SlaveIsSecure))
+                && !pawn.IsSubhuman
+                && pawn.HomeFaction == fac)
+            {
+                __result = removeOnlyHandling;
+                return false;
+            }
+            return true;
+        }
+
+        // B3 (F4): RoyaltyTabWorker_Hierarchy.Notify_Open runs locally on UI open; skip Notify_ColonistsChanged & RefreshPawns in MP.
+        internal static void NotifyColonistsChangedUnlessMp()
+        {
+            if (MP.IsInMultiplayer) return;
+            mNotifyColonistsChanged?.Invoke(null, null);
+        }
+
+        internal static void RefreshPawnsUnlessMp(object hierarchy, bool isDailyCheck)
+        {
+            if (MP.IsInMultiplayer || hierarchy == null) return;
+            mRefreshPawns?.Invoke(hierarchy, new object[] { isDailyCheck });
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileHierarchyNotifyOpen(IEnumerable<CodeInstruction> instr)
+        {
+            var notifyHelper = AccessTools.Method(typeof(Track2VfeEmpire), nameof(NotifyColonistsChangedUnlessMp));
+            var refreshHelper = AccessTools.Method(typeof(Track2VfeEmpire), nameof(RefreshPawnsUnlessMp));
+            int replacedNotify = 0, replacedRefresh = 0;
+
+            foreach (var ci in instr)
+            {
+                if (mNotifyColonistsChanged != null && ci.Calls(mNotifyColonistsChanged))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, notifyHelper);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    replacedNotify++;
+                    yield return repl;
+                }
+                else if (mRefreshPawns != null && ci.Calls(mRefreshPawns))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, refreshHelper);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    replacedRefresh++;
+                    yield return repl;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+
+            if (replacedNotify != 1 || replacedRefresh != 1)
+                Log.Warning(Track2SMF.Tag + $"VFEEmpire RoyaltyTabWorker_Hierarchy.Notify_Open transpiler replaced Notify={replacedNotify}, Refresh={replacedRefresh} (expected 1, 1)");
         }
 
         private static IEnumerable<CodeInstruction> TranspileThingOfPlayer(IEnumerable<CodeInstruction> instr)
@@ -1690,13 +1824,15 @@ namespace Multiplayer.Compat
     }
 
     // ===========================================================================================================
-    // 12b. oskarpotocki.vfe.deserters (VFED.dll) — StripTitles, Goodwill.TickDay, AerodroneBombardment + active reset
+    // 12b. oskarpotocki.vfe.deserters (VFED.dll) — Per-faction deserter tracking & scoping (B4-B8)
     // ===========================================================================================================
     [MpCompatFor("oskarpotocki.vfe.deserters")]
     internal class Track2VfeDeserters
     {
-        private static FieldInfo fAeroActive;
+        private static FieldInfo fAeroActive, fWcInstance, fWcActive;
+        private static PropertyInfo pEmpireDeserters;
         private static MethodInfo mDoAerodroneStrike, mSchedule, mAeroSchedule;
+        private static HashSet<int> deserterFactionIds = new HashSet<int>();
         [ThreadStatic] private static bool inStripLoop, inGoodwillLoop;
 
         public Track2VfeDeserters(ModContentPack mod)
@@ -1704,6 +1840,37 @@ namespace Multiplayer.Compat
             try
             {
                 var me = typeof(Track2VfeDeserters);
+                Track2SMF.RegisterReset(() =>
+                {
+                    deserterFactionIds.Clear();
+                    fAeroActive?.SetValue(null, false);
+                });
+
+                var empUtilT = AccessTools.TypeByName("VFEEmpire.EmpireUtility");
+                if (empUtilT != null)
+                    pEmpireDeserters = AccessTools.Property(empUtilT, "Deserters");
+
+                var wcT = AccessTools.TypeByName("VFED.WorldComponent_Deserters");
+                if (wcT != null)
+                {
+                    fWcInstance = AccessTools.Field(wcT, "Instance");
+                    fWcActive = AccessTools.Field(wcT, "Active");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(wcT, "ExposeData"), me, postfix: nameof(WcExposeDataPost), label: "VFED WorldComponent_Deserters.ExposeData");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(wcT, "JoinDeserters"), me, prefix: nameof(JoinDesertersPre), finalizer: nameof(JoinDesertersFin), label: "VFED WorldComponent_Deserters.JoinDeserters");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(wcT, "BetrayDeserters"), me, postfix: nameof(BetrayDesertersPost), label: "VFED WorldComponent_Deserters.BetrayDeserters");
+                }
+
+                var scraperT = AccessTools.TypeByName("VFED.CompIntelScraper");
+                if (scraperT != null)
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(scraperT, "PostSpawnSetup"), me, prefix: nameof(CompIntelScraperPre), finalizer: nameof(PopBoolFin), label: "VFED CompIntelScraper.PostSpawnSetup");
+
+                var qpJoinT = AccessTools.TypeByName("VFED.QuestPart_JoinDeserters");
+                if (qpJoinT != null)
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(qpJoinT, "Notify_QuestSignalReceived"), me, prefix: nameof(QuestPartJoinPre), finalizer: nameof(PopBoolFin), label: "VFED QuestPart_JoinDeserters.Notify_QuestSignalReceived");
+
+                var gwPatchT = AccessTools.TypeByName("VFED.GoodwillPatches");
+                if (gwPatchT != null)
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(gwPatchT, "IsEnemyBecauseDeserter", new[] { typeof(Faction), typeof(Faction) }), me, prefix: nameof(IsEnemyBecauseDeserterPre), label: "VFED GoodwillPatches.IsEnemyBecauseDeserter");
 
                 var utilT = AccessTools.TypeByName("VFED.Utilities");
                 if (utilT != null)
@@ -1723,10 +1890,9 @@ namespace Multiplayer.Compat
                     fAeroActive = AccessTools.Field(aeroT, "active");
                     mAeroSchedule = AccessTools.DeclaredMethod(aeroT, "Schedule");
                     Track2SMF.Patch(AccessTools.DeclaredMethod(aeroT, "Trigger"), me, prefix: nameof(AeroTriggerPre), label: "VFED VisibilityEffect_AerodroneBombardment.Trigger");
-                    Track2SMF.RegisterReset(() => fAeroActive?.SetValue(null, false));
                 }
 
-                Log.Message(Track2SMF.Tag + "oskarpotocki.vfe.deserters: StripTitles, Goodwill.TickDay, AerodroneBombardment multifaction + active reset active");
+                Log.Message(Track2SMF.Tag + "oskarpotocki.vfe.deserters: per-faction deserter persistence/migration, IsEnemyBecauseDeserter, JoinDeserters, StripTitles, Goodwill.TickDay, AerodroneBombardment fixes active");
             }
             catch (Exception e)
             {
@@ -1734,11 +1900,212 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static bool IsDeserterFaction(Faction f)
+            => f != null && Track2SMF.IsRealPlayerFaction(f) && deserterFactionIds.Contains(f.loadID);
+
+        private static List<Faction> DeserterFactionsSorted()
+        {
+            var result = new List<Faction>();
+            if (deserterFactionIds.Count == 0) return result;
+            var realPlayers = Track2SMF.RealPlayerFactions();
+            for (int i = 0; i < realPlayers.Count; i++)
+            {
+                if (deserterFactionIds.Contains(realPlayers[i].loadID))
+                    result.Add(realPlayers[i]);
+            }
+            return result;
+        }
+
+        // B4 (F6) + B5: Save/load deserterFactionIds without an MP gate, null-coalesce after Look, migrate existing Active saves in PostLoadInit.
+        private static void WcExposeDataPost(object __instance)
+        {
+            Scribe_Collections.Look(ref deserterFactionIds, "mp_deserterFactionIds", LookMode.Value);
+            deserterFactionIds ??= new HashSet<int>();
+
+            if (Scribe.mode == LoadSaveMode.PostLoadInit
+                && __instance != null
+                && fWcActive != null
+                && (bool)fWcActive.GetValue(__instance)
+                && deserterFactionIds.Count == 0)
+            {
+                MigrateDeserterFactionsOnLoad();
+            }
+        }
+
+        private static void MigrateDeserterFactionsOnLoad()
+        {
+            var realPlayers = Track2SMF.RealPlayerFactions();
+            if (realPlayers.Count == 0) return;
+
+            // Signal 1 (unique exact signal): Ally relation with VFEE_Deserters.
+            Faction desertersFac = (pEmpireDeserters?.GetValue(null) as Faction)
+                ?? Find.FactionManager?.FirstFactionOfDef(DefDatabase<FactionDef>.GetNamedSilentFail("VFEE_Deserters"));
+            if (desertersFac != null)
+            {
+                for (int i = 0; i < realPlayers.Count; i++)
+                {
+                    if (realPlayers[i].RelationKindWith(desertersFac) == FactionRelationKind.Ally)
+                        deserterFactionIds.Add(realPlayers[i].loadID);
+                }
+            }
+
+            // Signal 2: VFED_JoinedDeserters colonist memory backup.
+            if (deserterFactionIds.Count == 0)
+            {
+                var joinedThought = DefDatabase<ThoughtDef>.GetNamedSilentFail("VFED_JoinedDeserters");
+                if (joinedThought != null)
+                {
+                    var allAlive = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
+                    for (int i = 0; i < allAlive.Count; i++)
+                    {
+                        var p = allAlive[i];
+                        if (p != null
+                            && Track2SMF.IsRealPlayerFaction(p.Faction)
+                            && !p.IsPrisoner
+                            && !p.IsSlave
+                            && p.needs?.mood?.thoughts?.memories?.GetFirstMemoryOfDef(joinedThought) != null)
+                        {
+                            deserterFactionIds.Add(p.Faction.loadID);
+                        }
+                    }
+                }
+            }
+
+            // Signal 3: Hostile to Empire and untitled.
+            if (deserterFactionIds.Count == 0)
+            {
+                var empire = Faction.OfEmpire;
+                if (empire != null)
+                {
+                    var titledIds = new HashSet<int>();
+                    var allAlive = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
+                    for (int i = 0; i < allAlive.Count; i++)
+                    {
+                        var p = allAlive[i];
+                        if (p != null
+                            && Track2SMF.IsRealPlayerFaction(p.Faction)
+                            && !p.IsPrisoner
+                            && !p.IsSlave
+                            && p.royalty != null
+                            && p.royalty.HasAnyTitleIn(empire))
+                        {
+                            titledIds.Add(p.Faction.loadID);
+                        }
+                    }
+
+                    for (int i = 0; i < realPlayers.Count; i++)
+                    {
+                        var f = realPlayers[i];
+                        if (f.HostileTo(empire) && !titledIds.Contains(f.loadID))
+                            deserterFactionIds.Add(f.loadID);
+                    }
+                }
+            }
+
+            // Final fallback: lowest real player loadID.
+            if (deserterFactionIds.Count == 0)
+                deserterFactionIds.Add(realPlayers[0].loadID);
+        }
+
+        private static Faction ResolveQuestOwner(Quest quest)
+        {
+            if (quest == null) return null;
+            if (Track2SMF.IsRealPlayerFaction(quest.AccepterPawn?.Faction))
+                return quest.AccepterPawn.Faction;
+            try
+            {
+                foreach (var t in quest.QuestLookTargets)
+                {
+                    if (t.Thing is Pawn p && Track2SMF.IsRealPlayerFaction(p.Faction))
+                        return p.Faction;
+                    if (Track2SMF.IsRealPlayerFaction(t.Thing?.Faction))
+                        return t.Thing.Faction;
+                    if (Track2SMF.IsRealPlayerFaction(t.Map?.ParentFaction))
+                        return t.Map.ParentFaction;
+                    if (Track2SMF.IsRealPlayerFaction(t.WorldObject?.Faction))
+                        return t.WorldObject.Faction;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void CompIntelScraperPre(ThingComp __instance, out bool __state)
+        {
+            __state = false;
+            if (!Track2SMF.IsMultifactionMp() || __instance?.parent == null) return;
+            var owner = Track2SMF.IsRealPlayerFaction(__instance.parent.Faction)
+                ? __instance.parent.Faction
+                : (Track2SMF.IsRealPlayerFaction(__instance.parent.Map?.ParentFaction) ? __instance.parent.Map.ParentFaction : null);
+            if (owner == null || owner == Faction.OfPlayerSilentFail) return;
+            FullCust3.Push(null, owner);
+            __state = true;
+        }
+
+        private static void QuestPartJoinPre(QuestPart __instance, out bool __state)
+        {
+            __state = false;
+            if (!Track2SMF.IsMultifactionMp() || __instance?.quest == null) return;
+            if (Track2SMF.IsRealPlayerFaction(Faction.OfPlayerSilentFail)) return;
+            var owner = ResolveQuestOwner(__instance.quest) ?? FullCust3.LowestRealPlayer();
+            if (owner == null || owner == Faction.OfPlayerSilentFail) return;
+            FullCust3.Push(null, owner);
+            __state = true;
+        }
+
+        private static void PopBoolFin(bool __state)
+        {
+            if (__state) FullCust3.Pop(null);
+        }
+
+        // B8: Keep owner push and record Faction.OfPlayer.loadID inside the simulation call before StripTitles/RecalculateAll.
+        private static void JoinDesertersPre(Quest fromQuest, out bool __state)
+        {
+            __state = false;
+            if (Track2SMF.IsMultifactionMp() && !Track2SMF.IsRealPlayerFaction(Faction.OfPlayerSilentFail))
+            {
+                var owner = ResolveQuestOwner(fromQuest) ?? FullCust3.LowestRealPlayer();
+                if (owner != null && owner != Faction.OfPlayerSilentFail)
+                {
+                    FullCust3.Push(null, owner);
+                    __state = true;
+                }
+            }
+
+            var cur = Faction.OfPlayerSilentFail;
+            if (Track2SMF.IsRealPlayerFaction(cur))
+                deserterFactionIds.Add(cur.loadID);
+        }
+
+        private static void JoinDesertersFin(bool __state)
+        {
+            if (__state) FullCust3.Pop(null);
+        }
+
+        private static void BetrayDesertersPost(object __instance)
+        {
+            if (__instance != null && fWcActive != null && !(bool)fWcActive.GetValue(__instance))
+                deserterFactionIds.Clear();
+        }
+
+        // B7: Scope Empire permanent-enemy goodwill lock strictly to deserter factions in multifaction MP.
+        private static bool IsEnemyBecauseDeserterPre(Faction a, Faction b, ref bool __result)
+        {
+            if (!Track2SMF.IsMultifactionMp()) return true;
+            var inst = fWcInstance?.GetValue(null);
+            bool active = inst != null && fWcActive != null && (bool)fWcActive.GetValue(inst);
+            __result = active && (
+                (a?.def == FactionDefOf.Empire && IsDeserterFaction(b))
+                || (b?.def == FactionDefOf.Empire && IsDeserterFaction(a)));
+            return false;
+        }
+
+        // B6: Scope StripTitles strictly to deserterFactionIds (ascending loadID).
         private static bool StripTitlesPre(Quest fromQuest)
         {
             if (inStripLoop || !Track2SMF.IsMultifactionMp()) return true;
-            var factions = Track2SMF.RealPlayerFactions();
-            if (factions.Count == 0) return true;
+            var factions = DeserterFactionsSorted();
+            if (factions.Count == 0) return false;
             var stripM = AccessTools.Method("VFED.Utilities:StripTitles");
             if (stripM == null) return true;
 
@@ -1756,11 +2123,12 @@ namespace Multiplayer.Compat
             return false;
         }
 
+        // B6: Scope VisibilityEffect_Goodwill.TickDay strictly to deserterFactionIds (ascending loadID).
         private static bool GoodwillTickDayPre(object __instance)
         {
             if (inGoodwillLoop || !Track2SMF.IsMultifactionMp()) return true;
-            var factions = Track2SMF.RealPlayerFactions();
-            if (factions.Count == 0) return true;
+            var factions = DeserterFactionsSorted();
+            if (factions.Count == 0) return false;
             var tickM = AccessTools.DeclaredMethod(__instance.GetType(), "TickDay");
             if (tickM == null) return true;
 
@@ -1778,6 +2146,7 @@ namespace Multiplayer.Compat
             return false;
         }
 
+        // B6: Scope AerodroneBombardment.Trigger strictly to maps owned by a deserter faction.
         private static bool AeroTriggerPre()
         {
             if (!Track2SMF.IsMultifactionMp() || fAeroActive == null || mDoAerodroneStrike == null) return true;
@@ -1788,7 +2157,7 @@ namespace Multiplayer.Compat
                 for (int mi = 0; mi < Find.Maps.Count; mi++)
                 {
                     var map = Find.Maps[mi];
-                    if (map == null || !Track2SMF.IsRealPlayerFaction(map.ParentFaction)) continue;
+                    if (map == null || !IsDeserterFaction(map.ParentFaction)) continue;
                     if (!(map.Parent is Settlement)) continue;
 
                     FullCust3.Push(map, map.ParentFaction);

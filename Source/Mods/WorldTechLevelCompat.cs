@@ -88,6 +88,7 @@ namespace Multiplayer.Compat
         private static WtlSettingsSnapshot localSettingsBackup;
         private static bool sessionSettingsApplied;
         [ThreadStatic] private static bool inSettingsWindow;
+        [ThreadStatic] private static WtlSettingsSnapshot preDrawLocalSnapshot;
 
         // VFE Tribals optional reflection handles (for Solo / AdvanceToEra bridge).
         private static Type vfetCompType;
@@ -229,17 +230,9 @@ namespace Multiplayer.Compat
                     postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWriteSettings)));
             }
 
-            // 3) Patch FactionContext Push / Pop / ChangeRealPlayerFaction (NOT FactionContext.Set, which can inline)
-            //    with Priority.Last so TribalsEraStore swaps first and we read its updated era.
-            var push = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Push");
-            var pop = AccessTools.DeclaredMethod("Multiplayer.Client.FactionContext:Pop");
-            var change = AccessTools.DeclaredMethod("Multiplayer.Client.MultiplayerGame:ChangeRealPlayerFaction", new[] { typeof(Faction), typeof(bool) });
-            if (push != null)
-                MpCompat.harmony.Patch(push, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionPush)) { priority = Priority.Last });
-            if (pop != null)
-                MpCompat.harmony.Patch(pop, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionPop)) { priority = Priority.Last });
-            if (change != null)
-                MpCompat.harmony.Patch(change, postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostFactionChange)) { priority = Priority.Last });
+            // 3) Subscribe to MpLifecycleBridge.OnFactionContextChanged with Late priority
+            //    so TribalsEraStore (Early) swaps first and we read its updated era.
+            MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Late, MpCompat.harmony);
 
             // 4) Patch IncidentWorker.TryExecute so world-tick incidents targeting a player map ALWAYS use that map's Layer A era.
             var tryExecute = AccessTools.Method(typeof(IncidentWorker), nameof(IncidentWorker.TryExecute), new[] { typeof(IncidentParms) });
@@ -541,7 +534,7 @@ namespace Multiplayer.Compat
             return true;
         }
 
-        internal static void ApplySettingsSnapshot(WtlSettingsSnapshot snap, bool isSessionApply)
+        internal static void ApplySettingsSnapshot(WtlSettingsSnapshot snap, bool isSessionApply, bool rebuildCaches = true, bool forceRebuild = false)
         {
             if (snap == null || !IsReady) return;
             var settings = wtlSettingsField?.GetValue(null);
@@ -595,14 +588,17 @@ namespace Multiplayer.Compat
 
             if (isSessionApply) sessionSettingsApplied = true;
 
-            try
+            if (rebuildCaches)
             {
-                if (levelsChanged) applyLevelsMethod?.Invoke(settings, null);
-                if (filtersChanged) applyFiltersMethod?.Invoke(settings, null);
-            }
-            catch (Exception e)
-            {
-                LogOnce("ApplySettingsSnapshot refresh failed: " + e.Message);
+                try
+                {
+                    if (levelsChanged || forceRebuild) applyLevelsMethod?.Invoke(settings, null);
+                    if (filtersChanged || forceRebuild) applyFiltersMethod?.Invoke(settings, null);
+                }
+                catch (Exception e)
+                {
+                    LogOnce("ApplySettingsSnapshot refresh failed: " + e.Message);
+                }
             }
         }
 
@@ -620,7 +616,8 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || !sessionSettingsApplied || localSettingsBackup == null || inSettingsWindow)
                 return;
             inSettingsWindow = true;
-            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false);
+            preDrawLocalSnapshot = localSettingsBackup;
+            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false, rebuildCaches: false);
         }
 
         private static Exception FinalizerDoSettingsWindow(Exception __exception)
@@ -628,10 +625,13 @@ namespace Multiplayer.Compat
             if (inSettingsWindow)
             {
                 inSettingsWindow = false;
-                localSettingsBackup = CaptureLiveSettings();
+                var afterLocal = CaptureLiveSettings();
+                bool localChanged = preDrawLocalSnapshot == null || !SnapshotsEqual(preDrawLocalSnapshot, afterLocal);
+                preDrawLocalSnapshot = null;
+                localSettingsBackup = afterLocal;
                 var comp = GameComponent_WorldTechLevelEras.Instance;
                 if (MP.IsInMultiplayer && comp != null && comp.HasSyncedSettings)
-                    ApplySettingsSnapshot(comp.ToSettingsSnapshot(), isSessionApply: true);
+                    ApplySettingsSnapshot(comp.ToSettingsSnapshot(), isSessionApply: true, rebuildCaches: localChanged, forceRebuild: localChanged);
             }
             return __exception;
         }
@@ -799,22 +799,10 @@ namespace Multiplayer.Compat
 
         // ---- Harmony Patches ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive)
-                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive)
-                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive)
-                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(Faction.OfPlayerSilentFail);
+                GameComponent_WorldTechLevelEras.Instance?.ApplyFactionContext(faction ?? Faction.OfPlayerSilentFail);
         }
 
         private static void PostClearAllMapsAndWorld()

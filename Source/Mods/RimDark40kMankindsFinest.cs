@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using HarmonyLib;
+using Multiplayer.API;
 using RimWorld;
 using Verse;
 
@@ -83,8 +84,18 @@ namespace Multiplayer.Compat
         // Prefix on the Genes40k postfix. The patched method is static and its first parameter is called __instance (it is a postfix itself):
         // in a prefix of ours the name __instance would mean "instance of a static method" = null, so both factions are read by position.
         private static bool SkipPlayerVersusPlayerMimic(Faction __0, Faction __1)
+        {
             // lab switch row 206 (package G, 17 Nov): off = old behaviour
-            => LabOff.Row(206) || !(__0 != null && __1 != null && __0.IsPlayer && __1.IsPlayer);
+            if (LabOff.Row(206) || !MP.IsInMultiplayer) return true;
+            if (__0 == null || __1 == null) return false;
+            if (__0.IsPlayer && __1.IsPlayer) return false;
+            if (FullCust3.IsSpectator(__0) || FullCust3.IsSpectator(__1)) return false;
+            Faction playerSide = __0.IsPlayer ? __0 : (__1.IsPlayer ? __1 : null);
+            var cur = Faction.OfPlayerSilentFail;
+            if (playerSide == null || cur == null || FullCust3.IsSpectator(cur) || playerSide != cur)
+                return false;
+            return true;
+        }
 
         private static void PatchSystemRand(string typeName, string methodName)
             => RimDark40kRng.PatchSite(LogPrefix, RimDark40kRng.FindMethod(LogPrefix, typeName, methodName), false);
