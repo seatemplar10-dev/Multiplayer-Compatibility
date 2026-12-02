@@ -132,44 +132,6 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>UI Rethemed Quests: RewardPrefs.Row and HeaderToggle write Faction.allowGoodwillRewards / allowRoyalFavorRewards outside the vanilla watch.</summary>
-    [MpCompatFor("lazyfridaystudio.uirethemed.quests")]
-    class FullCuQuestsRewardPrefs
-    {
-        static ISyncField goodwillField, favorField;
-        static FieldInfo factionsField;
-
-        public FullCuQuestsRewardPrefs(ModContentPack mod)
-        {
-            var t = AccessTools.TypeByName("UIRethemed.Quests.RewardPrefs");
-            if (t == null) { Log.Error(FullCustB2.LogB2 + "quests: RewardPrefs not found"); return; }
-            goodwillField = MP.RegisterSyncField(typeof(Faction), "allowGoodwillRewards");
-            favorField = MP.RegisterSyncField(typeof(Faction), "allowRoyalFavorRewards");
-            factionsField = AccessTools.Field(t, "factions");
-            FullCustB2.Patch(AccessTools.Method(t, "Row"), nameof(PreRow), nameof(Post), typeof(FullCuQuestsRewardPrefs), "quests Row");
-            FullCustB2.Patch(AccessTools.Method(t, "HeaderToggle"), nameof(PreHeader), nameof(Post), typeof(FullCuQuestsRewardPrefs), "quests HeaderToggle");
-            Log.Message(FullCustB2.LogB2 + "UI Rethemed Quests: RewardPrefs Row/HeaderToggle faction reward fields watched");
-        }
-
-        static void PreRow(Faction faction)
-        {
-            if (!MP.IsInMultiplayer || faction == null) return;
-            MP.WatchBegin();
-            goodwillField.Watch(faction);
-            favorField.Watch(faction);
-        }
-
-        static void PreHeader()
-        {
-            if (!MP.IsInMultiplayer) return;
-            MP.WatchBegin();
-            if (factionsField?.GetValue(null) is List<Faction> list)
-                foreach (var f in list) { goodwillField.Watch(f); favorField.Watch(f); }
-        }
-
-        static void Post() => FullCustB2.WatchEnd();
-    }
-
     /// <summary>UI Rethemed Work: WorkTab.ToggleManual flips PlaySettings.useWorkPriorities on one PC.</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.work")]
     class FullCuWorkToggleManual
@@ -324,54 +286,6 @@ namespace Multiplayer.Compat
         static void SyncAllow(StorageSettings settings, List<ThingDef> defs)
         {
             foreach (var d in defs) settings.filter.SetAllow(d, true);
-        }
-    }
-
-    /// <summary>Apparel Policy Builder: the Apply button runs Ruleset.ApplyTo(policy), many SetAllow calls on the live policy filter on one PC. The pass runs locally on a copy of the
-    /// filter (nothing live is touched), then the resulting allowed defs and disallowed special filters are applied through one synced method.
-    /// The saved Ruleset itself (GameComponent_ApparelPolicyBuilder.Store) stays per PC: it is not read by the simulation.</summary>
-    [MpCompatFor("skyl3lazer.apparelpolicybuilder")]
-    class FullCuApparelPolicyBuilder
-    {
-        static bool computing;
-        static MethodInfo applyTo;
-        static FieldInfo disallowedSpecial, allowedDefsField;
-
-        public FullCuApparelPolicyBuilder(ModContentPack mod)
-        {
-            var t = AccessTools.TypeByName("ApparelPolicyBuilder.Ruleset");
-            applyTo = t == null ? null : AccessTools.Method(t, "ApplyTo");
-            if (applyTo == null) { Log.Error(FullCustB2.LogB2 + "apparelpolicybuilder: Ruleset.ApplyTo not found"); return; }
-            disallowedSpecial = AccessTools.Field(typeof(ThingFilter), "disallowedSpecialFilters");
-            allowedDefsField = AccessTools.Field(typeof(ThingFilter), "allowedDefs");
-            FullCustB2.Patch(applyTo, nameof(PreApply), null, typeof(FullCuApparelPolicyBuilder), "apparelpolicybuilder");
-            MP.RegisterSyncMethod(typeof(FullCuApparelPolicyBuilder), nameof(SyncFilter));
-            Log.Message(FullCustB2.LogB2 + "Apparel Policy Builder: Ruleset.ApplyTo -> synced SyncFilter registered");
-        }
-
-        static bool PreApply(object __instance, ApparelPolicy policy)
-        {
-            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || computing || policy?.filter == null) return true;
-            var temp = new ThingFilter();
-            temp.CopyAllowancesFrom(policy.filter);
-            var tempPolicy = (ApparelPolicy)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ApparelPolicy));
-            tempPolicy.filter = temp;
-            computing = true;
-            try { applyTo.Invoke(__instance, new object[] { tempPolicy }); }
-            finally { computing = false; }
-            var allowed = (allowedDefsField.GetValue(temp) as IEnumerable<ThingDef>)?.ToList() ?? new List<ThingDef>();
-            var disallowed = (disallowedSpecial.GetValue(temp) as IEnumerable<SpecialThingFilterDef>)?.ToList() ?? new List<SpecialThingFilterDef>();
-            SyncFilter(policy, allowed, disallowed);
-            return false;
-        }
-
-        static void SyncFilter(ApparelPolicy policy, List<ThingDef> allowed, List<SpecialThingFilterDef> disallowed)
-        {
-            var filter = policy.filter;
-            filter.SetDisallowAll();
-            foreach (var d in allowed) filter.SetAllow(d, true);
-            var list = disallowedSpecial.GetValue(filter) as List<SpecialThingFilterDef>;
-            if (list != null) { list.Clear(); list.AddRange(disallowed); }
         }
     }
 }

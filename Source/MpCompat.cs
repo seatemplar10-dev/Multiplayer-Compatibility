@@ -89,8 +89,6 @@ namespace Multiplayer.Compat
             {
                 Log.Warning("[MPCompat] row 424: location generator schedule fix not installed: " + e.Message);
             }
-            // Live co-op hotfix (30 Nov): bump ByteReader default string cap (32767 -> 262144) so joiner settle XML succeeds.
-            AuditLiveCoopHotfix.Install(harmony);
         }
 
         static IEnumerable<ISyncMethod> RegisterLambdaMethod_Impl(Type parentType, string parentMethod, MethodType methodType, params int[] lambdaOrdinals)

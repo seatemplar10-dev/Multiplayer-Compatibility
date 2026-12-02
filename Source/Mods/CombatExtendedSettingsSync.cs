@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using UnityEngine;
 using Verse;
 using Verse.Profile;
 
@@ -119,7 +120,14 @@ namespace Multiplayer.Compat
 
         private static bool localBackupSaved;
         private static SettingsSnapshot localBackup;
+        private static bool inClientSettingsUi;
         private static bool errorLogged;
+
+        private struct SwapState
+        {
+            public bool swapped;
+            public SettingsSnapshot simSnap;
+        }
 
         public CombatExtendedSettingsSync(ModContentPack mod)
         {
@@ -179,10 +187,22 @@ namespace Multiplayer.Compat
             var h = MpCompat.harmony;
             var self = typeof(CombatExtendedSettingsSync);
 
+            var doSettingsUi = AccessTools.DeclaredMethod(controllerType, "DoSettingsWindowContents", new[] { typeof(Rect) });
+            if (doSettingsUi != null)
+                h.Patch(doSettingsUi,
+                    prefix: new HarmonyMethod(self, nameof(PreDoSettingsWindowContents)),
+                    finalizer: new HarmonyMethod(self, nameof(FinDoSettingsWindowContents)));
+
+            var ammoStatusChanged = AccessTools.DeclaredMethod(settingsType, "LastAmmoSystemStatusChanged", Type.EmptyTypes);
+            if (ammoStatusChanged != null)
+                h.Patch(ammoStatusChanged, prefix: new HarmonyMethod(self, nameof(PreLastAmmoSystemStatusChanged)));
+
             var writeSettings = AccessTools.DeclaredMethod(controllerType, "WriteSettings", Type.EmptyTypes)
                                 ?? AccessTools.DeclaredMethod(typeof(Mod), nameof(Mod.WriteSettings), Type.EmptyTypes);
             if (writeSettings != null)
-                h.Patch(writeSettings, postfix: new HarmonyMethod(self, nameof(PostWriteSettings)));
+                h.Patch(writeSettings,
+                    prefix: new HarmonyMethod(self, nameof(PreWriteSettings)),
+                    finalizer: new HarmonyMethod(self, nameof(FinWriteSettings)));
 
             var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
             if (clearAll != null)
@@ -229,7 +249,7 @@ namespace Multiplayer.Compat
             return true;
         }
 
-        internal static void ApplyToSettings(in SettingsSnapshot snap, bool saveLocalBackupIfNeeded)
+        internal static void ApplyToSettings(in SettingsSnapshot snap, bool saveLocalBackupIfNeeded, bool refreshAmmoInjector = true)
         {
             object s = controllerSettingsField?.GetValue(null);
             if (s == null)
@@ -269,7 +289,7 @@ namespace Multiplayer.Compat
             if (lastAmmoSystemStatusField != null)
                 lastAmmoSystemStatusField.SetValue(s, newAmmoEnabled);
 
-            if (prevAmmoEnabled != newAmmoEnabled)
+            if (refreshAmmoInjector && prevAmmoEnabled != newAmmoEnabled)
             {
                 try
                 {
@@ -286,6 +306,7 @@ namespace Multiplayer.Compat
         private static void PreClearAllMapsAndWorld()
         {
             CombatExtendedSyncedSettings.Instance = null;
+            inClientSettingsUi = false;
             if (!localBackupSaved)
                 return;
 
@@ -303,34 +324,122 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static void PostWriteSettings(Mod __instance)
+        private static bool IsCeController(Mod instance)
+            => instance == null || instance.GetType().FullName == "CombatExtended.Controller";
+
+        private static void PreDoSettingsWindowContents(Mod __instance, out SwapState __state)
+        {
+            __state = default;
+            try
+            {
+                if (!Active || Current.Game == null || !MP.IsInMultiplayer || MP.IsHosting || !localBackupSaved)
+                    return;
+                if (!IsCeController(__instance))
+                    return;
+                if (!TryReadFromSettings(out var simSnap))
+                    return;
+
+                ApplyToSettings(in localBackup, saveLocalBackupIfNeeded: false, refreshAmmoInjector: false);
+                inClientSettingsUi = true;
+                __state = new SwapState { swapped = true, simSnap = simSnap };
+            }
+            catch (Exception e)
+            {
+                inClientSettingsUi = false;
+                LogErrorOnce("PreDoSettingsWindowContents", e);
+            }
+        }
+
+        private static Exception FinDoSettingsWindowContents(SwapState __state, Exception __exception)
+        {
+            if (!__state.swapped)
+                return __exception;
+
+            inClientSettingsUi = false;
+            try
+            {
+                if (TryReadFromSettings(out var editedLocal))
+                    localBackup = editedLocal;
+                ApplyToSettings(in __state.simSnap, saveLocalBackupIfNeeded: false, refreshAmmoInjector: false);
+            }
+            catch (Exception e)
+            {
+                LogErrorOnce("FinDoSettingsWindowContents", e);
+            }
+            return __exception;
+        }
+
+        private static bool PreLastAmmoSystemStatusChanged(object __instance)
+        {
+            if (!inClientSettingsUi)
+                return true;
+
+            if (__instance != null && lastAmmoSystemStatusField != null && boolFields?[EnableAmmoSystemBit] != null)
+                lastAmmoSystemStatusField.SetValue(__instance, (bool)boolFields[EnableAmmoSystemBit].GetValue(__instance));
+            return false;
+        }
+
+        private static void PreWriteSettings(Mod __instance, out SwapState __state)
+        {
+            __state = default;
+            try
+            {
+                if (!Active || Current.Game == null || !MP.IsInMultiplayer || MP.IsHosting || !localBackupSaved)
+                    return;
+                if (!IsCeController(__instance))
+                    return;
+                if (!TryReadFromSettings(out var simSnap))
+                    return;
+
+                // Connected MP client: write the client's own localBackup sim settings to disk XML,
+                // never the Host's synced session settings.
+                ApplyToSettings(in localBackup, saveLocalBackupIfNeeded: false, refreshAmmoInjector: false);
+                __state = new SwapState { swapped = true, simSnap = simSnap };
+            }
+            catch (Exception e)
+            {
+                LogErrorOnce("PreWriteSettings", e);
+            }
+        }
+
+        private static Exception FinWriteSettings(Mod __instance, SwapState __state, Exception __exception)
         {
             try
             {
-                if (!Active || Current.Game == null)
-                    return;
-                if (__instance != null && __instance.GetType().FullName != "CombatExtended.Controller")
-                    return;
+                if (__state.swapped)
+                {
+                    ApplyToSettings(in __state.simSnap, saveLocalBackupIfNeeded: false, refreshAmmoInjector: false);
+                    return __exception;
+                }
 
-                if (!TryReadFromSettings(out var current))
-                    return;
+                if (!Active || Current.Game == null)
+                    return __exception;
+                if (!IsCeController(__instance))
+                    return __exception;
 
                 var synced = CombatExtendedSyncedSettings.Instance;
                 if (!MP.IsInMultiplayer)
                 {
                     synced?.CaptureLocal();
-                    return;
+                    return __exception;
                 }
 
-                // Player intentionally saved new local CE settings in MP: keep their backup up to date.
+                // Connected MP clients never overwrite localBackup with Host's synced settings or push session settings.
+                if (!MP.IsHosting)
+                    return __exception;
+
+                if (!TryReadFromSettings(out var current))
+                    return __exception;
+
+                if (synced != null && synced.captured && synced.ToSnapshot().EqualsSnapshot(in current))
+                    return __exception;
+
+                // Host intentionally changed CE sim settings in MP: update backup and broadcast to peers.
                 localBackup = current;
                 localBackupSaved = true;
 
                 if (!MP.InInterface || synced == null)
-                    return;
-
-                if (synced.captured && synced.ToSnapshot().EqualsSnapshot(in current))
-                    return;
+                    return __exception;
 
                 SyncedSetSettings(
                     current.boolBits,
@@ -344,8 +453,9 @@ namespace Multiplayer.Compat
             }
             catch (Exception e)
             {
-                LogErrorOnce("PostWriteSettings", e);
+                LogErrorOnce("FinWriteSettings", e);
             }
+            return __exception;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

@@ -1217,7 +1217,7 @@ namespace Multiplayer.Compat
             }
             var culture = vfetCultureField?.GetValue(null) as ResearchProjectDef;
             var rm = GetCultureRmForPawn(p);
-            if (culture != null && rm != null && rm.GetProgress(culture) >= 1f)
+            if (culture != null && rm != null && rm.GetProgress(culture) >= culture.Cost)
             {
                 __result = ThoughtState.Inactive;
                 return false;
@@ -1231,7 +1231,7 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || !__result.Active) return;
             var culture = vfetCultureField?.GetValue(null) as ResearchProjectDef;
             var rm = GetCultureRmForPawn(p);
-            if (culture != null && rm != null && rm.GetProgress(culture) < 1f)
+            if (culture != null && rm != null && rm.GetProgress(culture) < culture.Cost)
                 __result = ThoughtState.Inactive;
         }
 

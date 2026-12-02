@@ -2370,7 +2370,39 @@ namespace Multiplayer.Compat
         }
 
         private static IEnumerable<CodeInstruction> TranspileHasThreat(IEnumerable<CodeInstruction> instr, MethodBase __originalMethod)
-            => PlayerFactionForTick.SwapOfPlayer(instr, () => new CodeInstruction(OpCodes.Ldarg_0), 2, "Leo.Events " + __originalMethod?.DeclaringType?.Name);
+        {
+            var parms = __originalMethod?.GetParameters();
+            int mapParamIdx = -1;
+            if (parms != null)
+            {
+                for (int i = 0; i < parms.Length; i++)
+                {
+                    if (parms[i].ParameterType == typeof(Map))
+                    {
+                        mapParamIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (mapParamIdx < 0)
+            {
+                Log.Error(Track2SMF.Tag + "Leo.Events " + __originalMethod?.DeclaringType?.Name + ": Map parameter not found in HasActiveThreat, skipping transpiler");
+                return instr;
+            }
+            int argSlot = (__originalMethod.IsStatic ? 0 : 1) + mapParamIdx;
+            return PlayerFactionForTick.SwapOfPlayer(
+                instr,
+                () => argSlot switch
+                {
+                    0 => new CodeInstruction(OpCodes.Ldarg_0),
+                    1 => new CodeInstruction(OpCodes.Ldarg_1),
+                    2 => new CodeInstruction(OpCodes.Ldarg_2),
+                    3 => new CodeInstruction(OpCodes.Ldarg_3),
+                    _ => new CodeInstruction(OpCodes.Ldarg_S, (byte)argSlot)
+                },
+                2,
+                "Leo.Events " + __originalMethod?.DeclaringType?.Name);
+        }
     }
 
     // ===========================================================================================================

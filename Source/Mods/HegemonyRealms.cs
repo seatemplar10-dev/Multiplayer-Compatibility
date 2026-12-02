@@ -6,6 +6,7 @@ using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
 using Verse;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
@@ -33,6 +34,8 @@ namespace Multiplayer.Compat
         private static ICollection mpFactionStack;       // FactionContext.stack, only to see whether a push really happened (may be null)
         private static bool bound;
         private static bool installed;
+        private static bool hooksAttached;
+        private static FieldInfo allHookField, defaultHookField, pushHookField, popHookField;
 
         // One entry per Realm.Push, in order: true = this push really pushed in MP, so its Pop must pop. A push that did nothing
         // (flag off, refused faction) still gets an entry, so Push and Pop stay balanced even if the flag changes between them.
@@ -76,7 +79,7 @@ namespace Multiplayer.Compat
                 return;
             }
 
-            // Bound before the hooks are set. If it fails, every hook stays inert (single player behaviour).
+            // Bound before lifecycle hooks are registered. If it fails, Realm.AllHook stays null (single player behaviour).
             bound = ResolveMultiplayerInternals();
             if (!bound)
                 Log.Error("[MP Compat] Hegemony realms: could not bind Multiplayer internals, Hegemony keeps one realm in multiplayer.");
@@ -87,11 +90,16 @@ namespace Multiplayer.Compat
             else
                 Log.Error("[MP Compat] Hegemony realms: Realm.Of(Faction) not found, realm-vs-realm wars are not detected.");
 
-            allHook.SetValue(null, (Func<List<Faction>>)AllRealms);
-            defaultHook.SetValue(null, (Func<Faction>)DefaultRealm);
-            pushHook.SetValue(null, (Action<Faction>)PushRealm);
-            popHook.SetValue(null, (Action)PopRealm);
+            allHookField = allHook;
+            defaultHookField = defaultHook;
+            pushHookField = pushHook;
+            popHookField = popHook;
             installed = true;
+
+            // Keep Realm.AllHook null outside multifaction MP so Realm.Multi (AllHook != null) is false in Single Player
+            // and shared-faction MP. Attach right after MP loads mpGameComp / sets multifaction, and detach on teardown.
+            PatchLifecycleHooks();
+            SyncHooks();
 
             try
             {
@@ -101,6 +109,77 @@ namespace Multiplayer.Compat
             {
                 Log.Error($"[MP Compat] Hegemony realms: could not patch MP's relation command, it is not blocked between realms. {e}");
             }
+        }
+
+        private static void PatchLifecycleHooks()
+        {
+            var h = MpCompat.harmony;
+            var self = typeof(HegemonyRealms);
+
+            // Runs at Priority.Last in Game.ExposeSmallComponents Prefix, right after MP's GameExposeComponentsPatch.Prefix
+            // (Priority.Normal) loads mpGameComp.multifaction, and before any GameComponent/World/Map ExposeData runs.
+            var exposeSmall = AccessTools.DeclaredMethod(typeof(Game), "ExposeSmallComponents");
+            if (exposeSmall != null)
+                h.Patch(exposeSmall, prefix: new HarmonyMethod(self, nameof(SyncHooks)) { priority = Priority.Last });
+
+            // Defense-in-depth before GameComponentUtility.FinalizeInit.
+            var finalizeInit = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.FinalizeInit));
+            if (finalizeInit != null)
+                h.Patch(finalizeInit, prefix: new HarmonyMethod(self, nameof(SyncHooks)) { priority = Priority.First });
+
+            // Host starting a multifaction game from SP/replay sets Multiplayer.GameComp.multifaction here before SaveAndReload.
+            var setGameState = AccessTools.DeclaredMethod("Multiplayer.Client.HostUtil:SetGameState");
+            if (setGameState != null)
+                h.Patch(setGameState, postfix: new HarmonyMethod(self, nameof(SyncHooks)));
+
+            // Clear hooks back to null whenever leaving MP, converting to SP, reloading, or returning to Main Menu.
+            var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+                h.Patch(clearAll, postfix: new HarmonyMethod(self, nameof(ClearHooks)) { priority = Priority.Last });
+
+            var stopMp = AccessTools.DeclaredMethod("Multiplayer.Client.Multiplayer:StopMultiplayer");
+            if (stopMp != null)
+                h.Patch(stopMp, postfix: new HarmonyMethod(self, nameof(ClearHooks)));
+        }
+
+        private static void SyncHooks()
+        {
+            if (!installed)
+                return;
+
+            bool want = Active();
+            if (want == hooksAttached)
+                return;
+
+            if (want)
+            {
+                allHookField.SetValue(null, (Func<List<Faction>>)AllRealms);
+                defaultHookField.SetValue(null, (Func<Faction>)DefaultRealm);
+                pushHookField.SetValue(null, (Action<Faction>)PushRealm);
+                popHookField.SetValue(null, (Action)PopRealm);
+                hooksAttached = true;
+            }
+            else
+            {
+                ClearHooks();
+            }
+        }
+
+        private static void ClearHooks()
+        {
+            if (!installed)
+                return;
+
+            allHookField.SetValue(null, null);
+            defaultHookField.SetValue(null, null);
+            pushHookField.SetValue(null, null);
+            popHookField.SetValue(null, null);
+            hooksAttached = false;
+            multifactionGameComp = null;
+            listGame = null;
+            listTick = -1;
+            listFactionCount = -1;
+            pushes.Clear();
         }
 
         // MP's multifaction "Change faction relation" pawn gizmo (MultifactionPatches.cs, PawnChangeRelationGizmo) sets the

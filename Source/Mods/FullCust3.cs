@@ -255,14 +255,15 @@ namespace Multiplayer.Compat
     /// 1) ReleaseWorker second read (faction.HostileTo(OfPlayer)) becomes Resolve(worker pawn's faction).
     /// 2) ProcessPendingOpens (tick): HostileTo(OfPlayer) uses the lord's map owner; Open() runs with that faction pushed (letters, goodwill).
     /// 3) The UI answers (DemandToll, RefusePassage, AcceptRecruit [recruit.SetFaction(OfPlayer)], AccusePass, LetPass) were run on one PC only:
-    ///    they are sent as one synced static call (string name, two ints) and run under the issuing player's faction.</summary>
+    ///    UI clicks (MP.InInterface) are sent as one synced static call (string name, two ints) and run with the toll case's map owner faction pushed;
+    ///    sim-tick calls (e.g. GameComponentTick deadline timeout LetPass) run locally under that map owner faction without recursing.</summary>
     internal static class FullRimTollCu3
     {
         static Type stateType;
         static FieldInfo pendingOpensF;
-        static MethodInfo openM, boothForM;
+        static MethodInfo openM, boothForM, getCaseM;
         static PropertyInfo instanceP;
-        static FieldInfo workerPawnF;
+        static FieldInfo workerPawnF, caseMapF;
         static readonly string[] ui = { "DemandToll", "RefusePassage", "AcceptRecruit", "AccusePass", "LetPass" };
         public static int SecondReadSwapped = -1;
 
@@ -272,14 +273,19 @@ namespace Multiplayer.Compat
             pendingOpensF = AccessTools.Field(stateType, "pendingOpens");
             openM = AccessTools.Method(stateType, "Open");
             boothForM = AccessTools.Method("RimToll.TollUtility:BoothFor");
+            getCaseM = AccessTools.Method(stateType, "GetCase", new[] { typeof(int) });
             instanceP = AccessTools.Property(stateType, "Instance");
             workerPawnF = AccessTools.Field(AccessTools.TypeByName("RimToll.TollWorker"), "pawn");
+            var caseType = AccessTools.TypeByName("RimToll.TollCase");
+            caseMapF = caseType == null ? null : AccessTools.Field(caseType, "map");
             var h = MpCompat.harmony;
 
             h.Patch(AccessTools.Method(stateType, "ReleaseWorker"), transpiler: new HarmonyMethod(typeof(FullRimTollCu3), nameof(ReleaseTranspiler)));
             h.Patch(AccessTools.Method(stateType, "ProcessPendingOpens"), prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(PendingOpensPrefix)) { priority = Priority.First });
             foreach (var n in ui)
-                h.Patch(AccessTools.Method(stateType, n), prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiPrefix)) { priority = Priority.First });
+                h.Patch(AccessTools.Method(stateType, n),
+                    prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiPrefix)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiFinalizer)));
             MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedUi));
             Log.Message(FullCust3.Log3 + "RimToll: ReleaseWorker second read, ProcessPendingOpens faction push and 5 UI answers registered");
         }
@@ -331,19 +337,48 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        static bool UiPrefix(MethodBase __originalMethod, object[] __args)
+        static Map PushCaseOwner(object inst, int id)
         {
+            if (inst == null || !FullCust3.NeedsRealPlayerOverride() || getCaseM == null || caseMapF == null) return null;
+            var tollCase = getCaseM.Invoke(inst, new object[] { id });
+            var map = tollCase == null ? null : caseMapF.GetValue(tollCase) as Map;
+            if (map == null) return null;
+            var owner = FullCust3.LowestRealPlayerIfSpectator(PlayerFactionForTick.ForMap(map));
+            if (owner == null || FullCust3.IsSpectator(owner) || owner == Faction.OfPlayer) return null;
+            FullCust3.Push(map, owner);
+            return map;
+        }
+
+        static bool UiPrefix(object __instance, MethodBase __originalMethod, object[] __args, out Map __state)
+        {
+            __state = null;
             if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
-            SyncedUi(__originalMethod.Name, (int)__args[0], __args.Length > 1 ? (int)__args[1] : 0);
-            return false;
+            if (MP.InInterface)
+            {
+                SyncedUi(__originalMethod.Name, (int)__args[0], __args.Length > 1 ? (int)__args[1] : 0);
+                return false;
+            }
+            // Sim-tick call (e.g. GameComponentTick deadline timeout LetPass): run locally under the case map owner without recursing.
+            __state = PushCaseOwner(__instance, (int)__args[0]);
+            return true;
+        }
+
+        static Exception UiFinalizer(Map __state, Exception __exception)
+        {
+            if (__state != null) FullCust3.Pop(__state);
+            return __exception;
         }
 
         [SyncMethod]
         static void SyncedUi(string name, int id, int level)
         {
             var inst = instanceP.GetValue(null);
+            if (inst == null) return;
             var m = AccessTools.Method(stateType, name);
-            m.Invoke(inst, name == "DemandToll" ? new object[] { id, level } : new object[] { id });
+            if (m == null) return;
+            var pushedMap = PushCaseOwner(inst, id);
+            try { m.Invoke(inst, name == "DemandToll" ? new object[] { id, level } : new object[] { id }); }
+            finally { if (pushedMap != null) FullCust3.Pop(pushedMap); }
         }
     }
 }

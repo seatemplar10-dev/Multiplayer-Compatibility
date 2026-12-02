@@ -28,7 +28,7 @@ namespace Multiplayer.Compat
         public static void Fail(string mod, string detail, Exception e) => Log.Error(Tag + mod + ": " + detail + " failed: " + e);
 
         public static bool ShouldSyncUi() => MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand;
-        public static bool ShouldSyncDirect() => MP.IsInMultiplayer && !MP.IsExecutingSyncCommand;
+        public static bool ShouldSyncDirect() => ShouldSyncUi();
 
         public static ThingComp FindCompByType(Thing thing, Type compType)
         {

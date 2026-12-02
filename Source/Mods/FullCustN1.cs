@@ -240,12 +240,14 @@ namespace Multiplayer.Compat
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // UI Rethemed Quests: the mod prefix on Dialog_RewardPrefsConfig.DoWindowContents has priority 800 and returns false, which skips
-    // MP's watch prefix (SyncFields.cs:294, MpPrefix at MpPriority.MpFirst = Priority.First + 1 = 799, handler priority 400 for the
-    // Watch calls). RewardPrefs.Draw then writes Faction.allowRoyalFavorRewards / allowGoodwillRewards raw.
-    // Our prefix runs at 900 (before the mod) and starts the watch. MP's own postfix (MpLast, always runs even if a prefix skipped
-    // the original) ends it. If the mod prefix returns true (original runs, MP's prefix runs too and has its own marker) our postfix,
-    // running after MP's, ends ours: __runOriginal tells the two cases apart.
+    // UI Rethemed Quests: the mod prefix on Dialog_RewardPrefsConfig.DoWindowContents has priority 800 and returns false when themed,
+    // which skips MP's [MpPrefix] handler (SyncFields.cs:294, priority 400 for the Watch calls), while MP's marker prefix
+    // (SyncFieldUtil.FieldWatchPrefix at MpPriority.MpFirst = Priority.First + 1 = 801) still runs before the mod. RewardPrefs.Draw
+    // then writes Faction.allowRoyalFavorRewards / allowGoodwillRewards raw.
+    // Prefix order: our PreDoWindowContents (900, pushes marker #1 + watches fields) -> MP FieldWatchPrefix (801, pushes marker #2)
+    // -> mod Prefix (800; if themed returns false, skipping MP's 400 Watch handler).
+    // Postfix order (highest priority first): MP FieldWatchPostfix (MpLast = -2, pops to marker #2) -> our PostDoWindowContents
+    // (-5, pops to marker #1 and syncs any changes made by RewardPrefs.Draw; if unthemed, MP already reverted/synced so ours is a no-op).
     // ---------------------------------------------------------------------------------------------------------------
     [MpCompatFor("lazyfridaystudio.uirethemed.quests")]
     class FullN1UIRethemedQuests
@@ -281,9 +283,9 @@ namespace Multiplayer.Compat
             __state = true;
         }
 
-        static void PostDoWindowContents(bool __state, bool __runOriginal)
+        static void PostDoWindowContents(bool __state)
         {
-            if (__state) MP.WatchEnd(); // always pair: our void prefix always runs (Harmony skips only bool/ref prefixes)
+            if (__state) MP.WatchEnd(); // always pair: our void prefix runs at 900 (before the mod's 800) and postfix at -5 (after MP's MpLast = -2)
         }
     }
 }

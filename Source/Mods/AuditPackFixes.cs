@@ -752,6 +752,31 @@ namespace Multiplayer.Compat
 
         #region 10. Verb.TryCastNextBurstShot NRE shield (protects RedThirst hediff & melee attacks)
 
+        private static bool syncTraceLooked;
+        private static Action<string, string, Exception, bool> syncTracePoison;
+
+        private static void PoisonSyncTrace(string site, string subject, Exception e)
+        {
+            try
+            {
+                if (!syncTraceLooked)
+                {
+                    syncTraceLooked = true;
+                    var t = AccessTools.TypeByName("Multiplayer.Client.Desyncs.SyncTrace");
+                    var m = t == null ? null : AccessTools.DeclaredMethod(t, "Poison",
+                        new[] { typeof(string), typeof(string), typeof(Exception), typeof(bool) });
+                    if (m != null)
+                        syncTracePoison = (Action<string, string, Exception, bool>)Delegate.CreateDelegate(
+                            typeof(Action<string, string, Exception, bool>), m);
+                }
+                syncTracePoison?.Invoke(site, subject, e, true);
+            }
+            catch
+            {
+                // Never escalate inside finalizer
+            }
+        }
+
         private static void InstallVerbBurstNreGuard(Harmony harmony)
         {
             var tryCastNext = AccessTools.Method(typeof(Verb), "TryCastNextBurstShot");
@@ -781,6 +806,8 @@ namespace Multiplayer.Compat
                     Log.WarningOnce(
                         $"{Tag}Verb.TryCastNextBurstShot NRE caught & verb reset (verb={verbType}, owner={owner}, caster={caster}, eq={eq}, target={target}): {__exception.Message}",
                         0x5A3F19 ^ verbType.GetHashCode());
+                    if (MP.IsInMultiplayer)
+                        PoisonSyncTrace("Verb.TryCastNextBurstShot", $"{verbType}|{eq}", __exception);
                     __instance?.Reset();
                 }
                 catch

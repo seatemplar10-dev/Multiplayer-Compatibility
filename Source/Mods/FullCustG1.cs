@@ -4,6 +4,7 @@ using System.Reflection;
 using HarmonyLib;
 using Multiplayer.API;
 using Verse;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
@@ -17,8 +18,20 @@ namespace Multiplayer.Compat
         public const string Tag = "[MPCompat - FULL1127 G1] ";
         static readonly Dictionary<string, long> last = new Dictionary<string, long>();
         static readonly Dictionary<string, FieldInfo> fields = new Dictionary<string, FieldInfo>();
+        static bool clearHookInstalled;
 
         public static int Tick => Find.TickManager?.TicksGame ?? 0;
+
+        public static void EnsureClearHook()
+        {
+            if (clearHookInstalled) return;
+            clearHookInstalled = true;
+            var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+                MpCompat.harmony.Patch(clearAll, prefix: new HarmonyMethod(typeof(FullG1), nameof(ClearCache)));
+        }
+
+        static void ClearCache() => last.Clear();
 
         static FieldInfo F(string spec)
         {
@@ -30,6 +43,7 @@ namespace Multiplayer.Compat
         /// <summary>Sets a "last built" stamp so the mod's own interval test rebuilds exactly when the absolute bucket changed.</summary>
         public static void Align(string key, string stampField, int n, int tick, long token)
         {
+            if (!MP.IsInMultiplayer) return;
             long b = (long)(tick / n) ^ (token << 40);
             bool changed = !last.TryGetValue(key, out var old) || old != b;
             last[key] = b;
@@ -38,6 +52,7 @@ namespace Multiplayer.Compat
 
         public static bool Patch(string spec, string prefix, string what)
         {
+            EnsureClearHook();
             var m = AccessTools.Method(spec);
             if (m == null)
             {
@@ -83,6 +98,7 @@ namespace Multiplayer.Compat
         public static void TendPre(Pawn __0, out int __state)
         {
             __state = -2;
+            if (!MP.IsInMultiplayer) return;
             var map = __0?.Map;
             if (map == null || Current.Game == null) return;
             long token = map.uniqueID + 1;
@@ -161,6 +177,7 @@ namespace Multiplayer.Compat
     {
         public FullG1AlliesHelpful(ModContentPack mod)
         {
+            FullG1.EnsureClearHook();
             var m = AccessTools.Method("PawnTendAndRescuePatch:Postfix");
             if (m == null) { Log.Error(FullG1.Tag + "alliesarehelpful: PawnTendAndRescuePatch.Postfix not found"); return; }
             MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(FullG1), nameof(FullG1.TendPre)), finalizer: new HarmonyMethod(typeof(FullG1), nameof(FullG1.TendFin)));

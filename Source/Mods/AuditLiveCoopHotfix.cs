@@ -11,27 +11,23 @@ namespace Multiplayer.Compat
 {
     /// <summary>
     /// Live co-op hotfixes (30 Nov 2026):
-    /// 1. ByteReader string cap: FactionCreator.SendPawnAnySize only chunks XML > 65023 bytes,
-    ///    so a 41,836-byte modded starting pawn hits ByteReader.ReadStringNullable's default 32767 cap
-    ///    and throws ReaderException ("String too long (41836>32767)"), aborting joiner settle.
-    ///    Raising default maxLen 32767 -> 262144 lets oversized synced pawn/scenario strings deserialize cleanly.
-    /// 2. Progression: Scenarios (ferny.progressionscenarios): bypass single-era filter on
+    /// 1. Progression: Scenarios (ferny.progressionscenarios): bypass single-era filter on
     ///    Page_SelectScenario_Multifaction or when selectedLevel == TechLevel.Undefined.
-    /// 3. Progression: Storytellers (ferny.progressionstorytellers): guard PageUtility_StitchedPages_Patch.Prefix
+    /// 2. Progression: Storytellers (ferny.progressionstorytellers): guard PageUtility_StitchedPages_Patch.Prefix
     ///    when Page_SelectStoryteller is absent (multifaction Settle) so RemoveAt(-1) never throws.
-    /// 4. UI Rethemed Main Bar (LazyFridayStudio.UIRethemed.MainBar): force BarItems.Speed (0x10) ModeOf to
+    /// 3. UI Rethemed Main Bar (LazyFridayStudio.UIRethemed.MainBar): force BarItems.Speed (0x10) ModeOf to
     ///    ItemMode.Vanilla (1) in MP so vanilla TimeControls handles pause/speed instead of stalled themed bar.
-    /// 5. As above, So below II (astryl.asabovesobelow2): early patch routing ABColumnNetworks.GiveCarrierShortHash
+    /// 4. As above, So below II (astryl.asabovesobelow2): early patch routing ABColumnNetworks.GiveCarrierShortHash
     ///    through Verse.ShortHashGiver.GiveShortHash + takenHashesPerDeftype to avoid unregistered ThingDef hash collisions.
-    /// 6. Integrated Implants (lts.I / rimworld.LTS.implants): null-guard and bypass stale 300-tick
+    /// 5. Integrated Implants (lts.I / rimworld.LTS.implants): null-guard and bypass stale 300-tick
     ///    CachedPawnHasTailHediff in LTS_Implants.Gene_Active_Patch.GetPawnHasTailHediff.
-    /// 7. C13 same-mod-prefix gaps: guard MountPassengers.Patch_PawnDraftController_SetDrafted.Postfix and
-    ///    BatchInstall.PatchDesignator_Install2.DesignateSingleCellPostfix in MP outside sync replay.
+    /// 6. C13 same-mod-prefix gaps: guard MountPassengers.Patch_PawnDraftController_SetDrafted.Postfix on unsynced
+    ///    UI clicks (while letting simulation-driven undrafts run) and BatchInstall.PatchDesignator_Install2.DesignateSingleCellPostfix
+    ///    in MP outside sync replay.
+    /// (ByteReader default string cap hot-path prefix removed: MP17 ByteReader.DefaultMaxStringLen is natively 262144.)
     /// </summary>
     public static class AuditLiveCoopHotfix
     {
-        private const int DefaultMpMaxStringLen = 32767;
-        private const int ExpandedMaxStringLen = 262144;
         private static bool earlyInstalled;
 
         public static void InstallEarly(Harmony harmony)
@@ -77,48 +73,6 @@ namespace Multiplayer.Compat
             }
 
             return true;
-        }
-
-        public static void Install(Harmony harmony)
-        {
-            try
-            {
-                var readerType = AccessTools.TypeByName("Multiplayer.Common.ByteReader");
-                if (readerType == null)
-                {
-                    Log.Warning("[MPCompat] LiveCoopHotfix: Multiplayer.Common.ByteReader not found");
-                    return;
-                }
-
-                var bump = new HarmonyMethod(typeof(AuditLiveCoopHotfix), nameof(BumpDefaultMaxLen));
-                int patched = 0;
-
-                var readNullable = AccessTools.DeclaredMethod(readerType, "ReadStringNullable", new[] { typeof(int) });
-                if (readNullable != null)
-                {
-                    harmony.Patch(readNullable, prefix: bump);
-                    patched++;
-                }
-
-                var readString = AccessTools.DeclaredMethod(readerType, "ReadString", new[] { typeof(int) });
-                if (readString != null)
-                {
-                    harmony.Patch(readString, prefix: bump);
-                    patched++;
-                }
-
-                Log.Message($"[MPCompat] LiveCoopHotfix: ByteReader default string cap bumped 32767 -> {ExpandedMaxStringLen} ({patched} methods)");
-            }
-            catch (Exception e)
-            {
-                Log.Warning("[MPCompat] LiveCoopHotfix ByteReader patch failed: " + e.Message);
-            }
-        }
-
-        private static void BumpDefaultMaxLen(ref int maxLen)
-        {
-            if (maxLen == DefaultMpMaxStringLen)
-                maxLen = ExpandedMaxStringLen;
         }
     }
 
@@ -289,6 +243,7 @@ namespace Multiplayer.Compat
     internal static class AuditSyncOnlyPostfixGuard
     {
         public static bool SkipOutsideSyncCommand() => !MP.IsInMultiplayer || MP.IsExecutingSyncCommand;
+        public static bool SkipUnsyncedUiClick() => !(MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand);
     }
 
     [MpCompatFor("font.mountpassengers")]
@@ -304,8 +259,8 @@ namespace Multiplayer.Compat
             }
 
             MpCompat.harmony.Patch(postfix,
-                prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipOutsideSyncCommand)) { priority = Priority.First });
-            Log.Message("[MPCompat] MountPassengers: guarded SetDrafted.Postfix outside sync replay");
+                prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipUnsyncedUiClick)) { priority = Priority.First });
+            Log.Message("[MPCompat] MountPassengers: guarded SetDrafted.Postfix on unsynced UI clicks (simulation undrafts allowed)");
         }
     }
 

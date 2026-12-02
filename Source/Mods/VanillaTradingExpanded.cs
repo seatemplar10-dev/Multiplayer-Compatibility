@@ -119,6 +119,16 @@ namespace Multiplayer.Compat
             {
                 Log.Error($"[MPCompat - Vanilla Trading Expanded] row 466: contract transaction windows not synced: {e.InnerException ?? e}");
             }
+
+            // Block unsynced stock market buy/sell UI in MP (prevents local share/Rand divergence and DepositAmount -> synced TryRepayFromBalance).
+            try
+            {
+                PatchStockMarketBlock();
+            }
+            catch (Exception e)
+            {
+                Log.Error($"[MPCompat - Vanilla Trading Expanded] stock market MP block not installed: {e.InnerException ?? e}");
+            }
         }
 
         // Row 466. TradingManager.CompleteContract / ProcessContracts and the contract caravan's ExitCaravan open
@@ -246,11 +256,76 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static FieldInfo stockMarketProcessField;
+        private static bool markupSeededForMp;
+
+        private static void PatchStockMarketBlock()
+        {
+            var stockWindowType = AccessTools.TypeByName("VanillaTradingExpanded.Window_StockMarket");
+            var doWin = stockWindowType == null ? null : AccessTools.DeclaredMethod(stockWindowType, "DoWindowContents");
+            stockMarketProcessField = stockWindowType == null ? null : AccessTools.DeclaredField(stockWindowType, "transactionProcess");
+            if (processSharesField == null)
+            {
+                var processType = AccessTools.TypeByName("VanillaTradingExpanded.TransactionProcess");
+                processSharesField = processType == null ? null : AccessTools.DeclaredField(processType, "companySharesToBuyOrSell");
+            }
+            if (doWin == null || stockMarketProcessField == null || processSharesField == null)
+            {
+                Log.Warning("[MPCompat - Vanilla Trading Expanded] Window_StockMarket.DoWindowContents or share fields not found; stock market UI guard skipped");
+                return;
+            }
+            MpCompat.harmony.Patch(doWin,
+                prefix: new HarmonyMethod(typeof(VanillaTradingExpanded), nameof(PreStockMarketDoWindowContents)),
+                postfix: new HarmonyMethod(typeof(VanillaTradingExpanded), nameof(PostStockMarketDoWindowContents)));
+            Log.Message("[MPCompat - Vanilla Trading Expanded] stock market buy/sell UI blocked in Multiplayer (read-only view preserved)");
+        }
+
+        private static bool ZeroStockShares(object stockWindow)
+        {
+            if (stockWindow == null || stockMarketProcessField == null || processSharesField == null)
+                return false;
+            var process = stockMarketProcessField.GetValue(stockWindow);
+            if (process == null || processSharesField.GetValue(process) is not IDictionary shares || shares.Count == 0)
+                return false;
+
+            List<object> nonZeroKeys = null;
+            foreach (DictionaryEntry kv in shares)
+            {
+                if (kv.Value is int v && v != 0)
+                {
+                    nonZeroKeys ??= new List<object>();
+                    nonZeroKeys.Add(kv.Key);
+                }
+            }
+            if (nonZeroKeys == null)
+                return false;
+
+            for (int i = 0; i < nonZeroKeys.Count; i++)
+                shares[nonZeroKeys[i]] = 0;
+            return true;
+        }
+
+        private static void PreStockMarketDoWindowContents(object __instance)
+        {
+            if (MP.IsInMultiplayer)
+                ZeroStockShares(__instance);
+        }
+
+        private static void PostStockMarketDoWindowContents(object __instance)
+        {
+            if (MP.IsInMultiplayer && ZeroStockShares(__instance))
+                Messages.Message("Vanilla Trading Expanded: buying and selling stocks is disabled in Multiplayer.", MessageTypeDefOf.RejectInput, false);
+        }
+
         internal static bool PrePerformTransaction(object __instance)
         {
-            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
             var entry = EntryOf(__instance);
-            if (entry == null || (processSharesField.GetValue(__instance) as IDictionary)?.Count > 0) return true;
+            if (entry == null || (processSharesField.GetValue(__instance) as IDictionary)?.Count > 0)
+            {
+                Messages.Message("Vanilla Trading Expanded: unsynced stock market transactions are disabled in Multiplayer.", MessageTypeDefOf.RejectInput, false);
+                return false;
+            }
             ReadAmounts(__instance, processTransferField, out var hasTransfer, out var transferBanks, out var transferAmounts);
             ReadAmounts(__instance, processSpendField, out var hasSpend, out var spendBanks, out var spendAmounts);
             SyncedContractTransaction(entry.tick, entry.seq, hasTransfer, transferBanks, transferAmounts, hasSpend, spendBanks, spendAmounts);
@@ -259,7 +334,7 @@ namespace Multiplayer.Compat
 
         internal static bool PreTransactionPostCancel(object __instance)
         {
-            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
             var entry = EntryOf(__instance);
             if (entry == null) return true;
             SyncedContractCancel(entry.tick, entry.seq);
@@ -598,6 +673,9 @@ namespace Multiplayer.Compat
 
         private static void PreInitMarkupValues(ref bool __state)
         {
+            __state = false;
+            if (!MP.IsInMultiplayer)
+                return;
             Rand.PushState(GenText.StableStringHash(MarkupSeedKey));
             __state = true;
         }
@@ -608,7 +686,20 @@ namespace Multiplayer.Compat
                 Rand.PopState();
         }
 
-        private static void RebuildMarkupValues() => initMarkupValuesMethod.Invoke(null, null);
+        private static void RebuildMarkupValues()
+        {
+            if (MP.IsInMultiplayer)
+            {
+                markupSeededForMp = true;
+                initMarkupValuesMethod.Invoke(null, null);
+            }
+            else if (markupSeededForMp)
+            {
+                // Returning to SP after an MP session: regenerate an unseeded markup table for SP.
+                markupSeededForMp = false;
+                initMarkupValuesMethod.Invoke(null, null);
+            }
+        }
 
         // Same on every peer: the key, the saved world seed and the saved game tick. Null-safe (0) if a part is missing.
         internal static int StartupSeed(string method)
@@ -621,6 +712,9 @@ namespace Multiplayer.Compat
 
         private static void PreSeededStartup(MethodBase __originalMethod, ref bool __state)
         {
+            __state = false;
+            if (!MP.IsInMultiplayer)
+                return;
             Rand.PushState(StartupSeed(__originalMethod.Name));
             __state = true;
         }

@@ -6,6 +6,7 @@ using Multiplayer.API;
 using RimWorld;
 using UnityEngine;
 using Verse;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
@@ -84,6 +85,9 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(draw, prefix: swapIn, finalizer: swapOut);
             MpCompat.harmony.Patch(write, prefix: new HarmonyMethod(typeof(ProgressionAmmunition), nameof(WritePrefix)), finalizer: new HarmonyMethod(typeof(ProgressionAmmunition), nameof(WriteFinalizer)));
             MpCompat.harmony.Patch(applyEnabledState, prefix: new HarmonyMethod(typeof(ProgressionAmmunition), nameof(SkipTradeabilityInWrite)));
+            var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+                MpCompat.harmony.Patch(clearAll, prefix: new HarmonyMethod(typeof(ProgressionAmmunition), nameof(PreClearAllMapsAndWorld)));
             MP.RegisterSyncMethod(typeof(ProgressionAmmunition), nameof(SyncedSet));
             Active = true;
             Log.Message(LogPrefix + "row 535: the 6 sim settings and 7 refill chances are saved with the game, synced on a settings window close, and read from there in multiplayer; the tradeability rewrite in WriteSettings is skipped in multiplayer");
@@ -217,6 +221,26 @@ namespace Multiplayer.Compat
             Install(synced);
             ApplyTradeability();
             Messages.Message(LogPrefix + "settings changed by a player: mod enabled " + enableMod + ", max ammo baseline " + baseline, MessageTypeDefOf.NeutralEvent, false);
+        }
+
+        internal static void PreClearAllMapsAndWorld()
+        {
+            ProgressionAmmunitionSyncedSettings.Instance = null;
+            inWrite = false;
+            if (!Active)
+                return;
+            try
+            {
+                if (localSettings != null && syncedSettings != null && ReferenceEquals(CurrentStatic, syncedSettings))
+                {
+                    settingsStatic.SetValue(null, localSettings);
+                    ApplyTradeability();
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Error(LogPrefix + "row 535: restore local settings on ClearAllMapsAndWorld failed: " + e);
+            }
         }
 
         // RefillUtility.ApplyEnabledState reads Enabled from the static, which now points to the synced values.

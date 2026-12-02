@@ -48,10 +48,10 @@ namespace Multiplayer.Compat
                 if (t != null)
                 {
                     var pre = new HarmonyMethod(typeof(FullGunRecoil), nameof(PushPre)) { priority = Priority.First };
-                    var post = new HarmonyMethod(typeof(FullGunRecoil), nameof(PopPost)) { priority = Priority.Last };
+                    var fin = new HarmonyMethod(typeof(FullGunRecoil), nameof(PopFin)) { priority = Priority.Last };
                     foreach (var m in AccessTools.GetDeclaredMethods(t).Where(x => x.Name == "SpawnMuzzleFlash"))
                     {
-                        MpCompat.harmony.Patch(m, prefix: pre, postfix: post);
+                        MpCompat.harmony.Patch(m, prefix: pre, finalizer: fin);
                         n++;
                     }
                 }
@@ -60,7 +60,17 @@ namespace Multiplayer.Compat
             Log.Message(Tag + "Gun Recoil: " + n + " casing / muzzle flash methods run in their own Rand state");
         }
 
-        static void PushPre() => Rand.PushState();
-        static void PopPost() => Rand.PopState();
+        static void PushPre(out bool __state)
+        {
+            Rand.PushState();
+            __state = true;
+        }
+
+        static Exception PopFin(bool __state, Exception __exception)
+        {
+            if (__state)
+                Rand.PopState();
+            return __exception;
+        }
     }
 }
