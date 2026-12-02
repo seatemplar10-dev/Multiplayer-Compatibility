@@ -877,7 +877,8 @@ namespace Multiplayer.Compat
 
                 tickManager.ticksGameInt = asyncTimeMapTicksField(mapComp);
                 tickManager.slower = asyncTimeSlowerField(mapComp);
-                tickManager.CurTimeSpeed = asyncTimeTimeSpeedIntField(mapComp);
+                // Row 593: write curTimeSpeed field directly (matches Set()/Current()) to avoid CurTimeSpeed setter side effects.
+                tickManager.curTimeSpeed = asyncTimeTimeSpeedIntField(mapComp);
 
                 return prev;
             }

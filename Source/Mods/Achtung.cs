@@ -68,6 +68,11 @@ namespace Multiplayer.Compat
     ///    (Game.FinalizeInit) and after AddWorkTypeDef (finalizer: the settings toggle mid-game); a log line per def lets
     ///    the peers be compared. Needs Achtung's "rescueEnabled" equal on every PC (a PC without the column has no such
     ///    def, so the click would run on one PC and throw on the other).
+    /// 8. FIXED (row 588, MP UI probes): AchtungMod.ForcedExtensions.GetThingJob and GetCellJob probe work givers from
+    ///    interface code (e.g. WorkGiver_DoBill, MedievalOverhaul.WorkGiver_DoMending) without FloatMenuMakerMap.makingFor
+    ///    pinned to the probed pawn, letting UI probes consume simulation RNG or skip MP's makingFor checks. In MP
+    ///    interface calls, pin FloatMenuMakerMap.makingFor to the probed pawn for the duration of the probe and restore
+    ///    the previous makingFor in a finalizer (preserving PerspectiveShift's prior value).
     /// Not handled here (a lower bound of what may still desync):
     /// - Achtung settings (Achtung.Settings: ignoreForbidden, ignoreRestrictions, ignoreAssignments, buildingSmart,
     ///   maxForcedItems, breakLevel, healthLevel, forcedEndedLetter) are read by simulation code from each machine's own
@@ -151,6 +156,15 @@ namespace Multiplayer.Compat
             catch (Exception e)
             {
                 Log.Error($"{LogPrefix}drafting from Achtung's formation/multi-pawn orders is NOT synced (Tools.SetDraftStatus writes the drafted flag directly, Tools.CancelDrafting ends jobs directly): {e}");
+            }
+
+            try
+            {
+                PatchUiProbes();
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}row 588: UI work-probe makingFor pin NOT installed: {e}");
             }
         }
 
@@ -678,6 +692,67 @@ namespace Multiplayer.Compat
             pawn.mindState?.priorityWork?.Clear();
             if (pawn.jobs?.curJob != null && pawn.jobs.IsCurrentJobPlayerInterruptible())
                 pawn.jobs.EndCurrentJob(JobCondition.InterruptForced);
+        }
+
+        #endregion
+
+        #region UI work probes (point 8 / row 588)
+
+        private struct MakingForPin
+        {
+            public bool pinned;
+            public Pawn prev;
+        }
+
+        private static void PatchUiProbes()
+        {
+            var forcedExt = AccessTools.TypeByName("AchtungMod.ForcedExtensions");
+            if (forcedExt == null)
+            {
+                Log.Error($"{LogPrefix}row 588: AchtungMod.ForcedExtensions not found; UI work-probe makingFor pin skipped.");
+                return;
+            }
+
+            var getThingJob = AccessTools.DeclaredMethod(
+                forcedExt,
+                "GetThingJob",
+                [typeof(Thing), typeof(Pawn), typeof(WorkGiver_Scanner), typeof(bool), typeof(Thing)]);
+            var getCellJob = AccessTools.DeclaredMethod(
+                forcedExt,
+                "GetCellJob",
+                [typeof(IntVec3), typeof(Pawn), typeof(WorkGiver_Scanner), typeof(bool), typeof(Thing)]);
+
+            if (getThingJob == null || getCellJob == null)
+            {
+                Log.Error($"{LogPrefix}row 588: AchtungMod.ForcedExtensions.GetThingJob/GetCellJob missing (thing={getThingJob != null}, cell={getCellJob != null}); UI work-probe makingFor pin skipped.");
+                return;
+            }
+
+            MpCompat.harmony.Patch(
+                getThingJob,
+                prefix: new HarmonyMethod(typeof(Achtung), nameof(PreUiWorkProbe)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(Achtung), nameof(FinUiWorkProbe)) { priority = Priority.Last });
+            MpCompat.harmony.Patch(
+                getCellJob,
+                prefix: new HarmonyMethod(typeof(Achtung), nameof(PreUiWorkProbe)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(Achtung), nameof(FinUiWorkProbe)) { priority = Priority.Last });
+        }
+
+        [HarmonyPrefix, HarmonyPriority(Priority.First)]
+        private static void PreUiWorkProbe(Pawn __1, ref MakingForPin __state)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || LabOff.Row(588) || __1 == null || FloatMenuMakerMap.makingFor == __1)
+                return;
+
+            __state = new MakingForPin { pinned = true, prev = FloatMenuMakerMap.makingFor };
+            FloatMenuMakerMap.makingFor = __1;
+        }
+
+        [HarmonyFinalizer, HarmonyPriority(Priority.Last)]
+        private static void FinUiWorkProbe(MakingForPin __state)
+        {
+            if (__state.pinned)
+                FloatMenuMakerMap.makingFor = __state.prev;
         }
 
         #endregion

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
@@ -13,9 +14,19 @@ namespace Multiplayer.Compat
     internal class VanillaIdeologyMemes
     {
         private static Type disableFirstDefeatThoughtType;
+        private static bool curveGuardInstalled;
+        private static List<CurvePoint> pristineBuildingPoints;
+        private static List<CurvePoint> pristineRelicPoints;
+
+        private struct CurveBackup
+        {
+            public List<CurvePoint> building;
+            public List<CurvePoint> relic;
+        }
         
         public VanillaIdeologyMemes(ModContentPack mod)
         {
+            InstallPreceptCurveGuard();
             // RNG
             {
                 var methods = new[]
@@ -65,6 +76,119 @@ namespace Multiplayer.Compat
 
             thought.MoodOffset();
             return true;
+        }
+
+        // Row 591 (Desync #3 203671): VME/AlphaMemes mutate IdeoBuilding/IdeoRelic preceptInstanceCountCurve
+        // from local mod settings. In MP, runtime AI ideos use vanilla relic/building curves (deterministic
+        // across all PCs); local VME UI caps are restored in Finalizer, and SP is 100% untouched.
+        internal static void InstallPreceptCurveGuard()
+        {
+            if (curveGuardInstalled)
+                return;
+            curveGuardInstalled = true;
+
+            try
+            {
+                var addSpecial = AccessTools.DeclaredMethod(
+                    typeof(IdeoFoundation),
+                    "AddSpecialPrecepts",
+                    [typeof(IdeoGenerationParms), typeof(List<PreceptDef>)]);
+                var genClassic = AccessTools.DeclaredMethod(
+                    typeof(IdeoGenerator),
+                    nameof(IdeoGenerator.GenerateClassicIdeo),
+                    [typeof(CultureDef), typeof(IdeoGenerationParms), typeof(bool)]);
+
+                if (addSpecial != null)
+                {
+                    MpCompat.harmony.Patch(
+                        addSpecial,
+                        prefix: new HarmonyMethod(typeof(VanillaIdeologyMemes), nameof(PrePreceptCurveGuard)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(typeof(VanillaIdeologyMemes), nameof(FinPreceptCurveGuard)) { priority = Priority.Last });
+                }
+                else
+                {
+                    Log.Error("[MPCompat - VanillaIdeologyMemes] row 591: IdeoFoundation.AddSpecialPrecepts not found.");
+                }
+
+                if (genClassic != null)
+                {
+                    MpCompat.harmony.Patch(
+                        genClassic,
+                        prefix: new HarmonyMethod(typeof(VanillaIdeologyMemes), nameof(PrePreceptCurveGuard)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(typeof(VanillaIdeologyMemes), nameof(FinPreceptCurveGuard)) { priority = Priority.Last });
+                }
+                else
+                {
+                    Log.Error("[MPCompat - VanillaIdeologyMemes] row 591: IdeoGenerator.GenerateClassicIdeo not found.");
+                }
+
+                LongEventHandler.ExecuteWhenFinished(SnapshotPristinePreceptCurves);
+            }
+            catch (Exception e)
+            {
+                Log.Error($"[MPCompat - VanillaIdeologyMemes] row 591: failed to install precept-count curve guard: {e}");
+            }
+        }
+
+        private static void SnapshotPristinePreceptCurves()
+        {
+            if (!ModsConfig.IdeologyActive)
+                return;
+
+            var buildingPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoBuilding")?.preceptInstanceCountCurve?.Points;
+            if (buildingPts != null && buildingPts.Count > 0)
+                pristineBuildingPoints = new List<CurvePoint>(buildingPts);
+
+            var relicPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoRelic")?.preceptInstanceCountCurve?.Points;
+            if (relicPts != null && relicPts.Count > 0)
+                pristineRelicPoints = new List<CurvePoint>(relicPts);
+        }
+
+        [HarmonyPrefix, HarmonyPriority(Priority.First)]
+        private static void PrePreceptCurveGuard(ref CurveBackup __state)
+        {
+            if (!MP.IsInMultiplayer || LabOff.Row(591))
+                return;
+
+            var buildingPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoBuilding")?.preceptInstanceCountCurve?.Points;
+            if (buildingPts != null && buildingPts.Count > 0 && pristineBuildingPoints != null && pristineBuildingPoints.Count > 0)
+            {
+                __state.building = new List<CurvePoint>(buildingPts);
+                buildingPts.Clear();
+                buildingPts.AddRange(pristineBuildingPoints);
+            }
+
+            var relicPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoRelic")?.preceptInstanceCountCurve?.Points;
+            if (relicPts != null && relicPts.Count > 0 && pristineRelicPoints != null && pristineRelicPoints.Count > 0)
+            {
+                __state.relic = new List<CurvePoint>(relicPts);
+                relicPts.Clear();
+                relicPts.AddRange(pristineRelicPoints);
+            }
+        }
+
+        [HarmonyFinalizer, HarmonyPriority(Priority.Last)]
+        private static void FinPreceptCurveGuard(CurveBackup __state)
+        {
+            if (__state.building != null)
+            {
+                var buildingPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoBuilding")?.preceptInstanceCountCurve?.Points;
+                if (buildingPts != null)
+                {
+                    buildingPts.Clear();
+                    buildingPts.AddRange(__state.building);
+                }
+            }
+
+            if (__state.relic != null)
+            {
+                var relicPts = DefDatabase<PreceptDef>.GetNamedSilentFail("IdeoRelic")?.preceptInstanceCountCurve?.Points;
+                if (relicPts != null)
+                {
+                    relicPts.Clear();
+                    relicPts.AddRange(__state.relic);
+                }
+            }
         }
     }
 }

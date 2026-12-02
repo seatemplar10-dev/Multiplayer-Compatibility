@@ -803,9 +803,29 @@ namespace Multiplayer.Compat
                     string verbType = __instance?.GetType().FullName ?? "null";
                     string eq = __instance?.EquipmentSource?.def?.defName ?? "null";
                     string target = __instance?.CurrentTarget.ToString() ?? "null";
+                    // Row 595 (1e): include throw site, tool, hediffDef, and top stack lines; key WarningOnce by verb+site+tool.
+                    var site = __exception.TargetSite != null
+                        ? $"{__exception.TargetSite.DeclaringType?.FullName}.{__exception.TargetSite.Name}"
+                        : "null";
+                    var toolType = __instance?.tool?.GetType().Name ?? "null";
+                    var toolLabel = __instance?.tool?.label ?? "null";
+                    var hediffDef = __instance?.DirectOwner is HediffComp hc
+                        ? (hc.parent?.def?.defName ?? "null")
+                        : "null";
+                    string stackExcerpt = "null";
+                    if (!string.IsNullOrEmpty(__exception.StackTrace))
+                    {
+                        var lines = __exception.StackTrace.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        int take = Math.Min(lines.Length, 6);
+                        var trimmed = new string[take];
+                        for (int i = 0; i < take; i++)
+                            trimmed[i] = lines[i].Trim();
+                        stackExcerpt = string.Join(" | ", trimmed);
+                    }
+                    int warningKey = unchecked(0x5A3F19 ^ verbType.GetHashCode() ^ (site.GetHashCode() * 397) ^ (toolType.GetHashCode() * 17));
                     Log.WarningOnce(
-                        $"{Tag}Verb.TryCastNextBurstShot NRE caught & verb reset (verb={verbType}, owner={owner}, caster={caster}, eq={eq}, target={target}): {__exception.Message}",
-                        0x5A3F19 ^ verbType.GetHashCode());
+                        $"{Tag}Verb.TryCastNextBurstShot NRE caught & verb reset (verb={verbType}, site={site}, owner={owner}, hediffDef={hediffDef}, caster={caster}, eq={eq}, tool={toolType}:{toolLabel}, target={target}): {__exception.Message} | stack={stackExcerpt}",
+                        warningKey);
                     if (MP.IsInMultiplayer)
                         PoisonSyncTrace("Verb.TryCastNextBurstShot", $"{verbType}|{eq}", __exception);
                     __instance?.Reset();

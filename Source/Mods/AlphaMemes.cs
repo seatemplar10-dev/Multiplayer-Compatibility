@@ -34,6 +34,9 @@ namespace Multiplayer.Compat
 
         public AlphaMemes(ModContentPack mod)
         {
+            // Row 591: guard IdeoBuilding/IdeoRelic precept-count curves even when VME is absent.
+            VanillaIdeologyMemes.InstallPreceptCurveGuard();
+
             // FULL1127 KE: CompRandomRaidSpawner.SpawnHostileRaid (Find.CurrentMap -> parent map)
             FullKE.PatchCurrentMap("Alpha Memes", new[] { "AlphaMemes.CompRandomRaidSpawner:SpawnHostileRaid" });
 
