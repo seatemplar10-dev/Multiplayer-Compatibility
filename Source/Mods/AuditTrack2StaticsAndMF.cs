@@ -245,7 +245,7 @@ namespace Multiplayer.Compat
     [MpCompatFor("astryl.flourish")]
     internal class Track2Flourish
     {
-        private static FieldInfo fNearMiss, fDuelPairs, fDuelCooldown, fAttackerCooldown, fClashCooldown, fDodgeCooldown, fFitUntil;
+        private static FieldInfo fNearMiss, fDuelPairs, fDuelCooldown, fAttackerCooldown, fClashCooldown, fDodgeCooldown, fFitUntil, fWarmupArmed;
         private static FieldInfo fCooldownLastTick;
 
         public Track2Flourish(ModContentPack mod)
@@ -288,9 +288,10 @@ namespace Multiplayer.Compat
                 fClashCooldown = AccessTools.Field("Flourish.Patch_Verb_TryCastNextBurstShot:clashCooldown");
                 fDodgeCooldown = AccessTools.Field("Flourish.Patch_Verb_TryCastNextBurstShot:dodgeCooldown");
                 fFitUntil = AccessTools.Field("Flourish.CastFit:fitUntil");
+                fWarmupArmed = AccessTools.Field("Flourish.Patch_Verb_WarmupComplete:armed");
 
                 Track2SMF.RegisterReset(ClearAll);
-                Log.Message(Track2SMF.Tag + "astryl.flourish: " + rngPatched + " RNG entry points isolated + 7 cooldown/pair caches cleared on load");
+                Log.Message(Track2SMF.Tag + "astryl.flourish: " + rngPatched + " RNG entry points isolated + 8 cooldown/pair caches cleared on load");
             }
             catch (Exception e)
             {
@@ -315,6 +316,7 @@ namespace Multiplayer.Compat
             ClearTracker(fClashCooldown);
             ClearTracker(fDodgeCooldown);
             Track2SMF.ClearFieldCollection(fFitUntil);
+            Track2SMF.ClearFieldCollection(fWarmupArmed);
         }
     }
 

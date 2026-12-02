@@ -45,6 +45,11 @@ namespace Multiplayer.Compat
                 Log.Message(LogPrefix + "row 534 switched off by the lab, the research proficiency settings and dialog stay local to each PC");
             else
                 PatchRow534();
+
+            if (LabOff.Row(559))
+                Log.Message(LogPrefix + "row 559 switched off by the lab, UI draw may apply proficiency traits locally");
+            else
+                PatchingUtilities.PatchCancelInInterface("ProgressionEducation.ProficiencyUtility:ApplyProficiencyTraitToPawn");
         }
 
         // ---- Row 534 (27 Nov 2026) ----

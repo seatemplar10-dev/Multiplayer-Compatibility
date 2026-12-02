@@ -45,10 +45,10 @@ namespace Multiplayer.Compat
     /// 4. FIXED: ForcedWork.WorldComponentTick picks the pawn to check with a private counter that is not saved, so a
     ///    machine that reloads (join point) and one that does not walk the pawns in a different order. The counter is
     ///    set from TicksGame / 139 before each pass, so every peer picks (TicksGame / 139) % pawnCount.
-    /// 5. DISABLED in MP: Achtung's own "fight fire" and "clean room" float-menu options. JobDriver_Thoroughly.StartJob
-    ///    builds the job with MakeDef(), a NEW JobDef object each call (not the one Controller.InstallDefs added to
-    ///    DefDatabase), and MP writes a Def as its shortHash; a def made at runtime is not known to the other peers by
-    ///    hash. Vanilla fire fighting and cleaning stay.
+    /// 5. RESTORED in MP (row 560): Achtung 4.1.15 syncs "fight fire" and "clean room" natively via
+    ///    MultiplayerSupport.StartThoroughWork(List<Pawn>, IntVec3, ThoroughWorkType) without sending any JobDef over the
+    ///    wire. PatchDisabledOptions() now runs only when LabOff.Row(560) is set (legacy 4.1.8 fallback). The 15-tick
+    ///    ForcedJob expander (item 3 above) is independent and stays unchanged.
     /// 6. Formation drag / multi-pawn orders (Controller, Colonist, MultiActions, Tools). Colonist.OrderTo ->
     ///    Tools.OrderTo and the Achtung float-menu option actions only call Pawn_JobTracker.TryTakeOrderedJob (the job
     ///    is made in the interface, the same pattern as the vanilla right-click goto) and the vanilla TryTakeOrderedJob
@@ -140,7 +140,8 @@ namespace Multiplayer.Compat
             PatchForceAction();
             PatchTargetExpansion();
             PatchWorldTick();
-            PatchDisabledOptions();
+            if (LabOff.Row(560))
+                PatchDisabledOptions();
             PatchRuntimeWorkType(mod);
 
             try
