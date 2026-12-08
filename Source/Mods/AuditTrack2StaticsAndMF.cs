@@ -240,85 +240,9 @@ namespace Multiplayer.Compat
     }
 
     // ===========================================================================================================
-    // 1. astryl.flourish (Flourish.dll) — Combat RNG isolation + unsaved cooldown/pair dict clears
+    // 1. astryl.flourish (Flourish.dll) — Superseded by Source/Mods/FlourishCompat.cs (full deterministic MP +
+    //    session-synced settings + deterministic DoGore + NowTick AsyncTime isolation + 15 static cache resets).
     // ===========================================================================================================
-    [MpCompatFor("astryl.flourish")]
-    internal class Track2Flourish
-    {
-        private static FieldInfo fNearMiss, fDuelPairs, fDuelCooldown, fAttackerCooldown, fClashCooldown, fDodgeCooldown, fFitUntil, fWarmupArmed;
-        private static FieldInfo fCooldownLastTick;
-
-        public Track2Flourish(ModContentPack mod)
-        {
-            try
-            {
-                int rngPatched = 0;
-                void Wrap(string typeName, string methodName, int? paramCount = null)
-                {
-                    var t = AccessTools.TypeByName(typeName);
-                    if (t == null) { Log.Warning(Track2SMF.Tag + "Flourish: type " + typeName + " not found"); return; }
-                    MethodInfo m = null;
-                    if (paramCount.HasValue)
-                        m = t.GetMethods(AccessTools.allDeclared).FirstOrDefault(x => x.Name == methodName && x.GetParameters().Length == paramCount.Value);
-                    else
-                        m = AccessTools.DeclaredMethod(t, methodName);
-                    if (Track2SMF.PatchPushPopRandMp(m, "Flourish " + typeName + ":" + methodName))
-                        rngPatched++;
-                }
-
-                Wrap("Flourish.Patch_Projectile_Impact", "Postfix");
-                Wrap("Flourish.Patch_Verb_TryCastNextBurstShot", "TryClash");
-                Wrap("Flourish.Patch_Pawn_HealthTracker_PreApplyDamage", "Postfix");
-                Wrap("Flourish.Patch_Pawn_Kill", "Postfix");
-                Wrap("Flourish.DuelTracker", "NotifyExchange");
-                Wrap("Flourish.Patch_MeleeExecution", "ShouldPromote");
-                Wrap("Flourish.Patch_MeleeExecution", "TryRangedExecution");
-                Wrap("Flourish.Patch_MeleeExecution", "TryDismember");
-                Wrap("Flourish.FlourishAPI", "Trigger");
-                Wrap("Flourish.AnimSelector", "Pick", 6);
-                Wrap("Flourish.AnimSelector", "PickModEvent");
-                Wrap("Flourish.AnimEventWorkers", "SpawnOverlay");
-
-                var cdType = AccessTools.TypeByName("Flourish.CooldownTracker");
-                fCooldownLastTick = cdType == null ? null : AccessTools.Field(cdType, "lastTick");
-                fNearMiss = AccessTools.Field("Flourish.Patch_Projectile_Impact:nearMissCooldown");
-                fDuelPairs = AccessTools.Field("Flourish.DuelTracker:pairs");
-                fDuelCooldown = AccessTools.Field("Flourish.DuelTracker:duelCooldown");
-                fAttackerCooldown = AccessTools.Field("Flourish.Patch_MeleeExecution:attackerCooldown");
-                fClashCooldown = AccessTools.Field("Flourish.Patch_Verb_TryCastNextBurstShot:clashCooldown");
-                fDodgeCooldown = AccessTools.Field("Flourish.Patch_Verb_TryCastNextBurstShot:dodgeCooldown");
-                fFitUntil = AccessTools.Field("Flourish.CastFit:fitUntil");
-                fWarmupArmed = AccessTools.Field("Flourish.Patch_Verb_WarmupComplete:armed");
-
-                Track2SMF.RegisterReset(ClearAll);
-                Log.Message(Track2SMF.Tag + "astryl.flourish: " + rngPatched + " RNG entry points isolated + 8 cooldown/pair caches cleared on load");
-            }
-            catch (Exception e)
-            {
-                Log.Error(Track2SMF.Tag + "astryl.flourish init failed: " + e);
-            }
-        }
-
-        private static void ClearTracker(FieldInfo trackerField)
-        {
-            if (trackerField == null || fCooldownLastTick == null) return;
-            var tracker = trackerField.GetValue(null);
-            if (tracker != null)
-                Track2SMF.ClearFieldCollection(fCooldownLastTick, tracker);
-        }
-
-        private static void ClearAll()
-        {
-            ClearTracker(fNearMiss);
-            Track2SMF.ClearFieldCollection(fDuelPairs);
-            ClearTracker(fDuelCooldown);
-            ClearTracker(fAttackerCooldown);
-            ClearTracker(fClashCooldown);
-            ClearTracker(fDodgeCooldown);
-            Track2SMF.ClearFieldCollection(fFitUntil);
-            Track2SMF.ClearFieldCollection(fWarmupArmed);
-        }
-    }
 
     // ===========================================================================================================
     // 2. asunib.gravshipfleet (GravshipFleet.dll) — FleetLauncher.Begin unwatched determinism
