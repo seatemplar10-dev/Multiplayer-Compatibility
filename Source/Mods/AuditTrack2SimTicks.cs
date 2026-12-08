@@ -794,18 +794,10 @@ namespace Multiplayer.Compat
         }
     }
 
-    // 15. astryl.asabovesobelow2 — ABStuckWatchdog.Tick iterate Find.Maps deterministically instead of Find.CurrentMap
+    // 15. astryl.asabovesobelow2 — ABStuckWatchdog.Tick disabled in MP (eliminates Find.CurrentMap, unsaved watching dict, and Spectator bug)
     [MpCompatFor("astryl.asabovesobelow2")]
     internal class Track2AsAboveSoBelow2
     {
-        [ThreadStatic]
-        private static Map watchdogMap;
-
-        [ThreadStatic]
-        private static bool iterating;
-
-        private static FastInvokeHandler tickInvoke;
-
         public Track2AsAboveSoBelow2(ModContentPack mod)
         {
             Track2SimHelpers.TryPatch("AsAboveSoBelow2", () =>
@@ -816,44 +808,16 @@ namespace Multiplayer.Compat
                     Log.Warning($"{Track2SimHelpers.Tag} AsAboveSoBelow2: ABStuckWatchdog.Tick not found");
                     return;
                 }
-                tickInvoke = MethodInvoker.GetHandler(tick);
-                Track2SimHelpers.PatchCurrentMapWithStaticHelper("AsAboveSoBelow2", tick,
-                    AccessTools.Method(typeof(Track2AsAboveSoBelow2), nameof(GetWatchdogMap)));
                 MpCompat.harmony.Patch(tick, prefix: new HarmonyMethod(typeof(Track2AsAboveSoBelow2), nameof(PreTick)));
-                Log.Message($"{Track2SimHelpers.Tag} AsAboveSoBelow2: ABStuckWatchdog.Tick patched for deterministic all-map iteration in MP");
+                Log.Message($"{Track2SimHelpers.Tag} AsAboveSoBelow2: ABStuckWatchdog.Tick disabled in MP");
             });
         }
 
-        private static Map GetWatchdogMap()
-            => MP.IsInMultiplayer && iterating ? watchdogMap : Find.CurrentMap;
-
         private static bool PreTick()
         {
-            if (!MP.IsInMultiplayer || iterating)
-                return true;
-
-            if (Find.TickManager == null || Find.TickManager.TicksGame % 30 != 0)
+            if (MP.IsInMultiplayer)
                 return false;
-
-            var maps = Find.Maps;
-            if (maps == null || maps.Count == 0)
-                return false;
-
-            iterating = true;
-            try
-            {
-                for (int i = 0; i < maps.Count; i++)
-                {
-                    watchdogMap = maps[i];
-                    tickInvoke(null);
-                }
-            }
-            finally
-            {
-                watchdogMap = null;
-                iterating = false;
-            }
-            return false;
+            return true;
         }
     }
 

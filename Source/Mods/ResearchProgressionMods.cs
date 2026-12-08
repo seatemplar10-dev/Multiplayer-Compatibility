@@ -44,7 +44,7 @@ namespace Multiplayer.Compat
         public static List<Faction> GetRealPlayerFactionsSorted()
         {
             var result = new List<Faction>();
-            var all = Find.FactionManager?.AllFactionsListForReading;
+            var all = Find.World?.factionManager?.AllFactionsListForReading;
             if (all == null) return result;
             Faction spec = TribalsEraStore.Spectator();
             for (int i = 0; i < all.Count; i++)
@@ -313,6 +313,7 @@ namespace Multiplayer.Compat
 
         // FinishProject patch reflection
         internal static MethodInfo mBuildCompletionLetterText;
+        internal static FieldInfo fFinishDepth, fFinishedChain;
 
         internal sealed class SrrSettingsSnapshot
         {
@@ -446,6 +447,8 @@ namespace Multiplayer.Compat
 
             var finishPatchType = AccessTools.TypeByName("CM_Semi_Random_Research.Patch_ResearchManager_FinishProject");
             mBuildCompletionLetterText = finishPatchType == null ? null : AccessTools.Method(finishPatchType, "BuildCompletionLetterText");
+            fFinishDepth = finishPatchType == null ? null : AccessTools.Field(finishPatchType, "finishDepth");
+            fFinishedChain = finishPatchType == null ? null : AccessTools.Field(finishPatchType, "finishedChain");
 
             MP.RegisterSyncMethod(typeof(SemiRandomResearchCompat), nameof(SyncSrrSettings));
 
@@ -482,15 +485,9 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreClearAllMapsAndWorld)));
             patched++;
 
-            // 2. FactionContext hooks for per-faction swapping
-            var fcType = AccessTools.TypeByName("Multiplayer.Client.Factions.FactionContext");
-            var mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
-            var fcPush = fcType == null ? null : AccessTools.Method(fcType, "Push", new[] { typeof(Faction), typeof(bool) });
-            var fcPop = fcType == null ? null : AccessTools.Method(fcType, "Pop", Type.EmptyTypes);
-            var fcChange = mpType == null ? null : AccessTools.Method(mpType, "ChangeRealPlayerFaction", new[] { typeof(Faction) });
-            if (fcPush != null) { harmony.Patch(fcPush, postfix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PostFactionPush))); patched++; }
-            if (fcPop != null) { harmony.Patch(fcPop, postfix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PostFactionPop))); patched++; }
-            if (fcChange != null) { harmony.Patch(fcChange, postfix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PostFactionChange))); patched++; }
+            // 2. FactionContext hooks for per-faction swapping via MpLifecycleBridge
+            if (MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Normal, harmony))
+                patched++;
 
             // 3. ResearchTracker FinalizeInit, WorldComponentTick, and SemiRandomResearchWindowOpen
             var trackerFinInit = AccessTools.Method(trackerType, "FinalizeInit", new[] { typeof(bool) });
@@ -534,9 +531,11 @@ namespace Multiplayer.Compat
             {
                 var finPre = AccessTools.Method(finishPatchType, "Prefix");
                 var finPost = AccessTools.Method(finishPatchType, "Postfix");
+                var finFin = AccessTools.Method(finishPatchType, "Finalizer");
                 var announce = AccessTools.Method(finishPatchType, "AnnounceCompletion");
                 if (finPre != null) { harmony.Patch(finPre, prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreFinishGuard))); patched++; }
                 if (finPost != null) { harmony.Patch(finPost, prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreFinishGuard))); patched++; }
+                if (finFin != null) { harmony.Patch(finFin, prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreFinishFinalizerGuard))); patched++; }
                 if (announce != null) { harmony.Patch(announce, prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreAnnounceCompletion))); patched++; }
             }
 
@@ -646,8 +645,20 @@ namespace Multiplayer.Compat
             mTabSwitcherApply?.Invoke(null, null);
         }
 
+        private static void ResetFinishProjectState()
+        {
+            try
+            {
+                fFinishDepth?.SetValue(null, 0);
+                if (fFinishedChain?.GetValue(null) is IList chain)
+                    chain.Clear();
+            }
+            catch { }
+        }
+
         private static void PreClearAllMapsAndWorld()
         {
+            ResetFinishProjectState();
             if (sessionSettingsApplied && localSettingsBackup != null)
             {
                 WriteSettingsSnapshot(localSettingsBackup);
@@ -790,22 +801,10 @@ namespace Multiplayer.Compat
 
         // ---- FactionContext Swap Hooks ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_SrrMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_SrrMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_SrrMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
+                GameComponent_SrrMp.Instance?.SwapToFaction(faction ?? Faction.OfPlayerSilentFail);
         }
 
         // ---- Tracker & RateTracker Lifecycle / Tick Hooks ----
@@ -924,9 +923,27 @@ namespace Multiplayer.Compat
         private static bool PreFinishGuard()
         {
             if (!MP.IsInMultiplayer) return true;
+            if (!IsFeatureEnabled()) return false;
             var f = Faction.OfPlayerSilentFail;
             if (f == null || !f.IsPlayer || TribalsEraStore.IsSpectator(f))
                 return false;
+            return true;
+        }
+
+        private static bool PreFinishFinalizerGuard()
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (!IsFeatureEnabled())
+            {
+                ResetFinishProjectState();
+                return false;
+            }
+            var f = Faction.OfPlayerSilentFail;
+            if (f == null || !f.IsPlayer || TribalsEraStore.IsSpectator(f))
+            {
+                ResetFinishProjectState();
+                return false;
+            }
             return true;
         }
 
@@ -942,6 +959,7 @@ namespace Multiplayer.Compat
         private static bool PreAnnounceCompletion(ResearchProjectDef __0, Pawn __1)
         {
             if (!MP.IsInMultiplayer) return true;
+            if (!IsFeatureEnabled()) return false;
             if (__0 == null || GenScene.InEntryScene || Current.Game?.World?.worldObjects == null)
                 return false;
 
@@ -1637,15 +1655,9 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PreClearAllMapsAndWorld)));
             patched++;
 
-            // 2. FactionContext hooks for per-faction State swap
-            var fcType = AccessTools.TypeByName("Multiplayer.Client.Factions.FactionContext");
-            var mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
-            var fcPush = fcType == null ? null : AccessTools.Method(fcType, "Push", new[] { typeof(Faction), typeof(bool) });
-            var fcPop = fcType == null ? null : AccessTools.Method(fcType, "Pop", Type.EmptyTypes);
-            var fcChange = mpType == null ? null : AccessTools.Method(mpType, "ChangeRealPlayerFaction", new[] { typeof(Faction) });
-            if (fcPush != null) { harmony.Patch(fcPush, postfix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PostFactionPush))); patched++; }
-            if (fcPop != null) { harmony.Patch(fcPop, postfix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PostFactionPop))); patched++; }
-            if (fcChange != null) { harmony.Patch(fcChange, postfix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PostFactionChange))); patched++; }
+            // 2. FactionContext hooks for per-faction State swap via MpLifecycleBridge
+            if (MpLifecycleBridge.SubscribeFactionContextChanged(OnFactionContextChanged, LifecyclePriority.Normal, harmony))
+                patched++;
 
             // 3. Per-faction State.Tick & Storyteller_TryFire_Patch & VFETribals guard
             var stateTick = AccessTools.Method(stateType, "Tick");
@@ -1864,22 +1876,10 @@ namespace Multiplayer.Compat
 
         // ---- FactionContext Swap Hooks ----
 
-        private static void PostFactionPush(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_PetoMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionPop(Faction __result)
-        {
-            if (__result != null && Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_PetoMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
-        }
-
-        private static void PostFactionChange()
+        private static void OnFactionContextChanged(Faction faction)
         {
             if (Scribe.mode == LoadSaveMode.Inactive && MP.IsInMultiplayer)
-                GameComponent_PetoMp.Instance?.SwapToFaction(Faction.OfPlayerSilentFail);
+                GameComponent_PetoMp.Instance?.SwapToFaction(faction ?? Faction.OfPlayerSilentFail);
         }
 
         // ---- Per-Faction State.Tick & Storyteller_TryFire_Patch ----

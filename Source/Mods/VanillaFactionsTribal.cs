@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -328,6 +329,22 @@ namespace Multiplayer.Compat
                     prefix: new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(PrePageConfigureIdeoWindow)),
                     finalizer: new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(FinalizerPageConfigureIdeoWindow)));
 
+            // MPC-4: Sandbox child Ideo dialogs & precept/randomization callbacks during VFE Tribals Ideo customization in MP UI.
+            var childIdeoPre = new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(PreChildIdeoUiSandbox));
+            var childIdeoFin = new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(FinalizerChildIdeoUiSandbox));
+            foreach (var m in new MethodBase[]
+            {
+                AccessTools.DeclaredMethod(typeof(Dialog_ChooseMemes), nameof(Dialog_ChooseMemes.DoWindowContents)),
+                AccessTools.DeclaredMethod(typeof(Dialog_IdeoList_Load), "DoFileInteraction"),
+                AccessTools.DeclaredMethod(typeof(IdeoUIUtility), "AddPrecept"),
+                AccessTools.DeclaredMethod(typeof(Ideo), nameof(Ideo.AddPrecept)),
+                AccessTools.DeclaredMethod(typeof(IdeoFoundation), nameof(IdeoFoundation.RandomizePrecepts)),
+                AccessTools.DeclaredMethod(typeof(IdeoGenerator), nameof(IdeoGenerator.InitLoadedIdeo)),
+            })
+            {
+                if (m != null) h.Patch(m, prefix: childIdeoPre, finalizer: childIdeoFin);
+            }
+
             var recalcPatchPre = AccessTools.Method("VFETribals.FactionIdeosTracker_RecalculateIdeosBasedOnPlayerPawns_Patch:Prefix");
             if (recalcPatchPre != null)
                 h.Patch(recalcPatchPre, prefix: new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(PreDisableRecalculateIdeosPatch)));
@@ -367,6 +384,13 @@ namespace Multiplayer.Compat
             var incrFire = gcType == null ? null : AccessTools.DeclaredMethod(gcType, "IncrementLargeFireCounter");
             if (incrFire != null)
                 h.Patch(incrFire, transpiler: new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(TranspileIncrementLargeFireCounter)));
+
+            // MPC-4: Sort WorkGiver_ManageLargeFire.PotentialWorkThingsGlobal by thingIDNumber in MP (LargeFire.largeFires is a HashSet).
+            var manageFirePotential = AccessTools.DeclaredMethod("VFETribals.WorkGiver_ManageLargeFire:PotentialWorkThingsGlobal");
+            if (manageFirePotential != null)
+                h.Patch(manageFirePotential, postfix: new HarmonyMethod(typeof(VanillaFactionsTribal), nameof(PostManageLargeFirePotentialWorkThings)));
+            else
+                Log.Warning(VfetLogPrefix + "WorkGiver_ManageLargeFire.PotentialWorkThingsGlobal not found");
 
             // VFET-6: Per-faction ResearchManager lookup for disabled work types/tags/reasons (no off-thread ExecuteWhenFinished!).
             var utilsType = AccessTools.TypeByName("VFETribals.Utils");
@@ -553,9 +577,12 @@ namespace Multiplayer.Compat
 
         // ---- VFET-2: VFET_Culture Ideo Transition & Per-Faction Classic Immunity ----
 
+        [ThreadStatic] private static int ideoSandboxDepth;
+
         private struct IdeoUiSandboxState
         {
             public bool active;
+            public bool nested;
             public int nextIdeoID, nextPreceptID, nextThingID, nextRitualObligationID, nextRitualRoleID, nextPresenceDemandID;
             public HashSet<Ideo> existingIdeos;
             public Ideo tempAddedDraft;
@@ -563,6 +590,10 @@ namespace Multiplayer.Compat
 
         private static IdeoUiSandboxState EnterIdeoUiSandbox(Ideo draftToExpose)
         {
+            ideoSandboxDepth++;
+            if (ideoSandboxDepth > 1)
+                return new IdeoUiSandboxState { active = false, nested = true };
+
             var st = new IdeoUiSandboxState { active = true };
             Rand.PushState(unchecked((int)0x56464554 ^ Time.frameCount));
             var uids = Find.UniqueIDsManager;
@@ -589,6 +620,11 @@ namespace Multiplayer.Compat
 
         private static void ExitIdeoUiSandbox(IdeoUiSandboxState st)
         {
+            if (st.nested)
+            {
+                if (ideoSandboxDepth > 0) ideoSandboxDepth--;
+                return;
+            }
             if (!st.active) return;
             try
             {
@@ -615,6 +651,7 @@ namespace Multiplayer.Compat
             finally
             {
                 Rand.PopState();
+                if (ideoSandboxDepth > 0) ideoSandboxDepth--;
             }
         }
 
@@ -680,14 +717,41 @@ namespace Multiplayer.Compat
                 || (pageConfigFluidIdeoColonistsType != null && pageConfigFluidIdeoColonistsType.IsInstanceOfType(page));
         }
 
+        private static Page_ConfigureIdeo FindOpenVfetColonistsIdeoPage()
+        {
+            var wins = Find.WindowStack?.Windows;
+            if (wins == null) return null;
+            for (int i = wins.Count - 1; i >= 0; i--)
+            {
+                if (wins[i] is Page_ConfigureIdeo p && IsVfetColonistsIdeoPage(p))
+                    return p;
+            }
+            return null;
+        }
+
         private static void PrePageConfigureIdeoWindow(Page_ConfigureIdeo __instance, ref IdeoUiSandboxState __state)
         {
             __state = default;
-            if (!MP.IsInMultiplayer || !IsVfetColonistsIdeoPage(__instance)) return;
+            if (!MP.IsInMultiplayer || !MP.InInterface || !IsVfetColonistsIdeoPage(__instance)) return;
             __state = EnterIdeoUiSandbox(__instance.ideo);
         }
 
         private static Exception FinalizerPageConfigureIdeoWindow(IdeoUiSandboxState __state, Exception __exception)
+        {
+            ExitIdeoUiSandbox(__state);
+            return __exception;
+        }
+
+        private static void PreChildIdeoUiSandbox(ref IdeoUiSandboxState __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || !MP.InInterface) return;
+            var page = FindOpenVfetColonistsIdeoPage();
+            if (page == null) return;
+            __state = EnterIdeoUiSandbox(page.ideo);
+        }
+
+        private static Exception FinalizerChildIdeoUiSandbox(IdeoUiSandboxState __state, Exception __exception)
         {
             ExitIdeoUiSandbox(__state);
             return __exception;
@@ -718,8 +782,16 @@ namespace Multiplayer.Compat
             else
                 letter = pageConfigLetterField?.GetValue(__instance) as ChoiceLetter;
 
-            SyncConfigurePlayerIdeo(bytes, letter?.ID ?? -1);
-            __instance.Close(true);
+            try
+            {
+                SyncConfigurePlayerIdeo(bytes, letter?.ID ?? -1);
+                __instance.Close(true);
+            }
+            catch (Exception e)
+            {
+                Log.Error(VfetLogPrefix + "SyncConfigurePlayerIdeo dispatch failed: " + e);
+                Messages.Message("Failed to sync ideoligion in multiplayer.", MessageTypeDefOf.RejectInput, false);
+            }
             __result = false;
             return false;
         }
@@ -727,6 +799,7 @@ namespace Multiplayer.Compat
         private static byte[] SerializeExternalIdeo(Ideo ideo)
         {
             if (ideo == null || Scribe.mode != LoadSaveMode.Inactive) return null;
+            bool prevExternalIdeo = GameDataSaveLoader.isSavingOrLoadingExternalIdeo;
             GameDataSaveLoader.isSavingOrLoadingExternalIdeo = true;
             try
             {
@@ -741,7 +814,20 @@ namespace Multiplayer.Compat
                     Scribe.saver.ExitNode();
                 }
                 Scribe.saver.ForceStop();
-                return Encoding.UTF8.GetBytes(sw.ToString());
+                byte[] utf8 = Encoding.UTF8.GetBytes(sw.ToString());
+                byte[] compressed;
+                using (var ms = new MemoryStream())
+                {
+                    using (var gz = new GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                        gz.Write(utf8, 0, utf8.Length);
+                    compressed = ms.ToArray();
+                }
+                if (compressed.Length > 60000)
+                {
+                    Log.Error(VfetLogPrefix + $"SerializeExternalIdeo compressed payload ({compressed.Length} bytes) exceeds 60000 byte limit.");
+                    return null;
+                }
+                return compressed;
             }
             catch (Exception e)
             {
@@ -751,7 +837,7 @@ namespace Multiplayer.Compat
             }
             finally
             {
-                GameDataSaveLoader.isSavingOrLoadingExternalIdeo = false;
+                GameDataSaveLoader.isSavingOrLoadingExternalIdeo = prevExternalIdeo;
             }
         }
 
@@ -759,11 +845,28 @@ namespace Multiplayer.Compat
         {
             if (bytes == null || bytes.Length == 0) return null;
             if (Scribe.mode != LoadSaveMode.Inactive) Scribe.ForceStop();
-            GameDataSaveLoader.isSavingOrLoadingExternalIdeo = true;
+
+            bool prevExternalIdeo = GameDataSaveLoader.isSavingOrLoadingExternalIdeo;
+            string prevLoadedGameVersion = ScribeMetaHeaderUtility.loadedGameVersion;
+            LoadedObjectDirectory prevDir = Scribe.loader.crossRefs.loadedObjectDirectory;
             Ideo ideo = null;
             try
             {
-                string xml = Encoding.UTF8.GetString(bytes);
+                byte[] xmlBytes = bytes;
+                if (bytes.Length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)
+                {
+                    using var input = new MemoryStream(bytes);
+                    using var gz = new GZipStream(input, CompressionMode.Decompress);
+                    using var output = new MemoryStream();
+                    gz.CopyTo(output);
+                    xmlBytes = output.ToArray();
+                }
+
+                GameDataSaveLoader.isSavingOrLoadingExternalIdeo = true;
+                ScribeMetaHeaderUtility.loadedGameVersion = VersionControl.CurrentVersionStringWithRev;
+                Scribe.loader.crossRefs.loadedObjectDirectory = new LoadedObjectDirectory();
+
+                string xml = Encoding.UTF8.GetString(xmlBytes);
                 var doc = new XmlDocument();
                 doc.LoadXml(xml);
                 Scribe.loader.curXmlParent = doc.DocumentElement;
@@ -777,6 +880,31 @@ namespace Multiplayer.Compat
                     ideo.id = Find.UniqueIDsManager.GetNextIdeoID();
                     if (ideo.Fluid && ideo.development == null)
                         ideo.development = new IdeoDevelopmentTracker(ideo);
+
+                    var precepts = ideo.PreceptsListForReading;
+                    if (precepts != null)
+                    {
+                        for (int i = 0; i < precepts.Count; i++)
+                        {
+                            var p = precepts[i];
+                            if (p == null) continue;
+                            if (p.Id < 0)
+                                p.ID = Find.UniqueIDsManager.GetNextPreceptID();
+                            if (p is Precept_Ritual ritual)
+                            {
+                                var roles = ritual.behavior?.def?.roles;
+                                if (roles != null)
+                                {
+                                    for (int r = 0; r < roles.Count; r++)
+                                    {
+                                        if (roles[r] != null)
+                                            roles[r].loadID = Find.UniqueIDsManager.GetNextRitualRoleID();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     ideo.RecachePrecepts();
                 }
                 return ideo;
@@ -789,7 +917,9 @@ namespace Multiplayer.Compat
             }
             finally
             {
-                GameDataSaveLoader.isSavingOrLoadingExternalIdeo = false;
+                Scribe.loader.crossRefs.loadedObjectDirectory = prevDir;
+                ScribeMetaHeaderUtility.loadedGameVersion = prevLoadedGameVersion;
+                GameDataSaveLoader.isSavingOrLoadingExternalIdeo = prevExternalIdeo;
             }
         }
 
@@ -807,6 +937,19 @@ namespace Multiplayer.Compat
                         Find.Archive?.Remove(l);
                         Find.LetterStack.RemoveLetter(l);
                         break;
+                    }
+                }
+            }
+            var archivables = Find.Archive?.ArchivablesListForReading;
+            if (archivables != null)
+            {
+                for (int i = archivables.Count - 1; i >= 0; i--)
+                {
+                    if (archivables[i] is ChoiceLetter cl
+                        && cl.ID == letterId
+                        && (choiceLetterConfigIdeoType == null || choiceLetterConfigIdeoType.IsInstanceOfType(cl)))
+                    {
+                        Find.Archive.Remove(cl);
                     }
                 }
             }
@@ -960,12 +1103,21 @@ namespace Multiplayer.Compat
 
         private static void PostClearAllMapsAndWorldVfet()
         {
+            ideoSandboxDepth = 0;
             try
             {
                 var set = largeFiresHashSetField?.GetValue(null);
                 if (set != null) largeFiresClearMethod?.Invoke(set, null);
             }
             catch { }
+        }
+
+        private static void PostManageLargeFirePotentialWorkThings(ref IEnumerable<Thing> __result)
+        {
+            if (!MP.IsInMultiplayer || __result == null) return;
+            var list = __result.ToList();
+            list.Sort((a, b) => (a?.thingIDNumber ?? 0).CompareTo(b?.thingIDNumber ?? 0));
+            __result = list;
         }
 
         public static IEnumerable<Map> SortMapsDeterministically(IEnumerable<Map> maps)

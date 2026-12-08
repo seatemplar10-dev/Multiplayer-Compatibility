@@ -52,6 +52,7 @@ namespace Multiplayer.Compat
         private static bool sessionSettingsApplied;
         [ThreadStatic] private static bool inSettingsWindow;
         [ThreadStatic] private static bool inRpSwap;
+        [ThreadStatic] private static bool inCreatePaper;
 
         public ResearchPapersCompat(ModContentPack mod)
         {
@@ -132,6 +133,11 @@ namespace Multiplayer.Compat
 
             if (mUpdateResearchProgress != null)
                 h.Patch(mUpdateResearchProgress, prefix: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(PreUpdateResearchProgress)));
+
+            if (mCreatePaper != null)
+                h.Patch(mCreatePaper,
+                    prefix: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(PreCreatePaper)),
+                    finalizer: new HarmonyMethod(typeof(ResearchPapersCompat), nameof(FinalizerCreatePaper)));
 
             var resetZones = AccessTools.DeclaredMethod(gcType, "ResetGrowingZones");
             if (resetZones != null)
@@ -360,13 +366,13 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer) return true;
             var mpComp = GameComponent_ResearchPapersMp.Instance;
-            if (mpComp == null || Find.FactionManager == null) return false;
+            if (mpComp == null || Find.World == null || Find.World.factionManager == null) return false;
 
             // Ensure host settings are synced BEFORE SpawnMissingPapers inspects them.
             mpComp.EnsureSettingsSynced();
             ReconcileWorldPapers(mpComp);
 
-            var factions = Find.FactionManager.AllFactionsListForReading
+            var factions = Find.World.factionManager.AllFactionsListForReading
                 .Where(IsRealPlayer)
                 .OrderBy(f => f.loadID)
                 .ToList();
@@ -485,7 +491,7 @@ namespace Multiplayer.Compat
                 mpComp.SwapToFaction(owner);
                 (fPapers.GetValue(modComp) as HashSet<Book>)?.Add(book);
                 mUpdateProjects?.Invoke(modComp, null);
-                if (Scribe.mode == LoadSaveMode.Inactive && Current.ProgramState == ProgramState.Playing)
+                if (!inCreatePaper && Scribe.mode == LoadSaveMode.Inactive && Current.ProgramState == ProgramState.Playing)
                     mUpdateResearchProgress?.Invoke(modComp, null);
                 mpComp.FlushActiveFaction();
             }
@@ -512,7 +518,7 @@ namespace Multiplayer.Compat
 
             for (int i = 0; i < affectedIds.Count; i++)
             {
-                var f = Find.FactionManager?.AllFactionsListForReading.FirstOrDefault(x => x != null && x.loadID == affectedIds[i]);
+                var f = Find.World?.factionManager?.AllFactionsListForReading.FirstOrDefault(x => x != null && x.loadID == affectedIds[i]);
                 if (!IsRealPlayer(f)) continue;
                 bool pushed = Faction.OfPlayerSilentFail != f;
                 if (pushed) FullCust3.Push(previousMap, f);
@@ -593,6 +599,18 @@ namespace Multiplayer.Compat
             var mpComp = GameComponent_ResearchPapersMp.Instance;
             mpComp?.EnsureActiveFaction(owner);
             return true;
+        }
+
+        private static void PreCreatePaper(ref bool __state)
+        {
+            __state = inCreatePaper;
+            inCreatePaper = true;
+        }
+
+        private static Exception FinalizerCreatePaper(bool __state, Exception __exception)
+        {
+            inCreatePaper = __state;
+            return __exception;
         }
 
         private static bool PreUpdateResearchProgress()
@@ -988,6 +1006,7 @@ namespace Multiplayer.Compat
         private static void PostClearAllMapsAndWorld()
         {
             inRpSwap = false;
+            inCreatePaper = false;
             RestoreLocalSettings();
             GameComponent_ResearchPapersMp.Instance = null;
         }
@@ -1193,24 +1212,23 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref ids, "rpFactionIds", LookMode.Value);
             Scribe_Collections.Look(ref vals, "rpFactionRecords", LookMode.Deep);
 
-            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
+                var rebuilt = new SortedDictionary<int, RpFactionRecord>();
                 if (ids != null && vals != null)
                 {
-                    var spec = TribalsEraStore.Spectator();
-                    var rebuilt = new SortedDictionary<int, RpFactionRecord>();
                     int n = Math.Min(ids.Count, vals.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (vals[i] != null && !TribalsEraStore.IsSpectatorId(ids[i], spec))
+                        if (vals[i] != null)
                             rebuilt[ids[i]] = vals[i];
                     }
-                    records = rebuilt;
                 }
-                records ??= new SortedDictionary<int, RpFactionRecord>();
+                records = rebuilt;
             }
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
+                records ??= new SortedDictionary<int, RpFactionRecord>();
                 activeFactionId = -1;
                 StripSpectator();
             }

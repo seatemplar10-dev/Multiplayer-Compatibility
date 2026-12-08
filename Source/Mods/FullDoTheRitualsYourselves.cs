@@ -300,9 +300,9 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer || inTick) return true;
             var mpComp = GameComponent_DtryMp.Instance;
-            if (mpComp == null || Find.FactionManager == null) return false;
+            if (mpComp == null || Find.World == null || Find.World.factionManager == null) return false;
 
-            var factions = Find.FactionManager.AllFactionsListForReading
+            var factions = Find.World.factionManager.AllFactionsListForReading
                 .Where(IsRealPlayer)
                 .OrderBy(f => f.loadID)
                 .ToList();
@@ -1231,24 +1231,23 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref ids, "dtryFactionIds", LookMode.Value);
             Scribe_Collections.Look(ref vals, "dtryFactionRecords", LookMode.Deep);
 
-            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
+                var rebuilt = new SortedDictionary<int, DtryFactionRecord>();
                 if (ids != null && vals != null)
                 {
-                    var spec = TribalsEraStore.Spectator();
-                    var rebuilt = new SortedDictionary<int, DtryFactionRecord>();
                     int n = Math.Min(ids.Count, vals.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (vals[i] != null && !TribalsEraStore.IsSpectatorId(ids[i], spec))
+                        if (vals[i] != null)
                             rebuilt[ids[i]] = vals[i];
                     }
-                    records = rebuilt;
                 }
-                records ??= new SortedDictionary<int, DtryFactionRecord>();
+                records = rebuilt;
             }
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
+                records ??= new SortedDictionary<int, DtryFactionRecord>();
                 activeFactionId = -1;
                 StripSpectator();
             }

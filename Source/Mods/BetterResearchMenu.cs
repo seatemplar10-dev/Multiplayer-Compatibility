@@ -195,7 +195,14 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncGroupAdd)).CancelIfAnyArgNull();
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncGroupRemove));
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncSnoozeProject)).CancelIfAnyArgNull();
+            MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncSetSnoozed));
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncReorderQueue));
+
+            // 0) MPC-2: Ensure dynamically generated BRM_Emergence_* defs get deterministic shortHashes + defsByShortHash rebuild.
+            var genEmergence = startupType == null ? null : AccessTools.DeclaredMethod(startupType, "GenerateEmergenceDefs");
+            if (genEmergence != null)
+                h.Patch(genEmergence, postfix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(EnsureEmergenceShortHashes)));
+            LongEventHandler.ExecuteWhenFinished(EnsureEmergenceShortHashes);
 
             // 1) BRM-3: Host-sync BetterResearchMenuSettings + disable GodModeReveal in CanStartNow_Patch.
             var doSettings = AccessTools.DeclaredMethod(modType, "DoSettingsWindowContents");
@@ -278,6 +285,17 @@ namespace Multiplayer.Compat
             if (snoozeProj != null)
                 h.Patch(snoozeProj, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreSnoozeProject)));
 
+            // MPC-2: Sync the 4 direct State.snoozedNodes UI mutations (CollapseNode, WindowUpdate, DoWindowContents, RevealAllNodes).
+            var snoozeTranspiler = new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(TranspileSnoozedNodes));
+            foreach (var snoozeMethodName in new[] { "CollapseNode", "WindowUpdate", "DoWindowContents", "RevealAllNodes" })
+            {
+                var sm = AccessTools.DeclaredMethod(mainTabType, snoozeMethodName);
+                if (sm != null)
+                    h.Patch(sm, transpiler: snoozeTranspiler);
+                else
+                    Log.Warning(LogPrefix + $"snoozedNodes UI target MainTabWindow_BetterResearch.{snoozeMethodName} not found");
+            }
+
             var moveQueueRow = AccessTools.DeclaredMethod(mainTabType, "MoveQueueRow");
             if (moveQueueRow != null)
                 h.Patch(moveQueueRow,
@@ -304,6 +322,61 @@ namespace Multiplayer.Compat
             Log.Message(LogPrefix + "Full multifaction & determinism compat installed (settings sync, UI Rand isolation, unified era advance, per-faction queue, non-debug Emergence).");
         }
 
+        // ---- MPC-2: Deterministic shortHash assignment for runtime-generated BRM_Emergence_* defs ----
+
+        private static void EnsureEmergenceShortHashes()
+        {
+            var all = DefDatabase<ResearchProjectDef>.AllDefsListForReading;
+            if (all == null || all.Count == 0) return;
+
+            List<ResearchProjectDef> zeroDefs = null;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var def = all[i];
+                if (def != null && def.shortHash == 0)
+                {
+                    zeroDefs ??= new List<ResearchProjectDef>();
+                    zeroDefs.Add(def);
+                }
+            }
+            if (zeroDefs == null || zeroDefs.Count == 0) return;
+
+            zeroDefs.Sort((a, b) => string.CompareOrdinal(a.defName, b.defName));
+
+            var takenField = AccessTools.Field(typeof(ShortHashGiver), "takenHashesPerDeftype");
+            var giveMethod = AccessTools.Method(typeof(ShortHashGiver), "GiveShortHash", new[] { typeof(Def), typeof(Type), typeof(HashSet<ushort>) });
+            var initDict = AccessTools.Method(typeof(DefDatabase<ResearchProjectDef>), "InitializeShortHashDictionary");
+            if (takenField == null || giveMethod == null || initDict == null)
+            {
+                Log.Warning(LogPrefix + "ShortHashGiver or DefDatabase<ResearchProjectDef>.InitializeShortHashDictionary not found; Emergence shortHash fix skipped.");
+                return;
+            }
+
+            var takenPerType = takenField.GetValue(null) as Dictionary<Type, HashSet<ushort>>;
+            if (takenPerType == null)
+            {
+                takenPerType = new Dictionary<Type, HashSet<ushort>>();
+                takenField.SetValue(null, takenPerType);
+            }
+            if (!takenPerType.TryGetValue(typeof(ResearchProjectDef), out var takenHashes) || takenHashes == null)
+            {
+                takenHashes = new HashSet<ushort>();
+                takenPerType[typeof(ResearchProjectDef)] = takenHashes;
+            }
+            for (int i = 0; i < all.Count; i++)
+            {
+                var def = all[i];
+                if (def != null && def.shortHash != 0)
+                    takenHashes.Add(def.shortHash);
+            }
+
+            for (int i = 0; i < zeroDefs.Count; i++)
+                giveMethod.Invoke(null, new object[] { zeroDefs[i], typeof(ResearchProjectDef), takenHashes });
+
+            initDict.Invoke(null, null);
+            Log.Message(LogPrefix + $"Assigned deterministic shortHashes to {zeroDefs.Count} zero-hash ResearchProjectDef(s) (BRM Emergence) and rebuilt defsByShortHash.");
+        }
+
         // ---- Faction helpers ----
 
         internal static bool IsSpectator(Faction f)
@@ -325,6 +398,8 @@ namespace Multiplayer.Compat
 
         internal static bool IsSpectatorId(int factionId)
         {
+            if (!MP.IsInMultiplayer || Find.World == null || Find.World.factionManager == null)
+                return false;
             Faction spec = TribalsEraStore.HooksInstalled ? TribalsEraStore.Spectator?.Invoke() : null;
             if (spec == null && mpWorldCompProp != null && mpSpectatorField != null)
             {
@@ -336,8 +411,7 @@ namespace Multiplayer.Compat
                 catch { }
             }
             if (spec != null) return factionId == spec.loadID;
-            if (!MP.IsInMultiplayer || Find.FactionManager == null) return false;
-            var all = Find.FactionManager.AllFactionsListForReading;
+            var all = Find.World.factionManager.AllFactionsListForReading;
             for (int i = 0; i < all.Count; i++)
             {
                 var f = all[i];
@@ -363,7 +437,7 @@ namespace Multiplayer.Compat
         internal static List<Faction> GetRealPlayerFactionsSorted()
         {
             var res = new List<Faction>();
-            var all = Find.FactionManager?.AllFactionsListForReading;
+            var all = Find.World?.factionManager?.AllFactionsListForReading;
             if (all == null) return res;
             for (int i = 0; i < all.Count; i++)
             {
@@ -643,6 +717,16 @@ namespace Multiplayer.Compat
             {
                 TechLevel targetLevel = (TechLevel)fEmergenceTargetLevel.GetValue(ext);
                 ApplyUnifiedEraAdvancement(activeFaction, targetLevel, showPopupIfLocal: true);
+                if (Current.ProgramState == ProgramState.Playing)
+                {
+                    mQueueRemove?.Invoke(null, new object[] { proj });
+                    var rm = Find.ResearchManager;
+                    if (rm != null && (rm.currentProj == null || rm.currentProj == proj))
+                    {
+                        fStartNextPending?.SetValue(null, true);
+                        GameComponent_BrmMultiplayer.Instance?.FlushActiveFactionState();
+                    }
+                }
             }
             else if (Current.ProgramState == ProgramState.Playing)
             {
@@ -1014,6 +1098,76 @@ namespace Multiplayer.Compat
             snoozed.Add(def.defName);
             mQueueRemove?.Invoke(null, new object[] { def });
             (fQueueGroupOf?.GetValue(null) as Dictionary<string, string>)?.Remove(def.defName);
+            comp?.FlushActiveFactionState();
+        }
+
+        private static bool InterceptSnoozedAdd(HashSet<string> set, string defName)
+        {
+            if (IsUiIntercept() && ReferenceEquals(set, fSnoozedNodes?.GetValue(null)))
+            {
+                if (!defName.NullOrEmpty() && !set.Contains(defName))
+                    SyncSetSnoozed(defName, true);
+                return false;
+            }
+            return set.Add(defName);
+        }
+
+        private static bool InterceptSnoozedRemove(HashSet<string> set, string defName)
+        {
+            if (IsUiIntercept() && ReferenceEquals(set, fSnoozedNodes?.GetValue(null)))
+            {
+                if (!defName.NullOrEmpty() && set.Contains(defName))
+                    SyncSetSnoozed(defName, false);
+                return false;
+            }
+            return set.Remove(defName);
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileSnoozedNodes(IEnumerable<CodeInstruction> instructions)
+        {
+            var mAdd = AccessTools.Method(typeof(HashSet<string>), nameof(HashSet<string>.Add), new[] { typeof(string) });
+            var mRemove = AccessTools.Method(typeof(HashSet<string>), nameof(HashSet<string>.Remove), new[] { typeof(string) });
+            var replAdd = AccessTools.Method(typeof(BetterResearchMenuCompat), nameof(InterceptSnoozedAdd));
+            var replRemove = AccessTools.Method(typeof(BetterResearchMenuCompat), nameof(InterceptSnoozedRemove));
+            foreach (var ci in instructions)
+            {
+                if (mAdd != null && ci.Calls(mAdd))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, replAdd);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    yield return repl;
+                }
+                else if (mRemove != null && ci.Calls(mRemove))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, replRemove);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    yield return repl;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncSetSnoozed(string defName, bool snoozed)
+        {
+            if (defName.NullOrEmpty()) return;
+            var comp = GameComponent_BrmMultiplayer.Instance;
+            comp?.EnsureFactionState(Faction.OfPlayerSilentFail);
+
+            var set = fSnoozedNodes?.GetValue(null) as HashSet<string>;
+            if (set == null)
+            {
+                if (!snoozed) return;
+                set = new HashSet<string>();
+                fSnoozedNodes?.SetValue(null, set);
+            }
+            if (snoozed) set.Add(defName);
+            else set.Remove(defName);
             comp?.FlushActiveFactionState();
         }
 
@@ -1495,24 +1649,24 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref ids, "brmQueueFactionIds", LookMode.Value);
             Scribe_Collections.Look(ref recs, "brmQueueRecords", LookMode.Deep);
 
-            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
+                var rebuilt = new SortedDictionary<int, BrmFactionQueueRecord>();
                 if (ids != null && recs != null)
                 {
-                    var rebuilt = new SortedDictionary<int, BrmFactionQueueRecord>();
                     int n = Math.Min(ids.Count, recs.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (recs[i] != null && !BetterResearchMenuCompat.IsSpectatorId(ids[i]))
+                        if (recs[i] != null)
                             rebuilt[ids[i]] = recs[i];
                     }
-                    factionQueues = rebuilt;
                 }
-                factionQueues ??= new SortedDictionary<int, BrmFactionQueueRecord>();
+                factionQueues = rebuilt;
             }
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
+                factionQueues ??= new SortedDictionary<int, BrmFactionQueueRecord>();
                 activeFactionId = -1;
                 StripSpectatorQueues();
             }

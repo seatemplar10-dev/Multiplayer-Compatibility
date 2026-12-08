@@ -314,17 +314,30 @@ namespace Multiplayer.Compat
         }
 
         private static bool ShouldInterceptUi() => MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand;
+        private static bool IsSrrFeatureEnabled() => !SemiRandomResearchCompat.Active || SemiRandomResearchCompat.IsFeatureEnabled();
         private static object GetTracker() => Find.World?.GetComponent(trackerType);
         private static object GetSnoozeTracker() => snoozeGetM?.Invoke(null, null);
+
+        private static bool PrepareSyncedFactionContext()
+        {
+            if (!IsSrrFeatureEnabled()) return false;
+            var f = Faction.OfPlayerSilentFail;
+            if (f == null || !f.IsPlayer || TribalsEraStore.IsSpectator(f)) return false;
+            TribalsEraStore.Ensure();
+            GameComponent_SrrMp.Instance?.SwapToFaction(f);
+            return true;
+        }
 
         private static bool PreSetCurrentProjectByKey(ResearchProjectDef newCurrentProject, string typeKey)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncSetCurrentProjectByKey(newCurrentProject, typeKey);
             return false;
         }
         private static void SyncSetCurrentProjectByKey(ResearchProjectDef proj, string typeKey)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) setCurrentByKeyM.Invoke(t, new object[] { proj, typeKey });
         }
@@ -332,11 +345,13 @@ namespace Multiplayer.Compat
         private static bool PreSetCurrentProject(ResearchProjectDef newCurrentProject, KnowledgeCategoryDef type)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncSetCurrentProject(newCurrentProject, type);
             return false;
         }
         private static void SyncSetCurrentProject(ResearchProjectDef proj, KnowledgeCategoryDef type)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) setCurrentM.Invoke(t, new object[] { proj, type });
         }
@@ -344,11 +359,13 @@ namespace Multiplayer.Compat
         private static bool PreRerollByKey(string typeKey)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncRerollByKey(typeKey);
             return false;
         }
         private static void SyncRerollByKey(string typeKey)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null && typeKey != null) rerollByKeyM.Invoke(t, new object[] { typeKey });
         }
@@ -356,11 +373,13 @@ namespace Multiplayer.Compat
         private static bool PreReroll()
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncReroll();
             return false;
         }
         private static void SyncReroll()
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) rerollM.Invoke(t, null);
         }
@@ -368,11 +387,13 @@ namespace Multiplayer.Compat
         private static bool PrePauseResearch(ResearchProjectDef project)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             if (project != null) SyncPauseResearch(project);
             return false;
         }
         private static void SyncPauseResearch(ResearchProjectDef project)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null && project != null) pauseM.Invoke(t, new object[] { project });
         }
@@ -380,11 +401,13 @@ namespace Multiplayer.Compat
         private static bool PreResumeResearch(ResearchProjectDef project)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             if (project != null) SyncResumeResearch(project);
             return false;
         }
         private static void SyncResumeResearch(ResearchProjectDef project)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null && project != null) resumeM.Invoke(t, new object[] { project });
         }
@@ -392,11 +415,13 @@ namespace Multiplayer.Compat
         private static bool PreAutoPickNow()
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncAutoPickNow();
             return false;
         }
         private static void SyncAutoPickNow()
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) autoPickNowM.Invoke(t, null);
         }
@@ -404,11 +429,13 @@ namespace Multiplayer.Compat
         private static bool PreForceAutoCheck()
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             SyncForceAutoCheck();
             return false;
         }
         private static void SyncForceAutoCheck()
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) forceAutoCheckM.Invoke(t, null);
         }
@@ -416,6 +443,7 @@ namespace Multiplayer.Compat
         private static bool PreNotifyTabOpened(object __instance)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             if (tabOpenedField != null && (bool)tabOpenedField.GetValue(__instance))
                 return false;
             SyncNotifyTabOpened();
@@ -423,6 +451,7 @@ namespace Multiplayer.Compat
         }
         private static void SyncNotifyTabOpened()
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) notifyTabOpenedM.Invoke(t, null);
         }
@@ -431,11 +460,13 @@ namespace Multiplayer.Compat
         {
             if (!ShouldInterceptUi()) return true;
             __result = peekAvailableM.Invoke(__instance, null) as List<ResearchProjectDef> ?? new List<ResearchProjectDef>();
-            SyncRefreshAvailableProjects();
+            if (IsSrrFeatureEnabled())
+                SyncRefreshAvailableProjects();
             return false;
         }
         private static void SyncRefreshAvailableProjects()
         {
+            if (!PrepareSyncedFactionContext()) return;
             var t = GetTracker();
             if (t != null) getAvailableM.Invoke(t, null);
         }
@@ -443,6 +474,11 @@ namespace Multiplayer.Compat
         private static bool PreTrySnooze(ResearchProjectDef def, ref string __result)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled())
+            {
+                __result = null;
+                return false;
+            }
             var refusal = snoozeRefusalM?.Invoke(null, new object[] { def }) as string;
             if (refusal != null)
             {
@@ -455,6 +491,7 @@ namespace Multiplayer.Compat
         }
         private static void SyncTrySnooze(ResearchProjectDef def)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var st = GetSnoozeTracker();
             if (st != null && def != null) trySnoozeM.Invoke(st, new object[] { def });
         }
@@ -462,11 +499,13 @@ namespace Multiplayer.Compat
         private static bool PreUnsnooze(ResearchProjectDef def)
         {
             if (!ShouldInterceptUi()) return true;
+            if (!IsSrrFeatureEnabled()) return false;
             if (def != null) SyncUnsnooze(def);
             return false;
         }
         private static void SyncUnsnooze(ResearchProjectDef def)
         {
+            if (!PrepareSyncedFactionContext()) return;
             var st = GetSnoozeTracker();
             if (st != null && def != null) unsnoozeM.Invoke(st, new object[] { def });
         }

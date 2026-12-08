@@ -84,6 +84,18 @@ public class CustomQuestFramework
         // lab switch row 49 (wave 3, 17 Nov): off = old behaviour
         if (!LabOff.Row(49))
             TryRegister("QuestBookInstance.CheckObjectives", RegisterQuestBook);
+        // MPC-8: Disable GameComponent_MapHibernation.Hibernate in MP (mutates game.Maps / currentMapIndex / TickManager across peers).
+        var mHibernate = AccessTools.DeclaredMethod("QuestEditor_Library.GameComponent_MapHibernation:Hibernate");
+        if (mHibernate != null)
+        {
+            MpCompat.harmony.Patch(mHibernate, prefix: new HarmonyMethod(typeof(CustomQuestFramework), nameof(PreMapHibernationHibernate)));
+            Log.Message("[MPCompat - FIELD1p] CustomQuestFramework: GameComponent_MapHibernation.Hibernate disabled in MP");
+        }
+        else
+        {
+            Log.Warning("[MPCompat - FIELD1p] CustomQuestFramework: GameComponent_MapHibernation.Hibernate not found");
+        }
+
         // lab switch row 278 (wave 3, 17 Nov): off = old behaviour
         if (LabOff.Row(278))
             return;
@@ -91,6 +103,8 @@ public class CustomQuestFramework
             PatchJobMenus();
         PatchDialogWindow();
     }
+
+    private static bool PreMapHibernationHibernate() => !MP.IsInMultiplayer;
 
     #region Jobs from float menus
 

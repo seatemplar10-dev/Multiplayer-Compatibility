@@ -4,6 +4,8 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
+using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -113,6 +115,10 @@ namespace Multiplayer.Compat
         [ThreadStatic]
         private static Map capturedFrameMap;
 
+        private static FieldInfo fBedExpirations;
+        private static Type settlementDataType;
+        private static FieldInfo fSettlementStructures;
+
         public FullVisitSettlements(ModContentPack mod)
         {
             var postfix = AccessTools.DeclaredMethod("VS_PenalizeForBuilding:Postfix") ?? AccessTools.Method("VS_PenalizeForBuilding:Postfix");
@@ -133,7 +139,130 @@ namespace Multiplayer.Compat
             {
                 Log.Warning("[MPCompat - FULL1127 KE] Visit Settlements: VS_PenalizeForBuilding:Postfix or Frame.CompleteConstruction not found");
             }
+
+            // MPC-6: Prevent vacuous .All() Spectator map wipes in VS_Pawn_Downed_Patch / VS_MapDeiniter_Deinit,
+            // and fix multifaction + deterministic order in VS_BedOwnershipTracker.CheckAndRevertBedOwnership.
+            var downedPostfix = AccessTools.DeclaredMethod("VS_PenalizeForOpening+VS_Pawn_Downed_Patch:Postfix");
+            if (downedPostfix != null)
+            {
+                MpCompat.harmony.Patch(downedPostfix, prefix: new HarmonyMethod(typeof(FullVisitSettlements), nameof(PrePawnDownedPatch)));
+                Log.Message("[MPCompat - FIELD1p] Visit Settlements: VS_Pawn_Downed_Patch.Postfix guarded against Spectator vacuous .All() wipe");
+            }
+            else
+            {
+                Log.Warning("[MPCompat - FIELD1p] Visit Settlements: VS_PenalizeForOpening+VS_Pawn_Downed_Patch:Postfix not found");
+            }
+
+            var deinitPrefix = AccessTools.DeclaredMethod("VS_PenalizeForOpening+VS_MapDeiniter_Deinit:Prefix");
+            if (deinitPrefix != null)
+            {
+                MpCompat.harmony.Patch(deinitPrefix, prefix: new HarmonyMethod(typeof(FullVisitSettlements), nameof(PreMapDeiniterDeinit)));
+                Log.Message("[MPCompat - FIELD1p] Visit Settlements: VS_MapDeiniter_Deinit.Prefix guarded for real non-Spectator player colonists");
+            }
+            else
+            {
+                Log.Warning("[MPCompat - FIELD1p] Visit Settlements: VS_PenalizeForOpening+VS_MapDeiniter_Deinit:Prefix not found");
+            }
+
+            var bedTrackerType = AccessTools.TypeByName("VS_BedOwnershipTracker");
+            settlementDataType = AccessTools.TypeByName("VisitSettlements.WorldComponent_SettlementData");
+            fBedExpirations = bedTrackerType == null ? null : AccessTools.Field(bedTrackerType, "bedExpirations");
+            fSettlementStructures = settlementDataType == null ? null : AccessTools.Field(settlementDataType, "settlementStructures");
+            var checkRevertBeds = bedTrackerType == null ? null : AccessTools.DeclaredMethod(bedTrackerType, "CheckAndRevertBedOwnership");
+            if (checkRevertBeds != null && fBedExpirations != null)
+            {
+                MpCompat.harmony.Patch(checkRevertBeds, prefix: new HarmonyMethod(typeof(FullVisitSettlements), nameof(PreCheckAndRevertBedOwnership)));
+                Log.Message("[MPCompat - FIELD1p] Visit Settlements: VS_BedOwnershipTracker.CheckAndRevertBedOwnership patched for multifaction + deterministic sort");
+            }
+            else
+            {
+                Log.Warning("[MPCompat - FIELD1p] Visit Settlements: VS_BedOwnershipTracker.CheckAndRevertBedOwnership or bedExpirations not found");
+            }
+
             FullVisitRaidCu3.Init();
+        }
+
+        private static bool IsRealPlayerColonist(Pawn p)
+            => p != null && p.IsFreeColonist && p.Faction is { IsPlayer: true } && !TribalsEraStore.IsSpectator(p.Faction, null);
+
+        private static bool PrePawnDownedPatch(Pawn_HealthTracker __instance)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            var pawn = __instance?.pawn;
+            var map = pawn?.Map;
+            if (pawn == null || map == null) return false;
+            var spawned = map.mapPawns?.AllPawnsSpawned;
+            if (spawned == null) return false;
+
+            int count = 0;
+            for (int i = 0; i < spawned.Count; i++)
+            {
+                var p = spawned[i];
+                if (IsRealPlayerColonist(p))
+                {
+                    count++;
+                    if (!p.Downed)
+                        return false;
+                }
+            }
+            return count > 0;
+        }
+
+        private static bool PreMapDeiniterDeinit(Map map)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            var all = map?.mapPawns?.AllPawns;
+            if (all == null) return false;
+
+            for (int i = 0; i < all.Count; i++)
+            {
+                var p = all[i];
+                if (IsRealPlayerColonist(p) && !p.Downed)
+                    return false;
+            }
+            // If no standing real player colonists remain on the deinited map, allow cleanup.
+            return true;
+        }
+
+        private static bool PreCheckAndRevertBedOwnership(object __instance)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (__instance == null || Find.TickManager == null) return false;
+            if (!(fBedExpirations?.GetValue(__instance) is Dictionary<Building_Bed, int> bedExpirations) || bedExpirations.Count == 0)
+                return false;
+
+            int currentTick = Find.TickManager.TicksGame;
+            var expired = new List<Building_Bed>();
+            foreach (var kv in bedExpirations)
+            {
+                if (kv.Key != null && kv.Value <= currentTick)
+                    expired.Add(kv.Key);
+            }
+            if (expired.Count == 0) return false;
+
+            expired.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+
+            var settlementComp = settlementDataType == null ? null : Find.World?.GetComponent(settlementDataType);
+            var structures = settlementComp != null ? fSettlementStructures?.GetValue(settlementComp) as List<Building> : null;
+
+            for (int i = 0; i < expired.Count; i++)
+            {
+                var bed = expired[i];
+                if (bed.Faction == null || !bed.Faction.IsPlayer || TribalsEraStore.IsSpectator(bed.Faction, null))
+                    continue;
+
+                var map = bed.Map;
+                if (map != null && map.ParentFaction != null)
+                {
+                    if (bed.OwnersForReading.Any())
+                        bed.OwnersForReading.Clear();
+                    bed.SetFactionDirect(map.ParentFaction);
+                    structures?.Remove(bed);
+                }
+                bedExpirations.Remove(bed);
+                Messages.Message("VS_BedsExpired".Translate(), MessageTypeDefOf.NegativeEvent, true);
+            }
+            return false;
         }
 
         private static void CaptureFrameMapPrefix(RimWorld.Frame __instance, Pawn worker, out Map __state)

@@ -210,7 +210,7 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer) return true;
             var mpComp = GameComponent_AutoGatheringMp.Instance;
-            if (mpComp == null || mpComp.schedules.Count == 0 || Find.FactionManager == null) return false;
+            if (mpComp == null || mpComp.schedules.Count == 0 || Find.World == null || Find.World.factionManager == null) return false;
 
             var factionIds = mpComp.schedules.Keys.ToList();
             factionIds.Sort();
@@ -224,7 +224,7 @@ namespace Multiplayer.Compat
                     continue;
                 }
 
-                Faction f = Find.FactionManager.AllFactionsListForReading.FirstOrDefault(x => x != null && x.loadID == fid);
+                Faction f = Find.World.factionManager.AllFactionsListForReading.FirstOrDefault(x => x != null && x.loadID == fid);
                 if (!IsRealPlayer(f))
                 {
                     mpComp.schedules.Remove(fid);
@@ -459,25 +459,31 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref ids, "agFactionIds", LookMode.Value);
             Scribe_Collections.Look(ref vals, "agSchedules", LookMode.Deep);
 
-            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
+                var rebuilt = new SortedDictionary<int, AutoGatheringScheduleEntry>();
                 if (ids != null && vals != null)
                 {
-                    var rebuilt = new SortedDictionary<int, AutoGatheringScheduleEntry>();
                     int n = Math.Min(ids.Count, vals.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (vals[i] != null && !TribalsEraStore.IsSpectatorId(ids[i], TribalsEraStore.Spectator()))
+                        if (vals[i] != null)
                             rebuilt[ids[i]] = vals[i];
                     }
-                    schedules = rebuilt;
                 }
-                schedules ??= new SortedDictionary<int, AutoGatheringScheduleEntry>();
+                schedules = rebuilt;
             }
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
-                var toDrop = schedules.Where(kv => kv.Value == null || kv.Value.scheduledRitual == null || !kv.Value.scheduledTarget.IsValid || kv.Value.scheduledLocalDayTick < 0)
+                schedules ??= new SortedDictionary<int, AutoGatheringScheduleEntry>();
+                var spec = TribalsEraStore.Spectator();
+                var toDrop = schedules.Where(kv =>
+                        kv.Value == null
+                        || kv.Value.scheduledRitual == null
+                        || !kv.Value.scheduledTarget.IsValid
+                        || kv.Value.scheduledLocalDayTick < 0
+                        || TribalsEraStore.IsSpectatorId(kv.Key, spec))
                     .Select(kv => kv.Key).ToList();
                 for (int i = 0; i < toDrop.Count; i++) schedules.Remove(toDrop[i]);
             }

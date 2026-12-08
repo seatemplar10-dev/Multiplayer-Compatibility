@@ -694,8 +694,8 @@ namespace Multiplayer.Compat
         internal static bool IsSpectatorId(int id, Faction spectator)
         {
             if (spectator != null) return spectator.loadID == id;
-            if (!MP.IsInMultiplayer || Find.FactionManager == null) return false;
-            var list = Find.FactionManager.AllFactionsListForReading;
+            if (!MP.IsInMultiplayer || Find.World == null || Find.World.factionManager == null) return false;
+            var list = Find.World.factionManager.AllFactionsListForReading;
             for (int i = 0; i < list.Count; i++)
             {
                 var f = list[i];

@@ -378,9 +378,9 @@ namespace Multiplayer.Compat
                 }
                 if (spec != null)
                     return factionId == spec.loadID;
-                if (!MP.IsInMultiplayer || Find.FactionManager == null)
+                if (!MP.IsInMultiplayer || Find.World == null || Find.World.factionManager == null)
                     return false;
-                var list = Find.FactionManager.AllFactionsListForReading;
+                var list = Find.World.factionManager.AllFactionsListForReading;
                 for (int i = 0; i < list.Count; i++)
                 {
                     var f = list[i];
@@ -403,7 +403,7 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || cur == null || !IsSpectator(cur))
                 return cur;
             Faction best = null;
-            var all = Find.FactionManager?.AllFactionsListForReading;
+            var all = Find.World?.factionManager?.AllFactionsListForReading;
             if (all != null)
             {
                 for (int i = 0; i < all.Count; i++)
@@ -989,7 +989,7 @@ namespace Multiplayer.Compat
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static void AddWorldFactionsSynced(string[] factionDefNames)
         {
-            if (factionDefNames == null || factionDefNames.Length == 0 || Find.FactionManager == null)
+            if (factionDefNames == null || factionDefNames.Length == 0 || Find.World == null || Find.World.factionManager == null)
                 return;
 
             var comp = GameComponent_WorldTechLevelEras.Instance;
@@ -1237,9 +1237,9 @@ namespace Multiplayer.Compat
             if (manualWorldFloor > best)
                 best = manualWorldFloor;
 
-            if (Find.FactionManager != null)
+            if (Find.World?.factionManager != null)
             {
-                var factions = Find.FactionManager.AllFactionsListForReading;
+                var factions = Find.World.factionManager.AllFactionsListForReading;
                 for (int i = 0; i < factions.Count; i++)
                 {
                     Faction f = factions[i];
@@ -1306,7 +1306,7 @@ namespace Multiplayer.Compat
 
         public void ApplyFactionContext(Faction newFaction)
         {
-            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.World == null || Find.World.factionManager == null)
                 return;
 
             FlushActiveResearchLevels();
@@ -1395,7 +1395,7 @@ namespace Multiplayer.Compat
 
         private void SeedAllPlayerFactions()
         {
-            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.FactionManager == null)
+            if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.World == null || Find.World.factionManager == null)
                 return;
             StripSpectatorRecords();
             EnsureWorldBaseCaptured();
@@ -1481,24 +1481,24 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref syncedOverrideValues, "wtlOverrideValues", LookMode.Value);
             Scribe_Collections.Look(ref syncedFactionsExcluded, "wtlFactionsExcluded", LookMode.Value);
 
-            if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.PostLoadInit)
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
+                var rebuilt = new SortedDictionary<int, WtlFactionEraRecord>();
                 if (ids != null && vals != null)
                 {
-                    var rebuilt = new SortedDictionary<int, WtlFactionEraRecord>();
                     int n = Math.Min(ids.Count, vals.Count);
                     for (int i = 0; i < n; i++)
                     {
-                        if (vals[i] != null && !WorldTechLevelCompat.IsSpectatorId(ids[i]))
+                        if (vals[i] != null)
                             rebuilt[ids[i]] = vals[i];
                     }
-                    records = rebuilt;
                 }
-                records ??= new SortedDictionary<int, WtlFactionEraRecord>();
+                records = rebuilt;
             }
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
+                records ??= new SortedDictionary<int, WtlFactionEraRecord>();
                 activeFactionId = -1;
                 StripSpectatorRecords();
             }

@@ -50,6 +50,8 @@ namespace Multiplayer.Compat
                 Log.Message(LogPrefix + "row 559 switched off by the lab, UI draw may apply proficiency traits locally");
             else
                 PatchingUtilities.PatchCancelInInterface("ProgressionEducation.ProficiencyUtility:ApplyProficiencyTraitToPawn");
+
+            PatchField1pFixes();
         }
 
         // ---- Row 534 (27 Nov 2026) ----
@@ -220,8 +222,10 @@ namespace Multiplayer.Compat
         internal static Type classroomType, studyGroupType, managerType, renameDialogType;
         internal static FieldInfo classroomIdField, classroomColorField, sgIdField, sgTeacherField, sgStudentsField, sgNameField, sgStartField, sgEndField, sgClassroomField, sgGoalField, sgSuspendedField, sgSubjectField;
         internal static FieldInfo skillFocusField, trackField, tierField, settingsClassroomField, editRefField;
+        internal static FieldInfo classroomBoardField, renameCreateLetterField, createStudyGroupField;
         internal static MethodInfo mgrInstance, mgrClassrooms, mgrStudyGroups, mgrAdd, mgrRemove, mgrNotify, mgrApply, genDef, sgRemoveStudent, sgCancel, sgSuspend, clearSchedule, mgrNextId;
         internal static bool inInit, inCreate, inEdit, UiActive;
+        [ThreadStatic] internal static bool pendingRenameCreateLetter;
         internal static Faction initOwner;
         internal static Dictionary<FieldInfo, object> editSnapshot;
 
@@ -249,6 +253,9 @@ namespace Multiplayer.Compat
             }
             classroomIdField = AccessTools.Field(classroomType, "id");
             classroomColorField = AccessTools.Field(classroomType, "color");
+            classroomBoardField = AccessTools.Field(classroomType, "learningBoardThing");
+            renameCreateLetterField = AccessTools.Field(renameDialogType, "createLetter");
+            createStudyGroupField = AccessTools.Field(createDialog, "studyGroup");
             sgIdField = AccessTools.Field(studyGroupType, "id");
             sgTeacherField = AccessTools.Field(studyGroupType, "teacher");
             sgStudentsField = AccessTools.Field(studyGroupType, "students");
@@ -301,6 +308,15 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(initClass, prefix: new HarmonyMethod(t, nameof(InitPrefix)), finalizer: new HarmonyMethod(t, nameof(InitFinalizer)));
             MpCompat.harmony.Patch(windowAdd, prefix: new HarmonyMethod(t, nameof(WindowAddPrefix)));
             MpCompat.harmony.Patch(renameSetter, prefix: new HarmonyMethod(t, nameof(RenamePrefix)));
+            var renameDoWin = AccessTools.DeclaredMethod(renameDialogType, "DoWindowContents");
+            if (renameDoWin != null)
+                MpCompat.harmony.Patch(renameDoWin, prefix: new HarmonyMethod(t, nameof(RenameDoWindowPrefix)), finalizer: new HarmonyMethod(t, nameof(RenameDoWindowFinalizer)));
+            var renameOnRenamed = AccessTools.DeclaredMethod(renameDialogType, "OnRenamed");
+            if (renameOnRenamed != null)
+                MpCompat.harmony.Patch(renameOnRenamed, prefix: new HarmonyMethod(t, nameof(RenameOnRenamedPrefix)));
+            var createCtor = AccessTools.DeclaredConstructor(createDialog, new[] { typeof(Map) });
+            if (createCtor != null && createStudyGroupField != null && classroomBoardField != null)
+                MpCompat.harmony.Patch(createCtor, postfix: new HarmonyMethod(t, nameof(CreateDialogCtorPostfix)));
             MpCompat.harmony.Patch(settingsDraw, prefix: new HarmonyMethod(t, nameof(SettingsPrefix)), postfix: new HarmonyMethod(t, nameof(SettingsPostfix)));
             MpCompat.harmony.Patch(startCreate, prefix: new HarmonyMethod(t, nameof(CreateStartPrefix)), finalizer: new HarmonyMethod(t, nameof(CreateEndFinalizer)));
             MpCompat.harmony.Patch(startEdit, prefix: new HarmonyMethod(t, nameof(EditStartPrefix)), finalizer: new HarmonyMethod(t, nameof(EditEndFinalizer)));
@@ -363,11 +379,55 @@ namespace Multiplayer.Compat
             return initOwner != null && initOwner == MP.RealPlayerFaction;
         }
 
+        internal static void RenameDoWindowPrefix(Window __instance)
+        {
+            pendingRenameCreateLetter = MP.IsInMultiplayer && renameCreateLetterField != null && (bool)renameCreateLetterField.GetValue(__instance);
+        }
+
+        internal static void RenameDoWindowFinalizer() => pendingRenameCreateLetter = false;
+
+        internal static bool RenameOnRenamedPrefix()
+        {
+            // Suppress local ReceiveLetter in MP UI; SyncedRename emits the letter deterministically on all peers.
+            if (UiWrite) return false;
+            return true;
+        }
+
         internal static bool RenamePrefix(object __instance, string value)
         {
             if (!UiWrite) return true;
-            SyncedRename(ClassroomId(__instance), value);
+            SyncedRename(ClassroomId(__instance), value, pendingRenameCreateLetter);
             return false;
+        }
+
+        internal static void CreateDialogCtorPostfix(object __instance, Map map)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || __instance == null || !UiActive) return;
+            var sg = createStudyGroupField?.GetValue(__instance);
+            if (sg == null) return;
+
+            var realFaction = MP.RealPlayerFaction ?? Faction.OfPlayerSilentFail;
+            object sameMapMatch = null;
+            object sameFactionMatch = null;
+            var classrooms = mgrClassrooms?.Invoke(Mgr, null) as IEnumerable;
+            if (classrooms != null)
+            {
+                foreach (var c in classrooms)
+                {
+                    if (c == null) continue;
+                    var board = classroomBoardField?.GetValue(c) as Thing;
+                    if (board == null) continue;
+                    bool factionOk = realFaction == null || board.Faction == realFaction;
+                    if (!factionOk) continue;
+                    if (sameFactionMatch == null) sameFactionMatch = c;
+                    if (map != null && board.Map == map)
+                    {
+                        sameMapMatch = c;
+                        break;
+                    }
+                }
+            }
+            sgClassroomField?.SetValue(sg, sameMapMatch ?? sameFactionMatch);
         }
 
         internal static void SettingsPrefix(Window __instance, out bool[] __state)
@@ -478,10 +538,18 @@ namespace Multiplayer.Compat
 
         // ---- the synced calls, run on every PC from the same arguments ----
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        internal static void SyncedRename(int classroomId, string name)
+        internal static void SyncedRename(int classroomId, string name, bool createLetter)
         {
             var c = FindClassroom(classroomId);
-            if (c != null) AccessTools.Property(classroomType, "RenamableLabel").SetValue(c, name);
+            if (c == null) return;
+            AccessTools.Property(classroomType, "RenamableLabel").SetValue(c, name);
+            if (createLetter)
+            {
+                Find.LetterStack.ReceiveLetter(
+                    "PE_NewClassroomCreated".Translate(name),
+                    "PE_NewClassroomCreatedDesc".Translate(),
+                    LetterDefOf.NeutralEvent);
+            }
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         internal static void SyncedClassroomSettings(int classroomId, bool restrictReservations, bool interruptJobs, bool addKids)
@@ -641,6 +709,100 @@ namespace Multiplayer.Compat
             var player = Faction.OfPlayer;
             if (!MP.IsInMultiplayer) return player;
             return faction != null && faction.IsPlayer ? faction : player;
+        }
+
+        // ---- MPC-7 (FIELD1p): AttendClass ExposeData Rand.Range -> 90 + ProficiencyUtility per-faction era ----
+        private static void PatchField1pFixes()
+        {
+            var h = MpCompat.harmony;
+            var exposeTranspiler = new HarmonyMethod(typeof(ProgressionEducationCompat), nameof(TranspileAttendClassExposeData));
+            foreach (var typeName in new[] { "ProgressionEducation.JobDriver_AttendMeleeClass", "ProgressionEducation.JobDriver_AttendShootingClass" })
+            {
+                var m = AccessTools.DeclaredMethod(typeName + ":ExposeData");
+                if (m != null)
+                {
+                    h.Patch(m, transpiler: exposeTranspiler);
+                    Log.Message(LogPrefix + $"MPC-7: {typeName}.ExposeData Rand.Range(60,120) transpiled to constant 90 in MP");
+                }
+                else
+                {
+                    Log.Warning(LogPrefix + $"MPC-7: {typeName}.ExposeData not found");
+                }
+            }
+
+            var applyProf = AccessTools.DeclaredMethod("ProgressionEducation.ProficiencyUtility:ApplyProficiencyTraitToPawn");
+            if (applyProf != null)
+            {
+                h.Patch(applyProf, transpiler: new HarmonyMethod(typeof(ProgressionEducationCompat), nameof(TranspileApplyProficiencyEra)));
+                Log.Message(LogPrefix + "MPC-7: ProficiencyUtility.ApplyProficiencyTraitToPawn wired to per-faction TribalsEraStore era in MP");
+            }
+            else
+            {
+                Log.Warning(LogPrefix + "MPC-7: ProficiencyUtility.ApplyProficiencyTraitToPawn not found");
+            }
+        }
+
+        public static int DeterministicAttendTicksDefault(int min, int max)
+            => MP.IsInMultiplayer ? 90 : Rand.Range(min, max);
+
+        private static IEnumerable<CodeInstruction> TranspileAttendClassExposeData(IEnumerable<CodeInstruction> instructions)
+        {
+            var randRangeInt = AccessTools.Method(typeof(Rand), nameof(Rand.Range), new[] { typeof(int), typeof(int) });
+            var replacement = AccessTools.Method(typeof(ProgressionEducationCompat), nameof(DeterministicAttendTicksDefault));
+            int replaced = 0;
+            foreach (var ci in instructions)
+            {
+                if (randRangeInt != null && ci.Calls(randRangeInt))
+                {
+                    var call = new CodeInstruction(OpCodes.Call, replacement);
+                    call.labels.AddRange(ci.labels);
+                    call.blocks.AddRange(ci.blocks);
+                    replaced++;
+                    yield return call;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+            if (replaced == 0)
+                Log.Warning(LogPrefix + "MPC-7: no Rand.Range(int, int) found in AttendClass.ExposeData");
+        }
+
+        public static TechLevel ResolvePawnEraTechLevel(FactionDef def, Pawn pawn)
+        {
+            if (MP.IsInMultiplayer && pawn?.Faction != null && pawn.Faction.IsPlayer && !TribalsEraStore.IsSpectator(pawn.Faction, null))
+            {
+                var era = TribalsEraStore.GetFactionEra(pawn.Faction);
+                if (era.HasValue)
+                    return era.Value;
+            }
+            return def.techLevel;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileApplyProficiencyEra(IEnumerable<CodeInstruction> instructions)
+        {
+            var techLevelField = AccessTools.Field(typeof(FactionDef), nameof(FactionDef.techLevel));
+            var resolveMethod = AccessTools.Method(typeof(ProgressionEducationCompat), nameof(ResolvePawnEraTechLevel));
+            int replaced = 0;
+            foreach (var ci in instructions)
+            {
+                if (ci.opcode == OpCodes.Ldfld && ci.operand as FieldInfo == techLevelField)
+                {
+                    var loadPawn = new CodeInstruction(OpCodes.Ldarg_0);
+                    loadPawn.labels.AddRange(ci.labels);
+                    loadPawn.blocks.AddRange(ci.blocks);
+                    yield return loadPawn;
+                    yield return new CodeInstruction(OpCodes.Call, resolveMethod);
+                    replaced++;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+            if (replaced == 0)
+                Log.Warning(LogPrefix + "MPC-7: no FactionDef.techLevel read found in ApplyProficiencyTraitToPawn");
         }
     }
 
