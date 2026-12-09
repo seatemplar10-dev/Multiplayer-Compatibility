@@ -12,7 +12,6 @@ namespace Multiplayer.Compat
         private static readonly string[] Methods =
         {
             "ApexMechanoids.Mote_PulseWaveEmitter:SpawnRingFlecks",
-            "ApexMechanoids.Mote_PulseWaveEmitter:ApplyWaveToPawn",
             "ApexMechanoids.CompAbility_ShockwaveWarmup:SpawnChargeFlecks",
             "ApexMechanoids.Mote_ShockwaveEmitter:EmitRing",
             "ApexMechanoids.TerminusOverdriveCapeUtility:SpawnBurst",
@@ -31,7 +30,14 @@ namespace Multiplayer.Compat
                 else found.Add(m);
             }
             PatchingUtilities.PatchPushPopRand(found);
-            Log.Message($"[MPCompat - FULL1127 H] Apex Mechanoids: {found.Count} of {Methods.Length} methods patched");
+
+            // ApplyWaveToPawn runs sim (StunFor + AddHediff) before a camera-gated fleck Rand.Range;
+            // isolate ONLY the visual Rand.Range call instead of wrapping the entire sim method in PushPopRand.
+            var applyWaveM = AccessTools.DeclaredMethod("ApexMechanoids.Mote_PulseWaveEmitter:ApplyWaveToPawn");
+            if (applyWaveM != null)
+                MpCompat.harmony.Patch(applyWaveM, transpiler: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(Wave1PlatformDeterminism.TranspileRandRangeToIsolated)));
+
+            Log.Message($"[MPCompat - FULL1127 H] Apex Mechanoids: {found.Count} of {Methods.Length} visual methods patched + ApplyWaveToPawn fleck RNG isolated");
         }
     }
 }

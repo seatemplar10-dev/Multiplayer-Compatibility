@@ -34,12 +34,14 @@ namespace Multiplayer.Compat
             AuditHarmonyDedup.InstallEarly(harmony);
             AuditLiveCoopHotfix.InstallEarly(harmony);
             AuditPackFixes.InstallEarly(harmony);
+            Wave1PlatformDeterminism.InstallEarly(harmony);
 
             if (!MP.enabled) {
                 Log.Warning("MPCompat :: Multiplayer is disabled.");
                 return;
             }
 
+            Wave1PlatformDeterminism.InstallMpEngineHooks(harmony);
             MpCompatLoader.Load(content);
             harmony.PatchAll();
             // FIXES row 305: a message from another player's tick or command is not drawn or played here (ForeignFactionMessages.cs)

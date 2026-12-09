@@ -15,8 +15,15 @@ namespace Multiplayer.Compat
     {
         #region RNG Patching
 
-        static void FixRNGPre() => Rand.PushState();
-        static void FixRNGPos() => Rand.PopState();
+        static void FixRNGPre(out bool __state)
+        {
+            Rand.PushState();
+            __state = true;
+        }
+        static void FixRNGPos(bool __state)
+        {
+            if (__state) Rand.PopState();
+        }
 
         /// <summary>Patches out <see cref="System.Random"/> calls using <see cref="FixRNG(IEnumerable{CodeInstruction},MethodBase)"/>, and optionally surrounds the method with <see cref="Rand.PushState()"/> and <see cref="Rand.PopState()"/>.</summary>
         /// <param name="methods">Methods that needs patching</param>
@@ -138,7 +145,7 @@ namespace Multiplayer.Compat
             else
                 MpCompat.harmony.Patch(method,
                     prefix: new HarmonyMethod(typeof(PatchingUtilities), nameof(FixRNGPre)),
-                    postfix: new HarmonyMethod(typeof(PatchingUtilities), nameof(FixRNGPos)),
+                    finalizer: new HarmonyMethod(typeof(PatchingUtilities), nameof(FixRNGPos)),
                     transpiler: transpiler
                 );
         }

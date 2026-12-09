@@ -98,7 +98,7 @@ public class AncientUrbanRuins
                 "AncientMarket_Libraray.ComplexThreatWorker_HangingPirates:SpawnThreatPawns",
             };
 
-            PatchingUtilities.PatchUnityRand(methods);
+            PatchingUtilities.PatchUnityRand(methods, false);
         }
 
         #endregion

@@ -219,21 +219,28 @@ namespace Multiplayer.Compat
             var type = AccessTools.TypeByName("KCSG.SettlementGenUtils");
             type = AccessTools.Inner(type, "Sampling");
 
-            PatchingUtilities.PatchSystemRand(AccessTools.Method(type, "Sample"));
+            PatchingUtilities.PatchSystemRand(AccessTools.Method(type, "Sample"), false);
 
             // KCSG.SymbolResolver_ScatterStuffAround:Resolve uses seeder system RNG, should be fine
             // If not, will need patching
 
-            PatchingUtilities.PatchPushPopRand([
-                "KCSG.KCSG_Skyfaller:SaveImpact",
-                "KCSG.KCSG_Skyfaller:Tick"
-            ]);
+            // Isolate ONLY the KCSG_LongMote_DustPuff Rand.Range AND ThingMaker.MakeThing (Mote..ctor() calls 2x Rand.Range)
+            // inside SaveImpact/Tick without wrapping the simulation body in PushPopRand.
+            var skyfallerT = AccessTools.TypeByName("KCSG.KCSG_Skyfaller");
+            if (skyfallerT != null)
+            {
+                var isoTr = new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(Wave1PlatformDeterminism.TranspileKcsgSkyfallerVisuals));
+                var saveImpactM = AccessTools.DeclaredMethod(skyfallerT, "SaveImpact");
+                var tickM = AccessTools.DeclaredMethod(skyfallerT, "Tick");
+                if (saveImpactM != null) MpCompat.harmony.Patch(saveImpactM, transpiler: isoTr);
+                if (tickM != null) MpCompat.harmony.Patch(tickM, transpiler: isoTr);
+            }
         }
 
         private static void PatchGenes()
         {
             var type = AccessTools.TypeByName("VEF.Genes.CompHumanHatcher");
-            PatchingUtilities.PatchSystemRand(AccessTools.Method(type, "Hatch"));
+            PatchingUtilities.PatchSystemRand(AccessTools.Method(type, "Hatch"), false);
             MpCompat.RegisterLambdaMethod(type, "CompGetGizmosExtra", 0).SetDebugOnly();
         }
 
@@ -250,15 +257,19 @@ namespace Multiplayer.Compat
             if (!LabOff.Row(498)) // row 498: camera-gated Rand (GenView.ShouldSpawnMotesAt) differs per PC
             {
                 PatchingUtilities.PatchPushPopRand("VEF.Weapons.Projectile_VisualEffectComp:CompTickInterval");
-                PatchingUtilities.PatchPushPopRand("VEF.Weapons.ExpandableProjectile:StopMotion");
-                Log.Message("[MPCompat - Vanilla Expanded Framework] row 498: 2 camera-gated Rand methods push/pop");
+                // ExpandableProjectile:StopMotion also rolls FilthMaker.TryMakeFilth after the ShouldSpawnMotesAt impactFleck block;
+                // isolate ONLY the FloatRange.RandomInRange calls in the impactFleck block instead of whole-method PushPopRand.
+                var stopMotionM = AccessTools.DeclaredMethod("VEF.Weapons.ExpandableProjectile:StopMotion");
+                if (stopMotionM != null)
+                    MpCompat.harmony.Patch(stopMotionM, transpiler: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(Wave1PlatformDeterminism.TranspileFloatRangeToIsolated)));
+                Log.Message("[MPCompat - Vanilla Expanded Framework] row 498: Projectile_VisualEffectComp push/pop + ExpandableProjectile:StopMotion fleck RNG isolated");
             }
             PatchingUtilities.PatchPushPopRand([
-                // Musket guns, etc
-                "VEF.Weapons.Verb_ShootWithSmoke:TryCastShot",
+                // Musket guns, etc (do NOT wrap Verb_ShootWithSmoke:TryCastShot — it runs base.TryCastShot() combat sim!)
                 "VEF.Weapons.SmokeMaker:ThrowMoteDef",
                 "VEF.Weapons.SmokeMaker:ThrowFleckDef", // Possibly not needed? No ShouldSpawnMotesAt/mote saturation checks.
-                "VEF.Weapons.SmokeMaker:ThrowSmokeTrail"
+                "VEF.Weapons.SmokeMaker:ThrowSmokeTrail",
+                "VEF.Weapons.SmokeMaker:ThrowFlintLockSmoke"
             ]);
 
             MpCompat.RegisterLambdaMethod("VEF.Weapons.CompLaserCapacitor", "CompGetGizmosExtra", 1);

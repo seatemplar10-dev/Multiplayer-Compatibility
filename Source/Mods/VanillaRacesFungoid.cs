@@ -22,9 +22,9 @@ namespace Multiplayer.Compat
                     "VanillaRacesExpandedFungoid.DamageWorker_ExtraFungoidInfection:ApplySpecialEffectsToPart",
                     // random.NextDouble() > 0... Feels a bit pointless considering extremely low chance?
                     "VanillaRacesExpandedFungoid.DamageWorker_ExtraFungoidInfection_Bite:ApplySpecialEffectsToPart",
-                });
+                }, false);
 
-                PatchingUtilities.PatchUnityRand("VanillaRacesExpandedFungoid.Building_FungoidShip:PopUpFungoids");
+                PatchingUtilities.PatchUnityRand("VanillaRacesExpandedFungoid.Building_FungoidShip:PopUpFungoids", false);
             }
 
             // Gizmos

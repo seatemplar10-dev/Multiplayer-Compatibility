@@ -206,7 +206,7 @@ namespace Multiplayer.Compat
                 var field = AccessTools.DeclaredField("VREAndroids.SocialInteractionUtility_CanInitiateRandomInteraction_Patch:cachedResults");
                 canInitiateRandomInteractionCacheField = AccessTools.StaticFieldRefAccess<IDictionary>(field);
 
-                field = AccessTools.DeclaredField("MentalBreaker_CanDoRandomMentalBreaks_Patch:cachedResults");
+                field = AccessTools.DeclaredField("VREAndroids.MentalBreaker_CanDoRandomMentalBreaks_Patch:cachedResults");
                 canDoRandomMentalBreakCacheField = AccessTools.StaticFieldRefAccess<IDictionary>(field);
             }
 

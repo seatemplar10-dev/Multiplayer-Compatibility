@@ -19,14 +19,14 @@ namespace Multiplayer.Compat
         // All types are global-namespace, looked up by name: no assembly reference.
         public SupplyShelf(ModContentPack mod)
         {
-            var compType = AccessTools.TypeByName("CompDirectSupply");
+            var compType = AccessTools.TypeByName("SupplyShelf.CompDirectSupply") ?? AccessTools.TypeByName("CompDirectSupply");
             var toggle = compType == null ? null : AccessTools.DeclaredMethod(compType, "Toggle", new[] { typeof(LocalTargetInfo) });
             if (toggle == null)
                 Log.Error("MPCompat :: Supply Shelf: CompDirectSupply.Toggle(LocalTargetInfo) not found, the link workbench gizmo stays unsynced");
             else
                 MP.RegisterSyncMethod(toggle).CancelIfAnyArgNull();
 
-            var shelfType = AccessTools.TypeByName("Building_SupplyShelf");
+            var shelfType = AccessTools.TypeByName("SupplyShelf.Building_SupplyShelf") ?? AccessTools.TypeByName("Building_SupplyShelf");
             var setter = shelfType == null ? null : AccessTools.DeclaredPropertySetter(shelfType, "MaxStacks");
             if (setter == null)
                 Log.Error("MPCompat :: Supply Shelf: Building_SupplyShelf.MaxStacks setter not found, the stacks slider stays unsynced");
@@ -49,12 +49,17 @@ namespace Multiplayer.Compat
                     postfix: new HarmonyMethod(typeof(SupplyShelf), nameof(PostMapPostTick)));
             }
 
-            var modType = AccessTools.TypeByName("SupplyShelfMod");
+            var modType = AccessTools.TypeByName("SupplyShelf.SupplyShelfMod") ?? AccessTools.TypeByName("SupplyShelfMod");
             var settingsWindow = modType == null ? null : AccessTools.DeclaredMethod(modType, "DoSettingsWindowContents", new[] { typeof(Rect) });
             if (settingsWindow == null)
                 Log.Warning("MPCompat :: Supply Shelf: SupplyShelfMod.DoSettingsWindowContents not found, the settings are not locked in Multiplayer");
             else
                 MpCompat.harmony.Patch(settingsWindow, prefix: new HarmonyMethod(typeof(SupplyShelf), nameof(PreDoSettingsWindowContents)));
+
+            // Reset static Building_SupplyShelf.Count across /joinpoint reloads
+            var countField = shelfType == null ? null : AccessTools.Field(shelfType, "Count");
+            if (countField != null && countField.IsStatic && !countField.IsInitOnly && countField.FieldType == typeof(int))
+                Track2SMF.RegisterReset(() => countField.SetValue(null, 0));
         }
 
         private static System.Reflection.MethodInfo shelfCheckFilter;

@@ -362,7 +362,7 @@ namespace Multiplayer.Compat
                 var particleT = AccessTools.TypeByName("Fireworks.FleckParticle");
                 if (particleT != null)
                 {
-                    foreach (var name in new[] { "Tick", "Explode" })
+                    foreach (var name in new[] { "TimeInterval", "Setup", "Tick", "Explode" })
                     {
                         var m = AccessTools.DeclaredMethod(particleT, name);
                         if (m != null && Track2SMF.PatchPushPopRandMp(m, "Fireworks FleckParticle:" + name))
@@ -1794,7 +1794,8 @@ namespace Multiplayer.Compat
                 if (qpJoinT != null)
                     Track2SMF.Patch(AccessTools.DeclaredMethod(qpJoinT, "Notify_QuestSignalReceived"), me, prefix: nameof(QuestPartJoinPre), finalizer: nameof(PopBoolFin), label: "VFED QuestPart_JoinDeserters.Notify_QuestSignalReceived");
 
-                var gwPatchT = AccessTools.TypeByName("VFED.GoodwillPatches");
+                var gwPatchT = AccessTools.TypeByName("VFED.HarmonyPatches.GoodwillPatches")
+                    ?? AccessTools.TypeByName("VFED.GoodwillPatches");
                 if (gwPatchT != null)
                     Track2SMF.Patch(AccessTools.DeclaredMethod(gwPatchT, "IsEnemyBecauseDeserter", new[] { typeof(Faction), typeof(Faction) }), me, prefix: nameof(IsEnemyBecauseDeserterPre), label: "VFED GoodwillPatches.IsEnemyBecauseDeserter");
 

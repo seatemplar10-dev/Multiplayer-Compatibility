@@ -1,6 +1,10 @@
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using UnityEngine;
 using Verse;
 using Verse.Sound;
 
@@ -29,11 +33,36 @@ namespace Multiplayer.Compat
             // Texture loading must happen on the main thread, so we use ExecuteWhenFinished.
             LongEventHandler.ExecuteWhenFinished(LatePatch);
 
-            // RNG fixes - these use string-based lookups and don't trigger static ctors
+            // Verb_BurnerFireSpew:TryCastShot, Verb_Dazzle:SearchlightEffect, and ArtilleryUtils:SpawnArtilleryProjectile
+            // are pure combat simulation methods (GenExplosion, GenSpawn, AddHediff, projectile scatter) and must NOT be wrapped
+            // in PushPopRand. Instead, replace per-PC caster.DrawPos in Verb_BurnerFireSpew:TryCastShot with deterministic tile center.
+            var burnerShot = AccessTools.DeclaredMethod("VFESecurity.Verb_BurnerFireSpew:TryCastShot");
+            if (burnerShot != null)
+                MpCompat.harmony.Patch(burnerShot, transpiler: new HarmonyMethod(typeof(VFESecurity), nameof(TranspileBurnerDrawPos)));
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileBurnerDrawPos(IEnumerable<CodeInstruction> instructions)
+        {
+            var drawPosGet = AccessTools.PropertyGetter(typeof(Thing), nameof(Thing.DrawPos));
+            var helper = AccessTools.Method(typeof(VFESecurity), nameof(GetDeterministicCasterPos));
+            foreach (var ci in instructions)
             {
-                PatchingUtilities.PatchPushPopRand("VFESecurity.Verb_BurnerFireSpew:TryCastShot");
-                PatchingUtilities.PatchPushPopRand("VFESecurity.Verb_Dazzle:SearchlightEffect");
+                if ((ci.opcode == OpCodes.Callvirt || ci.opcode == OpCodes.Call) && ci.operand is MethodInfo mi && mi == drawPosGet)
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = helper;
+                }
+                yield return ci;
             }
+        }
+
+        private static Vector3 GetDeterministicCasterPos(Thing caster)
+        {
+            if (caster == null) return Vector3.zero;
+            if (!MP.IsInMultiplayer) return caster.DrawPos;
+            // MP17 DrawPosPatch already returns deterministic TweenedPosRoot() for Pawns in sim;
+            // TrueCenter() keeps multi-cell turrets centered (unlike Position.ToVector3Shifted()).
+            return caster is Pawn ? caster.DrawPos : caster.TrueCenter();
         }
 
         private static void LatePatch()
@@ -88,8 +117,7 @@ namespace Multiplayer.Compat
                     "VFESecurity.Building_TurretGun_ResetForcedTarget_Patch:Prefix");
             }
 
-            // RNG fix for artillery miss radius calculation
-            PatchingUtilities.PatchPushPopRand("VFESecurity.ArtilleryUtils:SpawnArtilleryProjectile");
+            // ArtilleryUtils:SpawnArtilleryProjectile is pure sim (miss radius + Launch); do NOT wrap in PushPopRand.
         }
 
         /// <summary>

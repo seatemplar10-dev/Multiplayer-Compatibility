@@ -334,9 +334,13 @@ namespace Multiplayer.Compat
         // WorldComponent_GravshipCombat
         private static Type combatWcType, gravEngineTrackerType;
         private static PropertyInfo combatWcInstProp;
+        private static FieldInfo combatWcInstField;
         private static MethodInfo payTributeM, spawnWarplatformM, getPlayerEngineM;
         private static FieldInfo engineLockedF, tributeDemandTickF, salvagerDelayDaysF;
         private static System.WeakReference<Dialog_NodeTree> trackedTributeDialog;
+
+        private static object GetCombatWcInstance()
+            => combatWcInstProp != null ? combatWcInstProp.GetValue(null) : combatWcInstField?.GetValue(null);
 
         // Designator_GenerateEmptyOrbit
         private static Type genEmptyOrbitType, internalDefOfType;
@@ -429,12 +433,14 @@ namespace Multiplayer.Compat
                 if (combatWcType != null)
                 {
                     combatWcInstProp = AccessTools.Property(combatWcType, "Instance");
+                    combatWcInstField = AccessTools.Field(combatWcType, "Instance");
                     payTributeM = AccessTools.DeclaredMethod(combatWcType, "PayTribute", new[] { typeof(Map) });
                     spawnWarplatformM = AccessTools.DeclaredMethod(combatWcType, "SpawnActiveWarplatform");
                     engineLockedF = AccessTools.Field(combatWcType, "engineLockedRemotely");
                     tributeDemandTickF = AccessTools.Field(combatWcType, "tributeDemandTick");
                     salvagerDelayDaysF = AccessTools.Field(combatWcType, "salvagerDelayDays");
-                    gravEngineTrackerType = AccessTools.TypeByName("VanillaGravshipExpanded2.GravEngineTracker");
+                    gravEngineTrackerType = AccessTools.TypeByName("VanillaGravshipExpanded.GravEngineTracker")
+                        ?? AccessTools.TypeByName("VanillaGravshipExpanded2.GravEngineTracker");
                     getPlayerEngineM = gravEngineTrackerType == null ? null : AccessTools.Method(gravEngineTrackerType, "GetPlayerGravEngine");
 
                     if (payTributeM != null)
@@ -718,7 +724,7 @@ namespace Multiplayer.Compat
 
         private static void SyncPayTribute(Map map)
         {
-            var wc = combatWcInstProp?.GetValue(null);
+            var wc = GetCombatWcInstance();
             if (wc == null || map == null) return;
             CloseTributeDialogs();
             payTributeM.Invoke(wc, new object[] { map });
@@ -733,7 +739,7 @@ namespace Multiplayer.Compat
 
         private static void SyncSpawnActiveWarplatform()
         {
-            var wc = combatWcInstProp?.GetValue(null);
+            var wc = GetCombatWcInstance();
             if (wc == null) return;
             CloseTributeDialogs();
             spawnWarplatformM.Invoke(wc, null);
@@ -762,7 +768,7 @@ namespace Multiplayer.Compat
 
         private static void SyncPostponeTribute()
         {
-            var wc = combatWcInstProp?.GetValue(null);
+            var wc = GetCombatWcInstance();
             if (wc == null) return;
             CloseTributeDialogs();
             int delayDays = (int)salvagerDelayDaysF.GetValue(wc);
@@ -3566,7 +3572,9 @@ namespace Multiplayer.Compat
                     beginTargetingM = AccessTools.Method(landingTargeterType, "BeginTargeting");
                     var vDefType = AccessTools.TypeByName("Vehicles.VehicleDef");
                     isRoofRestrictedM = (extVehiclesType == null || vDefType == null) ? null : AccessTools.Method(extVehiclesType, "IsRoofRestricted", new[] { vDefType, typeof(IntVec3), typeof(Map) });
-                    var tdOpen = AccessTools.TypeByName("Vehicles.TargetData`1") ?? AccessTools.TypeByName("Vehicles.World.TargetData`1");
+                    var tdOpen = AccessTools.TypeByName("SmashTools.Targeting.TargetData`1")
+                        ?? AccessTools.TypeByName("Vehicles.TargetData`1")
+                        ?? AccessTools.TypeByName("Vehicles.World.TargetData`1");
                     targetDataType = tdOpen?.MakeGenericType(typeof(GlobalTargetInfo));
 
                     var getGiz = AccessTools.DeclaredMethod(compType, "CompGetGizmosExtra");
@@ -4704,6 +4712,8 @@ namespace Multiplayer.Compat
         private static Type forceCondType, destroyCompType;
         private static MethodInfo globalCondM, localCondM;
         private static FieldInfo isGlobalF;
+        private static PropertyInfo modExtProp;
+        private static FieldInfo extGlobalF;
 
         public AuditT2_VpeSentinelFramework(ModContentPack mod)
         {
@@ -4719,6 +4729,8 @@ namespace Multiplayer.Compat
                     globalCondM = AccessTools.DeclaredMethod(forceCondType, "GlobalCondition");
                     localCondM = AccessTools.DeclaredMethod(forceCondType, "LocalCondition");
                     isGlobalF = AccessTools.Field(forceCondType, "isGlobal");
+                    modExtProp = AccessTools.Property(forceCondType, "ModExt");
+                    if (modExtProp != null) extGlobalF = AccessTools.Field(modExtProp.PropertyType, "global");
                     var gz = AccessTools.DeclaredMethod(forceCondType, "GetGizmo");
                     if (gz != null && (globalCondM != null || localCondM != null))
                     {
@@ -4755,7 +4767,9 @@ namespace Multiplayer.Compat
             cmd.action = () =>
             {
                 if (!Track2UiLog.ShouldSyncDirect()) { orig(); return; }
-                bool global = isGlobalF != null && (bool)isGlobalF.GetValue(__instance);
+                bool global = isGlobalF != null
+                    ? (bool)isGlobalF.GetValue(__instance)
+                    : (modExtProp != null && extGlobalF != null && modExtProp.GetValue(__instance) is object ext && (bool)extGlobalF.GetValue(ext));
                 SyncForceConditionToggle(pawn, def.defName, global);
             };
         }
@@ -5033,7 +5047,13 @@ namespace Multiplayer.Compat
             if (wreck == null || wreck.Destroyed || target == null || !wreckType.IsInstanceOfType(wreck)) return;
             var cargo = wreckCargoF.GetValue(wreck);
             if (cargo == null) return;
-            descentPlayM.Invoke(null, new object[] { target, c, cargo });
+            // Place wreck deterministically inside the synced tick instead of GravlockDescent.Play(),
+            // whose MapComponentUpdate timer is gated on playMap == Find.CurrentMap and Time.deltaTime.
+            var placeM = AccessTools.Method(cargo.GetType(), "Place", new[] { typeof(IntVec3), typeof(Map) });
+            if (placeM != null)
+                placeM.Invoke(cargo, new object[] { c, target });
+            else
+                descentPlayM.Invoke(null, new object[] { target, c, cargo });
             wreck.Destroy();
         }
     }
@@ -5464,11 +5484,13 @@ namespace Multiplayer.Compat
             if (spot?.Map == null || !gatherSpotType.IsInstanceOfType(spot)) return;
             var lords = spot.Map.lordManager?.lords;
             if (lords == null) return;
-            var tourJobType = AccessTools.TypeByName("Museums.GuidedTour.LordJob_GuidedTour") ?? AccessTools.TypeByName("Museums.LordJob_GuidedTour");
+            var tourJobType = AccessTools.TypeByName("Museums.LordJob_Joinable_GuidedMuseumTour")
+                ?? AccessTools.TypeByName("Museums.GuidedTour.LordJob_GuidedTour")
+                ?? AccessTools.TypeByName("Museums.LordJob_GuidedTour");
             for (int i = 0; i < lords.Count; i++)
             {
                 var lj = lords[i]?.LordJob;
-                if (lj != null && (tourJobType == null ? lj.GetType().Name.Contains("GuidedTour") : tourJobType.IsInstanceOfType(lj)))
+                if (lj != null && (tourJobType == null ? (lj.GetType().Name.Contains("GuidedTour") || lj.GetType().Name.Contains("GuidedMuseumTour")) : tourJobType.IsInstanceOfType(lj)))
                 {
                     var td = AccessTools.Property(lj.GetType(), "TourData")?.GetValue(lj) ?? AccessTools.Field(lj.GetType(), "tourData")?.GetValue(lj);
                     if (td != null)

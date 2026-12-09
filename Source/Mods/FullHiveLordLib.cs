@@ -22,6 +22,7 @@ namespace Multiplayer.Compat
             "HiveLordLib.HiveLordSubmergingClouds:Spawn",
             "HiveLordLib.SporeSpewer.SporeVisualEffects:EmitSource",
             "HiveLordLib.SporeSpewer.SporeVisualEffects:EmitGroundMist",
+            "HiveLordLib.SporeSpewer.SporeVisualEffects:EmitMapSpores",
             "HiveLordLib.SporeSpewer.SporeVisualEffects:CollapseImpact",
             "HiveLordLib.SporeSpewer.SporeVisualEffects:Burst"
         };

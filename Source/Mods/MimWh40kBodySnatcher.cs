@@ -54,7 +54,7 @@ namespace Multiplayer.Compat
         // time-seeded private static System.Random, so every PC rolls a different class. It is called from
         // Hediff_Mutation_WulfenNPC.Tick -> DoMutation (hediff tick, in the simulation). In Multiplayer the roll now comes from Verse.Rand
         // through PatchingUtilities.RandRedirector. The Rubric copy only rolls Next(1,100) against a limit it never passes: not patched.
-        private static readonly FieldInfo wolfenRand = AccessTools.Field(AccessTools.TypeByName("Utility_WolfenMutation"), "rand");
+        private static readonly FieldInfo wolfenRand = AccessTools.Field(AccessTools.TypeByName("MIM40kFactions.Utility_WolfenMutation") ?? AccessTools.TypeByName("Utility_WolfenMutation"), "rand");
 
         private static void PatchWolfenRand()
         {
@@ -63,7 +63,7 @@ namespace Multiplayer.Compat
                 Log.Message(LogPrefix + "row 464 switched off by the lab, Wulfen roll still uses System.Random");
                 return;
             }
-            var method = AccessTools.Method("Utility_WolfenMutation:DoMutationConsideration");
+            var method = AccessTools.Method("MIM40kFactions.Utility_WolfenMutation:DoMutationConsideration") ?? AccessTools.Method("Utility_WolfenMutation:DoMutationConsideration");
             if (method == null || wolfenRand == null || wolfenRand.FieldType != typeof(Random))
             {
                 Log.Error(LogPrefix + "row 464: Utility_WolfenMutation.DoMutationConsideration or its rand field not found, the Wulfen roll can desync");

@@ -11,6 +11,6 @@ namespace Multiplayer.Compat
     public class HarvestOrgansPostMortem
     {
         public HarvestOrgansPostMortem(ModContentPack mod)
-            => PatchingUtilities.PatchSystemRand("Autopsy.NewMedicalRecipesUtility:TraverseBody");
+            => PatchingUtilities.PatchSystemRand("Autopsy.NewMedicalRecipesUtility:TraverseBody", false);
     }
 }

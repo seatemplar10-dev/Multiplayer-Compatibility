@@ -152,7 +152,7 @@ namespace Multiplayer.Compat
             //    - PatchUnityRand on WorldComponentTick (uses Verse.Rand deterministically)
             //    - Transpile RitualExtraData.ExposeData to replace UnityEngine.Random.Range(2500, 7500) with constant 5000 (zero RNG on load!)
             if (mAutoTick != null)
-                PatchingUtilities.PatchUnityRand(new MethodBase[] { mAutoTick });
+                PatchingUtilities.PatchUnityRand(new MethodBase[] { mAutoTick }, false);
 
             var extraExpose = AccessTools.DeclaredMethod(extraDataType, "ExposeData");
             if (extraExpose != null)
