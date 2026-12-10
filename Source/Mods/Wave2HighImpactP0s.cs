@@ -267,6 +267,11 @@ namespace Multiplayer.Compat
         private static FieldInfo trackerInstField;
         private static MethodInfo getDataMethod;
         private static FieldInfo doctrinesGeneratedField;
+        private static FieldInfo doctrinesListField;
+        private static FieldInfo doctrineDefField;
+        private static MethodInfo startInvestigationMethod;
+        private static MethodInfo cancelInvestigationMethod;
+        private static MethodInfo completeInvestigationMethod;
         private static Type listFactionDoctrineType;
 
         public Wave2SimpleLeadership(ModContentPack mod)
@@ -287,6 +292,8 @@ namespace Multiplayer.Compat
                 trackerInstField = AccessTools.Field(trackerT, "Instance");
                 getDataMethod = AccessTools.DeclaredMethod(trackerT, "GetLeadershipDataFor", new[] { typeof(Faction) });
                 doctrinesGeneratedField = AccessTools.Field(dataT, "doctrinesGenerated");
+                doctrinesListField = AccessTools.Field(dataT, "doctrines");
+                doctrineDefField = AccessTools.Field(docT, "def");
                 listFactionDoctrineType = typeof(List<>).MakeGenericType(docT);
 
                 int patched = 0;
@@ -302,12 +309,102 @@ namespace Multiplayer.Compat
                     MpCompat.harmony.Patch(hasDoc, prefix: new HarmonyMethod(typeof(Wave2SimpleLeadership), nameof(PreHasDoctrine)) { priority = Priority.First });
                     patched++;
                 }
-                Log.Message($"{Wave2Helpers.Tag}SimpleLeadership: guarded {patched}/2 UI lazy doctrine generation sites.");
+
+                // Council (10 Dec): WITab_FactionLeadership & Settlement_GetGizmos_Patch call Start/Cancel/CompleteInvestigation
+                // directly from UI without syncing WorldComponent_LeaderTracker state.
+                int invPatched = 0;
+                startInvestigationMethod = AccessTools.DeclaredMethod(trackerT, "StartInvestigation", new[] { typeof(Faction), docT });
+                cancelInvestigationMethod = AccessTools.DeclaredMethod(trackerT, "CancelInvestigation", Type.EmptyTypes);
+                completeInvestigationMethod = AccessTools.DeclaredMethod(trackerT, "CompleteInvestigation", Type.EmptyTypes);
+
+                if (startInvestigationMethod != null && doctrinesListField != null && doctrineDefField != null)
+                {
+                    MP.RegisterSyncMethod(typeof(Wave2SimpleLeadership), nameof(SyncStartInvestigation));
+                    MpCompat.harmony.Patch(startInvestigationMethod, prefix: new HarmonyMethod(typeof(Wave2SimpleLeadership), nameof(PreStartInvestigation)) { priority = Priority.First });
+                    invPatched++;
+                }
+                if (cancelInvestigationMethod != null)
+                {
+                    MP.RegisterSyncMethod(typeof(Wave2SimpleLeadership), nameof(SyncCancelInvestigation));
+                    MpCompat.harmony.Patch(cancelInvestigationMethod, prefix: new HarmonyMethod(typeof(Wave2SimpleLeadership), nameof(PreCancelInvestigation)) { priority = Priority.First });
+                    invPatched++;
+                }
+                if (completeInvestigationMethod != null)
+                {
+                    MP.RegisterSyncMethod(typeof(Wave2SimpleLeadership), nameof(SyncCompleteInvestigation)).SetDebugOnly();
+                    MpCompat.harmony.Patch(completeInvestigationMethod, prefix: new HarmonyMethod(typeof(Wave2SimpleLeadership), nameof(PreCompleteInvestigation)) { priority = Priority.First });
+                    invPatched++;
+                }
+
+                Log.Message($"{Wave2Helpers.Tag}SimpleLeadership: guarded {patched}/2 UI lazy doctrine sites + synced {invPatched}/3 investigation actions.");
             }
             catch (Exception ex)
             {
                 Log.Error(Wave2Helpers.Tag + "SimpleLeadership patch failed: " + ex);
             }
+        }
+
+        private static object GetTrackerInstance()
+            => trackerInstProp != null ? trackerInstProp.GetValue(null) : trackerInstField?.GetValue(null);
+
+        private static bool PreStartInvestigation(Faction faction, object doctrine)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || !MP.InInterface || faction == null || doctrine == null)
+                return true;
+            var def = doctrineDefField?.GetValue(doctrine) as Def;
+            if (def == null || string.IsNullOrEmpty(def.defName))
+                return true;
+            SyncStartInvestigation(faction, def.defName);
+            return false;
+        }
+
+        private static void SyncStartInvestigation(Faction faction, string doctrineDefName)
+        {
+            if (faction == null || string.IsNullOrEmpty(doctrineDefName)) return;
+            var inst = GetTrackerInstance();
+            if (inst == null || getDataMethod == null || doctrinesListField == null || doctrineDefField == null) return;
+            var data = getDataMethod.Invoke(inst, new object[] { faction });
+            var list = data == null ? null : doctrinesListField.GetValue(data) as IEnumerable;
+            if (list == null) return;
+            foreach (var doc in list)
+            {
+                var def = doc == null ? null : doctrineDefField.GetValue(doc) as Def;
+                if (def != null && def.defName == doctrineDefName)
+                {
+                    startInvestigationMethod?.Invoke(inst, new object[] { faction, doc });
+                    return;
+                }
+            }
+        }
+
+        private static bool PreCancelInvestigation()
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || !MP.InInterface)
+                return true;
+            SyncCancelInvestigation();
+            return false;
+        }
+
+        private static void SyncCancelInvestigation()
+        {
+            var inst = GetTrackerInstance();
+            if (inst != null)
+                cancelInvestigationMethod?.Invoke(inst, null);
+        }
+
+        private static bool PreCompleteInvestigation()
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || !MP.InInterface)
+                return true;
+            SyncCompleteInvestigation();
+            return false;
+        }
+
+        private static void SyncCompleteInvestigation()
+        {
+            var inst = GetTrackerInstance();
+            if (inst != null)
+                completeInvestigationMethod?.Invoke(inst, null);
         }
 
         private static bool NeedsLazyGeneration(Faction faction)

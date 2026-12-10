@@ -797,15 +797,20 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>[LFS] UI Rethemed - Animals (P12: BatchChanges medCare, P13: AutoSlaughterWindow -> vanilla in MP).</summary>
+    /// <summary>[LFS] UI Rethemed - Animals (P12: BatchChanges medCare, P13: AutoSlaughterWindow -> vanilla in MP,
+    /// Council: AnimalHandlers.Set synced + CompAnimalHandler multifaction/render/save-time handler wipe guarded).</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.animals")]
     public class Wave3Lfs18Animals
     {
+        private static FastInvokeHandler animalHandlersSetInvoker;
+        private static FieldInfo compHandlerField;
+
         public Wave3Lfs18Animals(ModContentPack mod)
         {
             try
             {
                 Wave3Lfs18Shared.EnsureSharedSyncs();
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18Animals), nameof(SyncSetAnimalHandler));
                 int patched = 0;
 
                 // P12: BatchChanges medCare lambda.
@@ -825,7 +830,40 @@ namespace Multiplayer.Compat
                     patched++;
                 }
 
-                Log.Message($"{Wave3Lfs18Shared.Tag}Animals: patched {patched} sites (BatchChanges medCare synced, AutoSlaughterWindow vanilla in MP).");
+                // Council: AnimalHandlers.Set(Pawn animal, Pawn handler) writes CompAnimalHandler.handler locally without sync.
+                var handlersT = AccessTools.TypeByName("UIRethemed.Animals.AnimalHandlers");
+                var setM = handlersT == null ? null : AccessTools.DeclaredMethod(handlersT, "Set", new[] { typeof(Pawn), typeof(Pawn) });
+                if (setM != null)
+                {
+                    animalHandlersSetInvoker = MethodInvoker.GetHandler(setM);
+                    MpCompat.harmony.Patch(setM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreAnimalHandlersSet)) { priority = Priority.First });
+                    patched++;
+                }
+
+                // Council: CompAnimalHandler.get_Handler (render/UI!) & PostExposeData (Saving!) check handler.Faction != Faction.OfPlayer
+                // and wipe handler = null, breaking Multifaction and mutating state from getters/saves.
+                var compT = AccessTools.TypeByName("UIRethemed.Animals.CompAnimalHandler");
+                if (compT != null)
+                {
+                    compHandlerField = AccessTools.DeclaredField(compT, "handler");
+                    if (compHandlerField != null)
+                    {
+                        var getHandlerM = AccessTools.PropertyGetter(compT, "Handler");
+                        if (getHandlerM != null)
+                        {
+                            MpCompat.harmony.Patch(getHandlerM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreCompGetHandler)) { priority = Priority.First });
+                            patched++;
+                        }
+                        var exposeM = AccessTools.DeclaredMethod(compT, "PostExposeData", Type.EmptyTypes);
+                        if (exposeM != null)
+                        {
+                            MpCompat.harmony.Patch(exposeM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreCompPostExposeData)) { priority = Priority.First });
+                            patched++;
+                        }
+                    }
+                }
+
+                Log.Message($"{Wave3Lfs18Shared.Tag}Animals: patched {patched} sites (BatchChanges medCare, AutoSlaughterWindow, AnimalHandlers.Set, CompAnimalHandler getter/expose).");
             }
             catch (Exception ex)
             {
@@ -833,11 +871,227 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static bool IsValidHandlerForParent(ThingComp comp, Pawn h)
+        {
+            if (h == null || h.Discarded || h.Dead || h.Destroyed)
+                return false;
+            var ownerFaction = comp?.parent?.Faction;
+            return ownerFaction != null && h.Faction == ownerFaction;
+        }
+
         private static bool PreAutoSlaughterFor(Map map, ref Window __result)
         {
             if (!MP.IsInMultiplayer) return true;
             __result = new Dialog_AutoSlaughter(map);
             return false;
+        }
+
+        private static bool PreAnimalHandlersSet(Pawn animal, Pawn handler)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || animal == null)
+                return true;
+            SyncSetAnimalHandler(animal, handler);
+            return false;
+        }
+
+        private static void SyncSetAnimalHandler(Pawn animal, Pawn handler)
+        {
+            if (animal == null || animal.Destroyed) return;
+            if (handler != null && (handler.Dead || handler.Destroyed || handler.Faction != animal.Faction))
+                return;
+            animalHandlersSetInvoker?.Invoke(null, animal, handler);
+        }
+
+        private static bool PreCompGetHandler(ThingComp __instance, ref Pawn __result)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || compHandlerField == null)
+                return true;
+
+            var h = compHandlerField.GetValue(__instance) as Pawn;
+            if (h == null)
+            {
+                __result = null;
+                return false;
+            }
+            if (IsValidHandlerForParent(__instance, h))
+            {
+                __result = h;
+                return false;
+            }
+
+            // Invalid handler (dead/destroyed/changed faction): never mutate live field from render/UI (MP.InInterface).
+            if (!MP.InInterface)
+                compHandlerField.SetValue(__instance, null);
+            __result = null;
+            return false;
+        }
+
+        private static bool PreCompPostExposeData(ThingComp __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || compHandlerField == null)
+                return true;
+
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                var cur = compHandlerField.GetValue(__instance) as Pawn;
+                // Do NOT mutate live field during Saving; filter against parent.Faction (multifaction-safe).
+                Pawn toSave = IsValidHandlerForParent(__instance, cur) ? cur : null;
+                Scribe_References.Look(ref toSave, "UIRethemedAnimals_handler");
+            }
+            else if (Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                Pawn tmp = null;
+                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler");
+            }
+            else if (Scribe.mode == LoadSaveMode.ResolvingCrossRefs)
+            {
+                Pawn tmp = null;
+                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler");
+                compHandlerField.SetValue(__instance, tmp);
+            }
+            return false;
+        }
+    }
+
+    /// <summary>[LFS] UI Rethemed - Quests (Council: QuestPart_Choice.Choose bypass, DEV AcceptInstantly local Rand/Choose/dismissed,
+    /// and QuestsTab.Dismiss unsynced quest.dismissed writes).</summary>
+    [MpCompatFor("lazyfridaystudio.uirethemed.quests")]
+    public class Wave3Lfs18Quests
+    {
+        private static MethodInfo questDataSetDirtyM;
+
+        public Wave3Lfs18Quests(ModContentPack mod)
+        {
+            try
+            {
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18Quests), nameof(SyncChooseQuestReward));
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18Quests), nameof(SyncSetQuestDismissed));
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18Quests), nameof(SyncAcceptQuestInstantly)).SetDebugOnly();
+
+                int patched = 0;
+
+                var questDataT = AccessTools.TypeByName("UIRethemed.Quests.QuestData");
+                questDataSetDirtyM = questDataT == null ? null : AccessTools.DeclaredMethod(questDataT, "SetDirty", Type.EmptyTypes);
+
+                // 1. Intercept QuestPart_Choice.Choose when called directly from UI (e.g. LFS DetailsPanel.cs:594)
+                //    outside MP17's vanilla PatchQuestChoices lambda hook. Vanilla MP17 runs inside IsExecutingSyncCommand.
+                var chooseM = AccessTools.DeclaredMethod(typeof(QuestPart_Choice), nameof(QuestPart_Choice.Choose), new[] { typeof(QuestPart_Choice.Choice) });
+                if (chooseM != null)
+                {
+                    MpCompat.harmony.Patch(chooseM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Quests), nameof(PreQuestPartChoiceChoose)) { priority = Priority.First });
+                    patched++;
+                }
+
+                // 2. Sync QuestsTab.Dismiss(Quest) for non-historical quests & subquests + DEV AcceptInstantly(Quest).
+                var tabT = AccessTools.TypeByName("UIRethemed.Quests.QuestsTab");
+                if (tabT != null)
+                {
+                    var dismissM = AccessTools.DeclaredMethod(tabT, "Dismiss", new[] { typeof(Quest) });
+                    if (dismissM != null)
+                    {
+                        MpCompat.harmony.Patch(dismissM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Quests), nameof(PreQuestsDismiss)) { priority = Priority.First });
+                        patched++;
+                    }
+                    var instantM = AccessTools.DeclaredMethod(tabT, "AcceptInstantly", new[] { typeof(Quest) });
+                    if (instantM != null)
+                    {
+                        MpCompat.harmony.Patch(instantM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Quests), nameof(PreQuestsAcceptInstantly)) { priority = Priority.First });
+                        patched++;
+                    }
+                }
+
+                Log.Message($"{Wave3Lfs18Shared.Tag}Quests: patched {patched} sites (QuestPart_Choice.Choose, QuestsTab.Dismiss, DEV AcceptInstantly).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Wave3Lfs18Shared.Tag + "Quests patch failed: " + ex);
+            }
+        }
+
+        private static bool PreQuestPartChoiceChoose(QuestPart_Choice __instance, QuestPart_Choice.Choice choice)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || !MP.InInterface || __instance == null || choice == null)
+                return true;
+
+            var quest = __instance.quest;
+            if (quest == null) return true;
+            int partIdx = quest.PartsListForReading.IndexOf(__instance);
+            int choiceIdx = __instance.choices == null ? -1 : __instance.choices.IndexOf(choice);
+            if (partIdx < 0 || choiceIdx < 0) return true;
+
+            SyncChooseQuestReward(quest, partIdx, choiceIdx);
+            return false;
+        }
+
+        private static void SyncChooseQuestReward(Quest quest, int partIndex, int choiceIndex)
+        {
+            var parts = quest?.PartsListForReading;
+            if (parts == null || partIndex < 0 || partIndex >= parts.Count) return;
+            var qpc = parts[partIndex] as QuestPart_Choice;
+            if (qpc?.choices == null || choiceIndex < 0 || choiceIndex >= qpc.choices.Count) return;
+            qpc.Choose(qpc.choices[choiceIndex]);
+            questDataSetDirtyM?.Invoke(null, null);
+        }
+
+        private static bool PreQuestsDismiss(Quest quest)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || quest == null || quest.Historical)
+                return true;
+
+            SyncSetQuestDismissed(quest, !quest.dismissed);
+            return false;
+        }
+
+        private static void SyncSetQuestDismissed(Quest quest, bool dismissed)
+        {
+            if (quest == null || quest.Historical) return;
+            quest.dismissed = dismissed;
+            foreach (var sub in quest.GetSubquests())
+                sub.dismissed = dismissed;
+            questDataSetDirtyM?.Invoke(null, null);
+        }
+
+        private static bool PreQuestsAcceptInstantly(Quest quest)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || quest == null)
+                return true;
+
+            Verse.Sound.SoundStarter.PlayOneShotOnCamera(SoundDefOf.Quest_Accepted, null);
+            int choiceIdx = -1;
+            Pawn accepter = null;
+            // Roll local preview choice + accepter under PushState/PopState so Verse.Rand never diverges.
+            Rand.PushState();
+            try
+            {
+                var qpc = quest.PartsListForReading.OfType<QuestPart_Choice>().FirstOrDefault();
+                if (qpc?.choices != null && qpc.choices.Count > 0)
+                    choiceIdx = Rand.Range(0, qpc.choices.Count);
+
+                accepter = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists_NoSuspended
+                    .Where(p => QuestUtility.CanPawnAcceptQuest(p, quest))
+                    .RandomElementWithFallback();
+            }
+            finally
+            {
+                Rand.PopState();
+            }
+
+            SyncAcceptQuestInstantly(quest, choiceIdx, accepter);
+            return false;
+        }
+
+        private static void SyncAcceptQuestInstantly(Quest quest, int choiceIndex, Pawn accepter)
+        {
+            if (quest == null) return;
+            if (choiceIndex >= 0)
+            {
+                var qpc = quest.PartsListForReading.OfType<QuestPart_Choice>().FirstOrDefault();
+                if (qpc?.choices != null && choiceIndex < qpc.choices.Count)
+                    qpc.Choose(qpc.choices[choiceIndex]);
+            }
+            quest.Accept(accepter);
+            quest.dismissed = false;
+            questDataSetDirtyM?.Invoke(null, null);
         }
     }
 
