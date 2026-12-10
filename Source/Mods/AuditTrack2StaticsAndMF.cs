@@ -1459,6 +1459,11 @@ namespace Multiplayer.Compat
         private static PropertyInfo pDeserter;
         private static MethodInfo mIsColonistWithTitle, mNotifyColonistsChanged, mRefreshPawns;
         private static object removeOnlyHandling;
+        // FIELD1s (10 Dec 2026 VFEEmpire): all null on older builds, which have none of these members.
+        private static FieldInfo fReleasedFormerNobles, fGenerationQueue;
+        private static MethodInfo mInitializeHierarchy;
+        private const string GenerationQueueKey = "mp_generationQueue";
+        private static bool hierarchyUpgradeLogged;
         private static readonly Dictionary<int, List<Pawn>> titledByFaction = new Dictionary<int, List<Pawn>>();
         private static readonly List<Pawn> EmptyPawns = new List<Pawn>(0);
         [ThreadStatic] private static bool inEmpireTickLoop;
@@ -1470,7 +1475,7 @@ namespace Multiplayer.Compat
             try
             {
                 var me = typeof(Track2VfeEmpire);
-                Track2SMF.RegisterReset(() => titledByFaction.Clear());
+                Track2SMF.RegisterReset(() => { titledByFaction.Clear(); hierarchyUpgradeLogged = false; });
 
                 // 1) GameComponent_Empire.GameComponentTick + EmpireUtility per-faction titled list (B2)
                 var gcT = AccessTools.TypeByName("VFEEmpire.GameComponent_Empire");
@@ -1506,6 +1511,58 @@ namespace Multiplayer.Compat
 
                     mRefreshPawns = AccessTools.DeclaredMethod(hierT, "RefreshPawns", new[] { typeof(bool) });
                     Track2SMF.Patch(mRefreshPawns, me, prefix: nameof(RefreshPawnsPre), finalizer: nameof(RefreshPawnsFin), label: "VFEEmpire WorldComponent_Hierarchy.RefreshPawns");
+
+                    // 2a) FIELD1s: 10 Dec 2026 WorldComponent_Hierarchy (WorldComponent_Hierarchy.cs:34, :71-113, :185-208, :352-365, :417-423).
+                    // Every target is optional: an older VFEEmpire has none of them and gets no patch and no warning.
+                    int hierarchy10Dec = 0;
+                    fReleasedFormerNobles = AccessTools.DeclaredField(hierT, "releasedFormerNobles");
+                    mInitializeHierarchy = AccessTools.DeclaredMethod(hierT, "InitializeHierarchy", Type.EmptyTypes);
+                    var hierFinalizeInit = AccessTools.DeclaredMethod(hierT, "FinalizeInit", new[] { typeof(bool) });
+                    var hierTick = AccessTools.DeclaredMethod(hierT, "WorldComponentTick", Type.EmptyTypes);
+                    if (fReleasedFormerNobles != null && fReleasedFormerNobles.FieldType == typeof(bool) && !fReleasedFormerNobles.IsStatic
+                        && mInitializeHierarchy != null && !mInitializeHierarchy.IsStatic
+                        && mNotifyColonistsChanged != null && hierFinalizeInit != null && hierTick != null)
+                    {
+                        // (a) no hierarchy work from LongEventHandler.ExecuteWhenFinished on a load, (b) the one-time upgrade runs in the world tick
+                        if (Track2SMF.Patch(hierFinalizeInit, me, prefix: nameof(HierarchyFinalizeInitPre), label: "VFEEmpire WorldComponent_Hierarchy.FinalizeInit")) hierarchy10Dec++;
+                        if (Track2SMF.Patch(hierTick, me, prefix: nameof(HierarchyTickPre), label: "VFEEmpire WorldComponent_Hierarchy.WorldComponentTick")) hierarchy10Dec++;
+                    }
+                    else
+                    {
+                        fReleasedFormerNobles = null;
+                        mInitializeHierarchy = null;
+                    }
+
+                    // (c) generationQueue is not saved by the mod: host and joiner must hold the same queue after a join point
+                    fGenerationQueue = AccessTools.DeclaredField(hierT, "generationQueue");
+                    var hierExposeData = AccessTools.DeclaredMethod(hierT, "ExposeData", Type.EmptyTypes);
+                    if (fGenerationQueue != null && fGenerationQueue.FieldType == typeof(List<RoyalTitleDef>) && !fGenerationQueue.IsStatic && hierExposeData != null)
+                    {
+                        if (Track2SMF.Patch(hierExposeData, me, postfix: nameof(HierarchyExposeDataPost), label: "VFEEmpire WorldComponent_Hierarchy.ExposeData")) hierarchy10Dec++;
+                    }
+                    else
+                    {
+                        fGenerationQueue = null;
+                    }
+
+                    // (d) CompareSortKeys compares names with StringComparison.CurrentCulture: the TitleHolders order depends on the PC's locale
+                    var compareSortKeys = AccessTools.DeclaredMethod(hierT, "CompareSortKeys");
+                    if (compareSortKeys != null
+                        && Track2SMF.Patch(compareSortKeys, me, transpiler: nameof(TranspileCompareSortKeys), label: "VFEEmpire WorldComponent_Hierarchy.CompareSortKeys"))
+                        hierarchy10Dec++;
+
+                    if (hierarchy10Dec > 0)
+                        Log.Message(Track2SMF.Tag + $"oskarpotocki.vfe.empire: 10 Dec hierarchy determinism patches active ({hierarchy10Dec}/4: load init, tick upgrade, generationQueue save, ordinal sort)");
+                }
+
+                // 2a-ii) FIELD1s (10 Dec 2026 VFEEmpire): GameComponent_Honors.ExposeData calls RemoveInvalidHonors during Saving
+                // (GameComponent_Honors.cs:56-59), mutating honors/pawn.Name on the saving PC only (non-reload manual save / autosave).
+                // FinalizeInit already runs RemoveInvalidHonors on load on every peer.
+                var honorsGcT = AccessTools.TypeByName("VFEEmpire.GameComponent_Honors");
+                var removeInvalidHonorsM = honorsGcT == null ? null : AccessTools.DeclaredMethod(honorsGcT, "RemoveInvalidHonors");
+                if (removeInvalidHonorsM != null)
+                {
+                    Track2SMF.Patch(removeInvalidHonorsM, me, prefix: nameof(HonorsRemoveInvalidPre), label: "VFEEmpire GameComponent_Honors.RemoveInvalidHonors");
                 }
 
                 // 2b) RoyaltyTabWorker_Hierarchy.Notify_Open Transpiler (B3/F4): skip UI-only world mutation in MP
@@ -1647,6 +1704,101 @@ namespace Multiplayer.Compat
         private static void RefreshPawnsFin(bool __state)
         {
             inHierarchyRefresh = __state;
+        }
+
+        // FIELD1s (a). 10 Dec FinalizeInit(fromLoad: true) defers InitializeHierarchy to LongEventHandler.ExecuteWhenFinished
+        // (WorldComponent_Hierarchy.cs:75-84). That runs outside a tick on each PC: it may release kept world pawns, generate nobles
+        // (Rand, new ids), rebuild generationQueue and re-sort TitleHolders. In MP a load only does the Notify_ColonistsChanged part.
+        // The one-time upgrade moves to the first world tick (b), and generationQueue comes from the save (c).
+        // A new world (fromLoad: false) keeps the mod's own code.
+        private static bool HonorsRemoveInvalidPre()
+            => !(MP.IsInMultiplayer && Scribe.mode == LoadSaveMode.Saving);
+
+        private static bool HierarchyFinalizeInitPre(bool fromLoad)
+        {
+            if (!MP.IsInMultiplayer || !fromLoad || mNotifyColonistsChanged == null) return true;
+            mNotifyColonistsChanged.Invoke(null, null);
+            return false;
+        }
+
+        // FIELD1s (b). A save from before 10 Dec (or one never initialized) has releasedFormerNobles = false. In MP the upgrade that
+        // (a) skipped runs here, inside the deterministic world tick, at the same tick on every PC. InitializeHierarchy sets the
+        // flag before any other work (:97-99), so this runs once. Without an Empire faction it returns at once and keeps the flag.
+        private static void HierarchyTickPre(WorldComponent __instance)
+        {
+            if (!MP.IsInMultiplayer || fReleasedFormerNobles == null || mInitializeHierarchy == null || __instance == null) return;
+            if ((bool)fReleasedFormerNobles.GetValue(__instance) || Faction.OfEmpire == null) return;
+
+            bool wasInRefresh = inHierarchyRefresh;
+            inHierarchyRefresh = true;
+            try
+            {
+                mInitializeHierarchy.Invoke(__instance, null);
+                if (!hierarchyUpgradeLogged)
+                {
+                    hierarchyUpgradeLogged = true;
+                    Log.Message(Track2SMF.Tag + $"VFEEmpire: hierarchy initialized in the world tick (tick {Find.TickManager.TicksGame}), not at load");
+                }
+            }
+            catch (Exception e)
+            {
+                // The flag is already set (first statement of the upgrade), so there is no retry on the next tick.
+                Log.Error(Track2SMF.Tag + "VFEEmpire: InitializeHierarchy in the world tick failed: " + (e.InnerException ?? e));
+            }
+            finally
+            {
+                inHierarchyRefresh = wasInRefresh;
+            }
+        }
+
+        // FIELD1s (c). generationQueue (:34) is filled by FillTitles and emptied one entry per 600 ticks (:195-198), but not saved.
+        // With (a) nothing rebuilds it at load, so in MP it is saved under our own key and restored into the readonly list.
+        // A save without the key leaves the queue empty until the next daily RefreshPawns, the same on every PC.
+        private static void HierarchyExposeDataPost(WorldComponent __instance)
+        {
+            if (!MP.IsInMultiplayer || fGenerationQueue == null || __instance == null) return;
+
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                if (fGenerationQueue.GetValue(__instance) is not List<RoyalTitleDef> queue) return;
+                var copy = new List<RoyalTitleDef>(queue);
+                Scribe_Collections.Look(ref copy, GenerationQueueKey, LookMode.Def);
+            }
+            else if (Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                List<RoyalTitleDef> saved = null;
+                Scribe_Collections.Look(ref saved, GenerationQueueKey, LookMode.Def);
+                if (saved == null || fGenerationQueue.GetValue(__instance) is not List<RoyalTitleDef> queue) return;
+                saved.RemoveAll(def => def == null); // a title def removed from the mod list
+                queue.Clear();
+                queue.AddRange(saved);
+            }
+        }
+
+        // FIELD1s (d). Same result as the original outside MP (cmp is passed through unchanged).
+        internal static int CompareNamesOrdinalInMp(string a, string b, StringComparison cmp)
+            => string.Compare(a, b, MP.IsInMultiplayer ? StringComparison.Ordinal : cmp);
+
+        private static IEnumerable<CodeInstruction> TranspileCompareSortKeys(IEnumerable<CodeInstruction> instr)
+        {
+            var compare = AccessTools.Method(typeof(string), nameof(string.Compare), new[] { typeof(string), typeof(string), typeof(StringComparison) });
+            var helper = AccessTools.Method(typeof(Track2VfeEmpire), nameof(CompareNamesOrdinalInMp));
+            int replaced = 0;
+
+            foreach (var ci in instr)
+            {
+                if (compare != null && helper != null && ci.Calls(compare))
+                {
+                    // Same stack shape (string, string, StringComparison) -> int: only the call target changes.
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = helper;
+                    replaced++;
+                }
+                yield return ci;
+            }
+
+            if (replaced != 1)
+                Log.Warning(Track2SMF.Tag + $"VFEEmpire WorldComponent_Hierarchy.CompareSortKeys transpiler replaced {replaced} string.Compare call(s) (expected 1)");
         }
 
         // B1 (F5): mirrors VFEEmpire.cs:3292-3296 for every real player faction (bypassing MP-scoped pawn.IsColonist).

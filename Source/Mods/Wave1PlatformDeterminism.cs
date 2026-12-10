@@ -56,6 +56,16 @@ namespace Multiplayer.Compat
                 {
                     Log.Error(Tag + "Verse.Def.ResolveDefNameHash not found!");
                 }
+
+                // Fix taranchuk_nomadcrafting (Coventech 3047564391) CloneRecipe leaving stale parent defNameHash
+                // on CVN_* Biotech mech RecipeDefs before inserting them into resurrectionRecipes / gestationRecipes HashSets.
+                var nomadT = AccessTools.TypeByName("taranchuk_nomadcrafting.GenerateImpliedDefs_PreResolve_Patch");
+                var cloneM = nomadT == null ? null : AccessTools.DeclaredMethod(nomadT, "CloneRecipe", new[] { typeof(RecipeDef) });
+                if (cloneM != null)
+                {
+                    harmony.Patch(cloneM, postfix: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(PostNomadCloneRecipe)));
+                    Log.Message(Tag + "Patched taranchuk_nomadcrafting.CloneRecipe to recompute deterministic defNameHash.");
+                }
             }
             catch (Exception ex)
             {
@@ -97,6 +107,12 @@ namespace Multiplayer.Compat
             return false;
         }
 
+        private static void PostNomadCloneRecipe(Def __result)
+        {
+            if (__result != null && !string.IsNullOrEmpty(__result.defName))
+                __result.defNameHash = GenText.StableStringHash(__result.defName);
+        }
+
         private static void VerifyDefHashesPostLoad()
         {
             try
@@ -104,6 +120,7 @@ namespace Multiplayer.Compat
                 int checkedCount = 0;
                 int mismatchCount = 0;
                 int collisionCount = 0;
+                var perTypeCounts = new Dictionary<string, (int mismatches, int collisions)>();
                 foreach (var defType in typeof(Def).AllSubclassesNonAbstract())
                 {
                     var dbType = typeof(DefDatabase<>).MakeGenericType(defType);
@@ -112,6 +129,8 @@ namespace Multiplayer.Compat
                     if (list == null || list.Count == 0) continue;
 
                     var seen = new Dictionary<int, string>(list.Count);
+                    int typeMismatches = 0;
+                    int typeCollisions = 0;
                     for (int i = 0; i < list.Count; i++)
                     {
                         var d = list[i] as Def;
@@ -121,12 +140,14 @@ namespace Multiplayer.Compat
                         if (d.defNameHash != expected)
                         {
                             mismatchCount++;
+                            typeMismatches++;
                             if (mismatchCount <= 5)
                                 Log.Error($"{Tag}Def hash mismatch on {defType.Name}.{d.defName}: actual={d.defNameHash}, expected={expected}");
                         }
                         if (seen.TryGetValue(d.defNameHash, out var other) && other != d.defName)
                         {
                             collisionCount++;
+                            typeCollisions++;
                             if (collisionCount <= 5)
                                 Log.Error($"{Tag}Same-type Def hash collision in {defType.Name}: '{other}' vs '{d.defName}' (hash={d.defNameHash})");
                         }
@@ -135,9 +156,19 @@ namespace Multiplayer.Compat
                             seen[d.defNameHash] = d.defName;
                         }
                     }
+                    if (typeMismatches > 0 || typeCollisions > 0)
+                        perTypeCounts[defType.FullName ?? defType.Name] = (typeMismatches, typeCollisions);
                 }
                 if (mismatchCount == 0 && collisionCount == 0)
+                {
                     Log.Message($"{Tag}Def hash self-check OK: {checkedCount} loaded+implied defs, 0 mismatches, 0 same-type collisions.");
+                }
+                else
+                {
+                    var parts = string.Join(", ", perTypeCounts.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                        .Select(kv => $"{kv.Key}(mismatch={kv.Value.mismatches},collision={kv.Value.collisions})"));
+                    Log.Error($"{Tag}Def hash self-check SUMMARY: checked={checkedCount}, totalMismatches={mismatchCount}, totalCollisions={collisionCount} [{parts}]");
+                }
             }
             catch (Exception ex)
             {

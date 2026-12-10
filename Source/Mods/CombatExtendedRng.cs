@@ -1,3 +1,7 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection.Emit;
+using HarmonyLib;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -52,6 +56,17 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(tryRegister,
                 prefix: new HarmonyLib.HarmonyMethod(typeof(CombatExtendedRng), nameof(PreTryRegister)),
                 finalizer: new HarmonyLib.HarmonyMethod(typeof(CombatExtendedRng), nameof(FinalTryRegister)));
+
+            // FIELD1s: CombatExtended.WorldObjects.HostilityRaider.TryRaid(Map targetMap, float points) passes
+            // Find.CurrentMap instead of targetMap into GenerateParms, sending multifaction counter-raids to the wrong colony.
+            var tryRaid = AccessTools.DeclaredMethod("CombatExtended.WorldObjects.HostilityRaider:TryRaid",
+                new[] { typeof(Map), typeof(float) });
+            if (tryRaid != null)
+            {
+                MpCompat.harmony.Patch(tryRaid,
+                    transpiler: new HarmonyMethod(typeof(CombatExtendedRng), nameof(TranspileTryRaidTargetMap)));
+                Log.Message("[MPCompat - CombatExtended] Patched HostilityRaider.TryRaid Find.CurrentMap -> targetMap.");
+            }
         }
 
         private static bool NoCasingFilthInMp() => LabOff.Row(63) || !Multiplayer.API.MP.IsInMultiplayer; // lab switch row 63: off = CE makes casing filth in MP
@@ -67,6 +82,31 @@ namespace Multiplayer.Compat
         {
             if (__state)
                 Rand.PopState();
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileTryRaidTargetMap(IEnumerable<CodeInstruction> instructions)
+        {
+            var list = instructions.ToList();
+            var curMapGet = AccessTools.PropertyGetter(typeof(Find), nameof(Find.CurrentMap));
+            int count = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].Calls(curMapGet))
+                    count++;
+            }
+            if (count != 1)
+            {
+                Log.Warning($"[MPCompat - CombatExtended] HostilityRaider.TryRaid expected 1 Find.CurrentMap call, found {count}; skipped.");
+                return list;
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].Calls(curMapGet))
+                {
+                    list[i] = new CodeInstruction(OpCodes.Ldarg_1).MoveLabelsFrom(list[i]).MoveBlocksFrom(list[i]);
+                }
+            }
+            return list;
         }
     }
 }

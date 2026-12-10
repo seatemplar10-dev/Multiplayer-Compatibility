@@ -114,8 +114,8 @@ namespace Multiplayer.Compat
 
             // Honors Tracker
             {
-                // Grant all honors
-                MpCompat.RegisterLambdaMethod(typeof(HonorsTracker), nameof(HonorsTracker.GetGizmos), 4).SetDebugOnly();
+                // Grant all honors (10 Dec 2026: the DEV gizmo's action is the method group BestowAllHonors, no longer lambda 4 of GetGizmos)
+                MP.RegisterSyncMethod(typeof(HonorsTracker), nameof(HonorsTracker.BestowAllHonors)).SetDebugOnly();
                 MP.RegisterSyncWorker<HonorsTracker>(SyncHonorsTracker);
             }
 

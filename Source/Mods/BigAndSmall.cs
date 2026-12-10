@@ -115,7 +115,8 @@ namespace Multiplayer.Compat
         private static FieldInfo pawnsQueuedForMorphingField;
 
         // Interface read-only GetCache
-        private static Func<object> pawnCacheGetter;
+        private static Func<object> pawnCacheGetter; // legacy layout only (DictCache<Pawn, BSCache>.Cache)
+        private static Func<Pawn, object> injectedCacheReader; // 10 Dec 2026 layout only (injected field Pawn.BSPawnCache)
         private static FieldInfo defaultCacheField;
         private static ConstructorInfo bsCacheCtor;
 
@@ -214,13 +215,15 @@ namespace Multiplayer.Compat
                     Log.Warning("[MPCompat] FIXES row 422: HumanoidPawnScaler.threadGameInt not found, gene cache thread guard skipped");
                     return;
                 }
+                guardGlobalCacheField = geneCacheType == null ? null : AccessTools.Field(geneCacheType, "globalCache");
                 guardTDictCacheField = AccessTools.Field(scalerType, "_tDictCache");
                 if (guardTDictCacheField == null || !typeof(IDictionary).IsAssignableFrom(guardTDictCacheField.FieldType))
                 {
-                    Log.Warning("[MPCompat] FIXES row 422: HumanoidPawnScaler._tDictCache not found, gene cache thread guard skipped");
+                    // 10 Dec 2026 layout (cache = injected pawn field): no _tDictCache and no caller of ClearSessionData, so no thread wipe to guard.
+                    // guardGlobalCacheField is still resolved above so PreLoadGame clears GeneCache.globalCache on /joinpoint reloads.
+                    Log.Message("[MPCompat] FIXES row 422: HumanoidPawnScaler._tDictCache not found (injected pawn cache layout), gene cache thread guard not needed");
                     return;
                 }
-                guardGlobalCacheField = geneCacheType == null ? null : AccessTools.Field(geneCacheType, "globalCache");
                 if (guardGlobalCacheField == null || guardGlobalCacheField.GetValue(null) is not IDictionary)
                 {
                     Log.Warning("[MPCompat] FIXES row 422: GeneCache.globalCache not found, gene cache thread guard skipped");
@@ -442,8 +445,10 @@ namespace Multiplayer.Compat
                 return;
             try
             {
-                int caches = DropPawnKeys((IDictionary)pawnCacheGetter(), p) + DropPawnKeys((IDictionary)junkCacheField?.GetValue(null), p);
-                int scribed = DropCachesOf(scribedCacheProp.GetValue(null), p);
+                int caches = pawnCacheGetter == null
+                    ? 0
+                    : DropPawnKeys((IDictionary)pawnCacheGetter(), p) + DropPawnKeys((IDictionary)junkCacheField?.GetValue(null), p);
+                int scribed = DropCachesOf(scribedCacheProp?.GetValue(null), p);
                 int sched = DropFromScheduleOf(scheduleFullUpdateField, p) + DropFromScheduleOf(schedulePostUpdateField, p)
                             + DropCachesOf(currentlyQueuedField.GetValue(null), p);
                 int genes = 0;
@@ -567,7 +572,7 @@ namespace Multiplayer.Compat
             if (!inBsTick || !forceRefresh || !MP.IsInMultiplayer || !IsPagePawn(pawn))
                 return true;
             LogPageSkip(pawn);
-            __result = ((IDictionary)pawnCacheGetter())[pawn] ?? bsCacheCtor.Invoke(new object[] { pawn });
+            __result = CachedOrNull(pawn) ?? bsCacheCtor.Invoke(new object[] { pawn });
             return false;
         }
 
@@ -597,8 +602,10 @@ namespace Multiplayer.Compat
                 postfix: new HarmonyMethod(typeof(BigAndSmall), nameof(PostCacheExposeData)));
 
             var bsCacheType = FindType("BigAndSmall.BSCache");
-            scribedCacheProp = AccessTools.Property(cacheType, "ScribedCache")
-                               ?? throw new MissingMemberException(cacheType.FullName, "ScribedCache");
+            // Optional: the 10 Dec 2026 layout saves each cache with its pawn (injected field Pawn.BSPawnCache) and has no ScribedCache.
+            scribedCacheProp = AccessTools.Property(cacheType, "ScribedCache");
+            if (scribedCacheProp == null)
+                Log.Message($"{LogPrefix}BigAndSmallCache.ScribedCache not found (injected pawn cache layout): the row 192 / 248 / 420 ScribedCache steps are off");
             bsCachePawnField = AccessTools.Field(bsCacheType, "pawn");
             bsCacheIdField = AccessTools.Field(bsCacheType, "id");
             if (bsCachePawnField?.FieldType != typeof(Pawn) || bsCacheIdField?.FieldType != typeof(string))
@@ -611,7 +618,7 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Saving)
                 return;
 
-            if (scribedCacheProp.GetValue(null) is not IEnumerable set)
+            if (scribedCacheProp?.GetValue(null) is not IEnumerable set)
                 return;
 
             var keep = new List<object>();
@@ -658,10 +665,11 @@ namespace Multiplayer.Compat
             ClearPawnSet(pawnsQueuedForMorphingField?.GetValue(null));
 
             // Row 422: the one gene cache wipe, at the same point on every PC (the draw threads no longer wipe it).
+            // Also clear on the 10 Dec injected-field layout (where guardGameInt is null) so /joinpoint doesn't leak old Gene -> Pawn graphs.
             guardLogCount = 0;
             guardSelfTestDone = false;
-            if (guardGameInt != null && !LabOff.Row(422))
-                (guardGlobalCacheField.GetValue(null) as IDictionary)?.Clear();
+            if ((guardGameInt != null && !LabOff.Row(422)) || (guardGameInt == null && guardGlobalCacheField != null))
+                (guardGlobalCacheField?.GetValue(null) as IDictionary)?.Clear();
         }
 
         private static void PostCacheExposeData()
@@ -705,10 +713,15 @@ namespace Multiplayer.Compat
         private static void PatchStaleCaches()
         {
             var bsCacheType = FindType("BigAndSmall.BSCache");
-            var dictCacheType = FindType("BigAndSmall.DictCache`2").MakeGenericType(typeof(Pawn), bsCacheType);
-            junkCacheField = GetStaticField(dictCacheType, "JunkCache", null);
-            if (!typeof(IDictionary).IsAssignableFrom(junkCacheField.FieldType))
-                throw new MissingFieldException($"{LogPrefix}DictCache<Pawn, BSCache>.JunkCache is {junkCacheField.FieldType}, expected a dictionary");
+            // Optional: the 10 Dec 2026 layout has no DictCache<,> (no JunkCache to go stale); junkCacheField stays null there.
+            var dictCacheOpen = AccessTools.TypeByName("BigAndSmall.DictCache`2");
+            if (dictCacheOpen != null)
+            {
+                var dictCacheType = dictCacheOpen.MakeGenericType(typeof(Pawn), bsCacheType);
+                junkCacheField = GetStaticField(dictCacheType, "JunkCache", null);
+                if (!typeof(IDictionary).IsAssignableFrom(junkCacheField.FieldType))
+                    throw new MissingFieldException($"{LogPrefix}DictCache<Pawn, BSCache>.JunkCache is {junkCacheField.FieldType}, expected a dictionary");
+            }
 
             pawnsQueuedForMorphingField = GetStaticField(FindType("BigAndSmall.Metamorphosis"), "pawnsQueuedForMorphing", typeof(HashSet<Pawn>));
         }
@@ -727,13 +740,38 @@ namespace Multiplayer.Compat
         {
             var scalerType = FindType("BigAndSmall.HumanoidPawnScaler");
             var bsCacheType = FindType("BigAndSmall.BSCache");
-            var dictCacheType = FindType("BigAndSmall.DictCache`2").MakeGenericType(typeof(Pawn), bsCacheType);
-
-            var cacheGetter = AccessTools.PropertyGetter(dictCacheType, "Cache")
-                              ?? throw new MissingMethodException(dictCacheType.FullName, "get_Cache");
-            if (!typeof(IDictionary).IsAssignableFrom(cacheGetter.ReturnType))
-                throw new MissingMethodException($"{LogPrefix}DictCache<Pawn, BSCache>.Cache is {cacheGetter.ReturnType}, expected a dictionary");
-            pawnCacheGetter = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), cacheGetter);
+            var dictCacheOpen = AccessTools.TypeByName("BigAndSmall.DictCache`2");
+            if (dictCacheOpen != null)
+            {
+                // Legacy layout: the pawn -> cache table.
+                var dictCacheType = dictCacheOpen.MakeGenericType(typeof(Pawn), bsCacheType);
+                var cacheGetter = AccessTools.PropertyGetter(dictCacheType, "Cache")
+                                  ?? throw new MissingMethodException(dictCacheType.FullName, "get_Cache");
+                if (!typeof(IDictionary).IsAssignableFrom(cacheGetter.ReturnType))
+                    throw new MissingMethodException($"{LogPrefix}DictCache<Pawn, BSCache>.Cache is {cacheGetter.ReturnType}, expected a dictionary");
+                pawnCacheGetter = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), cacheGetter);
+            }
+            else
+            {
+                // 10 Dec 2026 layout: the cache is the Waylith-injected field Pawn.BSPawnCache. Both readers below are plain
+                // (non-ref) statics that return the field as is: no create, no register, no refresh.
+                var plainReader = AccessTools.DeclaredMethod(AccessTools.TypeByName("BigAndSmall.BSCacheExtensions"), "GetCache", new[] { typeof(Pawn) });
+                var ultraSpeed = AccessTools.DeclaredMethod(scalerType, "GetCacheUltraSpeed", new[] { typeof(Pawn), typeof(bool) });
+                if (plainReader != null && plainReader.IsStatic && plainReader.ReturnType == bsCacheType)
+                {
+                    injectedCacheReader = (Func<Pawn, object>)Delegate.CreateDelegate(typeof(Func<Pawn, object>), plainReader);
+                }
+                else if (ultraSpeed != null && ultraSpeed.IsStatic && ultraSpeed.ReturnType == bsCacheType)
+                {
+                    var read = (Func<Pawn, bool, object>)Delegate.CreateDelegate(typeof(Func<Pawn, bool, object>), ultraSpeed);
+                    injectedCacheReader = p => read(p, false);
+                }
+                else
+                {
+                    throw new MissingMethodException($"{LogPrefix}neither DictCache<Pawn, BSCache>.Cache nor BSCacheExtensions.GetCache(Pawn) / HumanoidPawnScaler.GetCacheUltraSpeed(Pawn, bool) found");
+                }
+                Log.Message($"{LogPrefix}injected pawn cache layout: interface reads go through {(plainReader != null && plainReader.IsStatic && plainReader.ReturnType == bsCacheType ? "BSCacheExtensions.GetCache" : "HumanoidPawnScaler.GetCacheUltraSpeed")}");
+            }
             defaultCacheField = GetStaticField(bsCacheType, "defaultCache", bsCacheType);
             // An uncached pawn gets an UNREGISTERED temp cache bound to it (what GetCacheInner builds on a
             // canRegenerate:false miss, minus JunkCache/ScribedCache inserts and scheduling). Never defaultCache:
@@ -761,9 +799,13 @@ namespace Multiplayer.Compat
             if (pawn == null || !MP.IsInMultiplayer || !MP.InInterface)
                 return true;
 
-            __result = ((IDictionary)pawnCacheGetter())[pawn] ?? bsCacheCtor.Invoke(new object[] { pawn });
+            __result = CachedOrNull(pawn) ?? bsCacheCtor.Invoke(new object[] { pawn });
             return false;
         }
+
+        // The pawn's existing cache or null. Legacy layout: the DictCache entry. 10 Dec 2026 layout: the injected pawn field.
+        private static object CachedOrNull(Pawn p)
+            => pawnCacheGetter != null ? ((IDictionary)pawnCacheGetter())[p] : injectedCacheReader(p);
 
         private static bool PreShedueleForceRegenerate() => !MP.IsInMultiplayer || !MP.InInterface;
 
@@ -925,13 +967,13 @@ namespace Multiplayer.Compat
                 return;
             try
             {
-                int cache = DropPagePawnKeys((IDictionary)pawnCacheGetter());
-                int junk = DropPagePawnKeys((IDictionary)junkCacheField.GetValue(null));
+                int cache = pawnCacheGetter == null ? 0 : DropPagePawnKeys((IDictionary)pawnCacheGetter());
+                int junk = junkCacheField == null ? 0 : DropPagePawnKeys((IDictionary)junkCacheField.GetValue(null));
                 int full = DropFromSchedule(scheduleFullUpdateField), post = DropFromSchedule(schedulePostUpdateField);
                 int queued = DropPageCaches(currentlyQueuedField.GetValue(null));
                 // A Settle copy keeps its page id until MP renumbers it, and CheckForScribedEntry matches by that ThingID:
                 // left here, the issuer's copy takes the page pawn's entry (no regen) while every other PC makes a new one.
-                int scribed = DropPageCaches(scribedCacheProp.GetValue(null));
+                int scribed = DropPageCaches(scribedCacheProp?.GetValue(null));
                 var queue = RefreshQueue;
                 var kept = queue.Where(p => !IsPagePawn(p)).ToList();
                 int refresh = queue.Count - kept.Count;

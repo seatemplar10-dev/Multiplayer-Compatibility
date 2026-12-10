@@ -364,6 +364,7 @@ namespace Multiplayer.Compat
         private static MethodInfo isSpecialMethod;
         private static MethodInfo deliveryDaysMethod;
         private static MethodInfo deliverMethod;
+        private static MethodInfo removeDestroyedSettlementsMethod;
 
         // Stable per-settlement UI preview cache (cleared on load/reset) so CheckSearch's HashSet<TitheInfo> highlight
         // preserves reference identity across OnGUI frames without mutating WorldComponent_Vassals.titheInfo.
@@ -442,6 +443,24 @@ namespace Multiplayer.Compat
                     patched++;
                 }
 
+                // Optional (null before the 10 Dec 2026 VFEEmpire): DoDay's new first step, WorldComponent_Vassals.cs:112.
+                // ExposeData also calls RemoveDestroyedSettlements() during Saving (WorldComponent_Vassals.cs:81-84), which
+                // mutates live titheInfo on the saving PC only (non-reload manual save / autosave). Skip live mutation during
+                // Saving and save a filtered shallow copy of titheInfo instead.
+                removeDestroyedSettlementsMethod = AccessTools.DeclaredMethod(wcT, "RemoveDestroyedSettlements", Type.EmptyTypes);
+                if (removeDestroyedSettlementsMethod != null)
+                {
+                    MpCompat.harmony.Patch(removeDestroyedSettlementsMethod,
+                        prefix: new HarmonyMethod(typeof(Wave2VfeEmpireVassals), nameof(PreRemoveDestroyedSettlements)) { priority = Priority.First });
+                    var exposeM = AccessTools.DeclaredMethod(wcT, "ExposeData", Type.EmptyTypes);
+                    if (exposeM != null && titheDictField != null && titheSettlementField != null)
+                    {
+                        MpCompat.harmony.Patch(exposeM,
+                            prefix: new HarmonyMethod(typeof(Wave2VfeEmpireVassals), nameof(PreVassalsExposeData)) { priority = Priority.First },
+                            finalizer: new HarmonyMethod(typeof(Wave2VfeEmpireVassals), nameof(FinVassalsExposeData)));
+                    }
+                }
+
                 var doDayM = AccessTools.DeclaredMethod(wcT, "DoDay");
                 if (doDayM != null && titheDictField != null && titheLordField != null && titheDaysField != null
                     && titheSettingField != null && titheTypeField != null && (titheTypeWorkerProp != null || titheTypeWorkerField != null)
@@ -451,13 +470,9 @@ namespace Multiplayer.Compat
                     patched++;
                 }
 
-                // Sync Vassals UI mutations so clicking Vassalize / Deliver / Release persists in real titheInfo on all peers.
-                if (AccessTools.DeclaredMethod(wcT, "ReleaseAllVassalsOf", new[] { typeof(Pawn) }) != null)
-                {
-                    MP.RegisterSyncMethod(wcT, "ReleaseAllVassalsOf");
-                    patched++;
-                }
-
+                // Sync Vassals UI mutations so clicking Vassalize / Deliver persists in real titheInfo on all peers.
+                // ReleaseAllVassalsOf is registered once, by Source_Referenced\VanillaFactionsEmpire.cs (a second
+                // registration here made that one fail with "Method is already registered as a SyncMethod").
                 MP.RegisterSyncMethod(typeof(Wave2VfeEmpireVassals), nameof(SyncVassalize));
                 MP.RegisterSyncMethod(typeof(Wave2VfeEmpireVassals), nameof(SyncSetTitheSetting));
 
@@ -493,7 +508,7 @@ namespace Multiplayer.Compat
                     else Log.Warning(Wave2Helpers.Tag + "VFEEmpire: 0 DoVassal Setting closures found to sync.");
                 }
 
-                Log.Message($"{Wave2Helpers.Tag}VFEEmpire: patched {patched}/5 WorldComponent_Vassals & RoyaltyTabWorker_Vassals sites.");
+                Log.Message($"{Wave2Helpers.Tag}VFEEmpire: patched {patched}/4 WorldComponent_Vassals & RoyaltyTabWorker_Vassals sites.");
             }
             catch (Exception ex)
             {
@@ -691,10 +706,61 @@ namespace Multiplayer.Compat
                 titheSettingField.SetValue(realVassal, Enum.ToObject(titheSettingType, settingInt));
         }
 
+        private static bool PreRemoveDestroyedSettlements()
+            => !(MP.IsInMultiplayer && Scribe.mode == LoadSaveMode.Saving);
+
+        private static void PreVassalsExposeData(object __instance, out object __state)
+        {
+            __state = null;
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Saving || __instance == null || titheDictField == null)
+                return;
+            var orig = titheDictField.GetValue(__instance) as IDictionary;
+            if (orig == null || orig.Count == 0)
+                return;
+
+            // Only allocate a filtered copy if at least one entry is destroyed/invalid.
+            bool hasInvalid = false;
+            foreach (DictionaryEntry de in orig)
+            {
+                var key = de.Key as Settlement;
+                var valSettlement = de.Value == null ? null : titheSettlementField.GetValue(de.Value) as Settlement;
+                if (key == null || key.Destroyed || valSettlement == null || valSettlement.Destroyed)
+                {
+                    hasInvalid = true;
+                    break;
+                }
+            }
+            if (!hasInvalid)
+                return;
+
+            var filtered = Activator.CreateInstance(orig.GetType()) as IDictionary;
+            if (filtered == null)
+                return;
+            foreach (DictionaryEntry de in orig)
+            {
+                var key = de.Key as Settlement;
+                var valSettlement = de.Value == null ? null : titheSettlementField.GetValue(de.Value) as Settlement;
+                if (key != null && !key.Destroyed && valSettlement != null && !valSettlement.Destroyed)
+                    filtered.Add(de.Key, de.Value);
+            }
+            __state = orig;
+            titheDictField.SetValue(__instance, filtered);
+        }
+
+        private static void FinVassalsExposeData(object __instance, object __state)
+        {
+            if (__state != null && __instance != null && titheDictField != null)
+                titheDictField.SetValue(__instance, __state);
+        }
+
         private static bool PreDoDay(object __instance)
         {
             if (!MP.IsInMultiplayer || __instance == null)
                 return true;
+
+            // This prefix replaces DoDay, so the 10 Dec 2026 first step (drop tithe entries of destroyed settlements)
+            // is run here, before the entries are sorted and iterated.
+            removeDestroyedSettlementsMethod?.Invoke(__instance, null);
 
             var dict = titheDictField.GetValue(__instance) as IDictionary;
             if (dict == null || dict.Count == 0)

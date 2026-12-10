@@ -465,18 +465,24 @@ namespace Multiplayer.Compat
             var bsCacheType = AccessTools.TypeByName("BigAndSmall.BSCache");
             var bsComponentType = AccessTools.TypeByName("BigAndSmall.BigAndSmallCache");
             var dictCacheOpen = AccessTools.TypeByName("BigAndSmall.DictCache`2");
-            if (bsCacheType != null && bsComponentType != null && dictCacheOpen != null)
+            if (bsCacheType != null && bsComponentType != null)
             {
-                var dictCacheType = dictCacheOpen.MakeGenericType(typeof(Pawn), bsCacheType);
                 bsCachePawnField = AccessTools.Field(bsCacheType, "pawn");
-                bsScribedCacheProp = AccessTools.Property(bsComponentType, "ScribedCache");
-                bsDictCacheProp = AccessTools.Property(dictCacheType, "Cache");
-                bsJunkCacheField = AccessTools.Field(dictCacheType, "JunkCache");
+                // Legacy layout only. Big and Small of 10 Dec 2026 keeps the cache in an injected pawn field: it has no
+                // DictCache<,> / JunkCache / ScribedCache, so these three stay null there and RemoveBigAndSmall skips them.
+                if (dictCacheOpen != null)
+                {
+                    var dictCacheType = dictCacheOpen.MakeGenericType(typeof(Pawn), bsCacheType);
+                    bsScribedCacheProp = AccessTools.Property(bsComponentType, "ScribedCache");
+                    bsDictCacheProp = AccessTools.Property(dictCacheType, "Cache");
+                    bsJunkCacheField = AccessTools.Field(dictCacheType, "JunkCache");
+                }
                 bsRefreshQueueField = AccessTools.Field(bsComponentType, "refreshQueue");
                 bsCurrentlyQueuedField = AccessTools.Field(bsComponentType, "currentlyQueued");
                 bsSchedulePostField = AccessTools.Field(bsComponentType, "schedulePostUpdate");
                 bsScheduleFullField = AccessTools.Field(bsComponentType, "scheduleFullUpdate");
-                if (bsCachePawnField == null || bsScribedCacheProp == null || bsDictCacheProp == null || bsJunkCacheField == null
+                bool legacyMissing = dictCacheOpen != null && (bsScribedCacheProp == null || bsDictCacheProp == null || bsJunkCacheField == null);
+                if (bsCachePawnField == null || legacyMissing
                     || bsRefreshQueueField == null || bsCurrentlyQueuedField == null || bsSchedulePostField == null || bsScheduleFullField == null)
                 {
                     Log.Error("MPCompat - Nice Bill Tab: a Big and Small member is missing - Big and Small part of FIXES row 159 off");
@@ -518,9 +524,9 @@ namespace Multiplayer.Compat
         private static int RemoveBigAndSmall(HashSet<Pawn> ghostSet)
         {
             int n = 0;
-            n += RemoveFromSet(bsScribedCacheProp.GetValue(null), ghostSet);
-            if (bsDictCacheProp.GetValue(null) is IDictionary cache) n += RemoveKeys(cache, ghostSet);
-            if (bsJunkCacheField.GetValue(null) is IDictionary junk) n += RemoveKeys(junk, ghostSet);
+            n += RemoveFromSet(bsScribedCacheProp?.GetValue(null), ghostSet);
+            if (bsDictCacheProp?.GetValue(null) is IDictionary cache) n += RemoveKeys(cache, ghostSet);
+            if (bsJunkCacheField?.GetValue(null) is IDictionary junk) n += RemoveKeys(junk, ghostSet);
             n += RemoveFromSet(bsCurrentlyQueuedField.GetValue(null), ghostSet);
             foreach (var field in new[] { bsSchedulePostField, bsScheduleFullField })
                 if (field.GetValue(null) is IDictionary byTick)

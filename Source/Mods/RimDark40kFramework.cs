@@ -1,5 +1,9 @@
+using System;
+using System.Collections;
 using System.Reflection;
 using HarmonyLib;
+using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -40,6 +44,9 @@ namespace Multiplayer.Compat
     {
         private const string LogPrefix = "[MPCompat - RimDark 40k Framework] ";
 
+        private static FieldInfo rankSweepIndexF;
+        private static FieldInfo rankSweepPawnsF;
+
         public RimDark40kFramework(ModContentPack mod)
         {
             RimDark40kRng.RunSteps(LogPrefix,
@@ -47,7 +54,50 @@ namespace Multiplayer.Compat
                 ("Holy damage", () => PatchSystemRand("Core40k.DamageWorker_Holy", "Apply", false)),
                 ("Random gene / trait by weight", PatchRandomGeneAndTrait),
                 ("Chance to add each gene (dormant)", () => PatchSystemRand("Core40k.Gene_ChanceToAddEachGene", "SelectGeneToGive", true)),
-                ("Gender distribution (dormant)", () => PatchSystemRand("Core40k.GenderDistributionPatch", "Postfix", true)));
+                ("Gender distribution (dormant)", () => PatchSystemRand("Core40k.GenderDistributionPatch", "Postfix", true)),
+                ("RankEligibilityNotifier multifaction & reset", PatchRankEligibilityNotifier));
+        }
+
+        private static void PatchRankEligibilityNotifier()
+        {
+            var notifierT = AccessTools.TypeByName("Core40k.RankEligibilityNotifier");
+            if (notifierT == null) return;
+            var checkPawnM = AccessTools.DeclaredMethod(notifierT, "CheckPawn", new[] { typeof(Pawn), typeof(bool) });
+            if (checkPawnM != null)
+            {
+                MpCompat.harmony.Patch(checkPawnM,
+                    prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreCheckPawn)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(RimDark40kFramework), nameof(FinCheckPawn)));
+            }
+            rankSweepIndexF = AccessTools.DeclaredField(notifierT, "sweepIndex");
+            rankSweepPawnsF = AccessTools.DeclaredField(notifierT, "sweepPawns");
+            Track2SMF.RegisterReset(() =>
+            {
+                try
+                {
+                    rankSweepIndexF?.SetValue(null, 0);
+                    (rankSweepPawnsF?.GetValue(null) as IList)?.Clear();
+                }
+                catch { }
+            });
+            Log.Message(LogPrefix + "RankEligibilityNotifier: CheckPawn faction context + /joinpoint cursor reset active.");
+        }
+
+        private static void PreCheckPawn(Pawn pawn, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || pawn?.Faction == null || !pawn.Faction.IsPlayer)
+                return;
+            if (FullCust3.IsSpectator(pawn.Faction))
+                return;
+            FullCust3.Push(null, pawn.Faction);
+            __state = true;
+        }
+
+        private static void FinCheckPawn(bool __state)
+        {
+            if (__state)
+                FullCust3.Pop(null);
         }
 
         private static void PatchSystemRand(string typeName, string methodName, bool pushPop)
