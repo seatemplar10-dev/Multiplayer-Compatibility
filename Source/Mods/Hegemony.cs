@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Threading;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
@@ -45,7 +46,43 @@ namespace Multiplayer.Compat
         private static WeakReference cachedUpdateWorld = new WeakReference(null);
         private static List<WorldComponent> cachedUpdateList;
         private static int cachedUpdateCompCount = -1;
+        private static int cachedUpdateListVersion = -1;
         private static WorldComponent[] cachedUpdateComps;
+        private static Func<List<WorldComponent>, int> getListVersion;
+        private static readonly List<Action> clearCurrentSlots = new();
+
+        private static readonly string[] PureCurrentComponents =
+        {
+            "FactionTerritories2.Appearance",
+            "FactionTerritories2.CapitalComponent",
+            "FactionTerritories2.Component",
+            "FactionTerritories2.ExpansionComponent",
+            "FactionTerritories2.FactionFealty",
+            "FactionTerritories2.GrandEducation",
+            "FactionTerritories2.GrandWorks",
+            "FactionTerritories2.HegemonyIntegrationState",
+            "FactionTerritories2.LandmarkHoldings",
+            "FactionTerritories2.Market",
+            "FactionTerritories2.MerchantStockLedger",
+            "FactionTerritories2.Operations",
+            "FactionTerritories2.OutpostLinks",
+            "FactionTerritories2.PlayerDomain",
+            "FactionTerritories2.PopulationIntakes",
+            "FactionTerritories2.SettlementAutomation",
+            "FactionTerritories2.SettlementRetaliation",
+            "FactionTerritories2.SettlementTutorial",
+            "FactionTerritories2.SlaveRebellions",
+            "FactionTerritories2.Stewardship",
+            "FactionTerritories2.SupplyNetwork",
+            "FactionTerritories2.TerritorialTaxes",
+            "FactionTerritories2.TroopGearTags",
+            "FactionTerritories2.Wd2ConversionPopulation",
+        };
+
+        private static readonly string[] GameGatedCurrentComponents =
+        {
+            "FactionTerritories2.TechnologyUplifts",
+        };
         private static Func<object, Queue<IEnumerator<bool>>> wqGetJobs;
         private static Func<object, Queue<IEnumerator<bool>>> wqGetPriorityJobs;
         private static Func<object, bool> wqGetProcessing;
@@ -176,6 +213,10 @@ namespace Multiplayer.Compat
             var clearAll = AccessTools.DeclaredMethod(typeof(Verse.Profile.MemoryUtility), nameof(Verse.Profile.MemoryUtility.ClearAllMapsAndWorld));
             if (clearAll != null)
                 MpCompat.harmony.Patch(clearAll, postfix: new HarmonyMethod(self, nameof(ClearCachedWorldComps)));
+
+            getListVersion = MakeListVersionGetter();
+            if (getListVersion != null)
+                InstallCurrentCaches();
         }
 
         private static void ClearCachedWorldComps()
@@ -183,8 +224,271 @@ namespace Multiplayer.Compat
             cachedUpdateWorld = new WeakReference(null);
             cachedUpdateList = null;
             cachedUpdateCompCount = -1;
+            cachedUpdateListVersion = -1;
             cachedUpdateComps = null;
+            for (int i = 0; i < clearCurrentSlots.Count; i++)
+                clearCurrentSlots[i]();
         }
+
+        #region Lock-free WorldServices.Get<T> Current cache (FIELD1v)
+
+        private sealed class CachedWorldComp<T>(World world, List<WorldComponent> components, int version, T value) where T : WorldComponent
+        {
+            internal readonly World World = world;
+            internal readonly List<WorldComponent> Components = components;
+            internal readonly int Version = version;
+            internal readonly T Value = value;
+        }
+
+        private static class CurrentSlot<T> where T : WorldComponent
+        {
+            internal static CachedWorldComp<T> Cached;
+        }
+
+        private static void ClearCurrentSlot<T>() where T : WorldComponent
+            => Volatile.Write(ref CurrentSlot<T>.Cached, null);
+
+        private static Func<List<WorldComponent>, int> MakeListVersionGetter()
+        {
+            var field = typeof(List<WorldComponent>).GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (field == null || field.FieldType != typeof(int))
+                return null;
+            try
+            {
+                var dm = new DynamicMethod(
+                    "FastGet_WorldCompList_version",
+                    typeof(int),
+                    new[] { typeof(List<WorldComponent>) },
+                    typeof(Hegemony),
+                    skipVisibility: true);
+                var il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ret);
+                return (Func<List<WorldComponent>, int>)dm.CreateDelegate(typeof(Func<List<WorldComponent>, int>));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void InstallCurrentCaches()
+        {
+            var prePureOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(PreCurrent));
+            var preGameOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(PreCurrentRequireGame));
+            var clearOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(ClearCurrentSlot));
+            if (prePureOpen == null || preGameOpen == null || clearOpen == null)
+                return;
+
+            clearCurrentSlots.Clear();
+            int patched = 0;
+            int total = PureCurrentComponents.Length + GameGatedCurrentComponents.Length;
+
+            foreach (var typeName in PureCurrentComponents)
+            {
+                if (TryInstallCurrentCache(typeName, requireGame: false, prePureOpen, clearOpen))
+                    patched++;
+            }
+            foreach (var typeName in GameGatedCurrentComponents)
+            {
+                if (TryInstallCurrentCache(typeName, requireGame: true, preGameOpen, clearOpen))
+                    patched++;
+            }
+
+            Log.Message($"[MP Compat] Hegemony: lock-free Current cache active on {patched}/{total} WorldComponents (FIELD1v).");
+        }
+
+        private static bool TryInstallCurrentCache(string typeName, bool requireGame, MethodInfo prefixOpen, MethodInfo clearOpen)
+        {
+            var type = AccessTools.TypeByName(typeName);
+            if (type == null || type.IsAbstract || type.ContainsGenericParameters || !typeof(WorldComponent).IsAssignableFrom(type))
+            {
+                Log.Warning($"[MP Compat] Hegemony: lock-free Current cache skipped for {typeName} (type not found or not concrete WorldComponent).");
+                return false;
+            }
+
+            var getter = AccessTools.DeclaredPropertyGetter(type, "Current");
+            if (getter == null || !getter.IsStatic || getter.GetParameters().Length != 0 || getter.ReturnType != type)
+            {
+                Log.Warning($"[MP Compat] Hegemony: lock-free Current cache skipped for {typeName} (unexpected Current getter signature).");
+                return false;
+            }
+
+            if (!IsPureWorldServicesCurrentGetter(getter, type, requireGame))
+            {
+                Log.Warning($"[MP Compat] Hegemony: lock-free Current cache skipped for {typeName} (IL did not match pure WorldServices.Get<T> shape).");
+                return false;
+            }
+
+            try
+            {
+                var prefix = new HarmonyMethod(prefixOpen.MakeGenericMethod(type)) { priority = Priority.First };
+                MpCompat.harmony.Patch(getter, prefix: prefix);
+                clearCurrentSlots.Add((Action)Delegate.CreateDelegate(typeof(Action), clearOpen.MakeGenericMethod(type)));
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MP Compat] Hegemony: lock-free Current cache skipped for {typeName}: {e.Message}");
+                return false;
+            }
+        }
+
+        private static bool IsPureWorldServicesCurrentGetter(MethodInfo getter, Type targetType, bool requireGame)
+        {
+            try
+            {
+                var body = getter.GetMethodBody();
+                if (body == null || body.ExceptionHandlingClauses.Count > 0)
+                    return false;
+
+                var instrs = PatchProcessor.GetCurrentInstructions(getter);
+                if (instrs == null || instrs.Count == 0 || instrs.Count > 24)
+                    return false;
+
+                int worldServicesGetCount = 0;
+                int findWorldCount = 0;
+                int currentGameCount = 0;
+                bool sawBrFalseAfterGame = false;
+                bool lastCallWasFindWorld = false;
+
+                for (int i = 0; i < instrs.Count; i++)
+                {
+                    var op = instrs[i].opcode;
+                    if (op == OpCodes.Call)
+                    {
+                        if (instrs[i].operand is not MethodInfo mi)
+                            return false;
+
+                        // Nothing may be called after WorldServices.Get<T>(Find.World).
+                        if (worldServicesGetCount > 0)
+                            return false;
+
+                        if (mi.IsGenericMethod
+                            && mi.Name == "Get"
+                            && mi.DeclaringType?.FullName == "JaegerUtilityFramework.WorldServices")
+                        {
+                            var args = mi.GetGenericArguments();
+                            if (args.Length == 1 && args[0] == targetType && lastCallWasFindWorld)
+                            {
+                                worldServicesGetCount++;
+                                lastCallWasFindWorld = false;
+                                continue;
+                            }
+                            return false;
+                        }
+
+                        if (mi.DeclaringType == typeof(Find) && mi.Name == "get_World")
+                        {
+                            if (requireGame && (currentGameCount != 1 || !sawBrFalseAfterGame))
+                                return false;
+                            findWorldCount++;
+                            if (findWorldCount > 2)
+                                return false;
+                            lastCallWasFindWorld = true;
+                            continue;
+                        }
+
+                        if (requireGame && mi.DeclaringType == typeof(Current) && mi.Name == "get_Game")
+                        {
+                            if (findWorldCount > 0 || currentGameCount > 0)
+                                return false;
+                            currentGameCount++;
+                            lastCallWasFindWorld = false;
+                            continue;
+                        }
+
+                        return false;
+                    }
+
+                    if (op == OpCodes.Brfalse || op == OpCodes.Brfalse_S)
+                    {
+                        if (requireGame && currentGameCount == 1 && findWorldCount == 0)
+                            sawBrFalseAfterGame = true;
+                        continue;
+                    }
+
+                    if (op == OpCodes.Ldnull || op == OpCodes.Dup || op == OpCodes.Pop
+                        || op == OpCodes.Ret || op == OpCodes.Nop
+                        || op == OpCodes.Br || op == OpCodes.Br_S
+                        || op == OpCodes.Brtrue || op == OpCodes.Brtrue_S
+                        || op == OpCodes.Ceq
+                        || op == OpCodes.Ldloc || op == OpCodes.Ldloc_S
+                        || op == OpCodes.Ldloc_0 || op == OpCodes.Ldloc_1
+                        || op == OpCodes.Ldloc_2 || op == OpCodes.Ldloc_3
+                        || op == OpCodes.Stloc || op == OpCodes.Stloc_S
+                        || op == OpCodes.Stloc_0 || op == OpCodes.Stloc_1
+                        || op == OpCodes.Stloc_2 || op == OpCodes.Stloc_3)
+                        continue;
+
+                    return false;
+                }
+
+                return worldServicesGetCount == 1
+                    && findWorldCount >= 1
+                    && (!requireGame || (currentGameCount == 1 && sawBrFalseAfterGame));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool PreCurrent<T>(ref T __result) where T : WorldComponent
+        {
+            var world = Find.World;
+            if (world == null)
+            {
+                __result = null;
+                return false;
+            }
+
+            if (!UnityData.IsInMainThread)
+                return true;
+
+            var comps = world.components;
+            if (comps == null)
+                return true;
+
+            var slot = Volatile.Read(ref CurrentSlot<T>.Cached);
+            int ver = getListVersion(comps);
+            if (slot != null && ReferenceEquals(slot.World, world) && ReferenceEquals(slot.Components, comps) && slot.Version == ver)
+            {
+                __result = slot.Value;
+                return false;
+            }
+
+            T found = null;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is T hit)
+                {
+                    found = hit;
+                    break;
+                }
+            }
+
+            if (found == null || getListVersion(comps) != ver)
+                return true;
+
+            Volatile.Write(ref CurrentSlot<T>.Cached, new CachedWorldComp<T>(world, comps, ver, found));
+            __result = found;
+            return false;
+        }
+
+        private static bool PreCurrentRequireGame<T>(ref T __result) where T : WorldComponent
+        {
+            if (Current.Game == null)
+            {
+                __result = null;
+                return false;
+            }
+
+            return PreCurrent(ref __result);
+        }
+
+        #endregion
 
         #region F1 work queues
 
@@ -202,7 +506,8 @@ namespace Multiplayer.Compat
             if (comps == null)
                 return;
 
-            if (!ReferenceEquals(cachedUpdateWorld.Target, world) || !ReferenceEquals(cachedUpdateList, comps) || cachedUpdateCompCount != comps.Count || cachedUpdateComps == null)
+            int listVer = getListVersion != null ? getListVersion(comps) : -1;
+            if (!ReferenceEquals(cachedUpdateWorld.Target, world) || !ReferenceEquals(cachedUpdateList, comps) || cachedUpdateCompCount != comps.Count || cachedUpdateListVersion != listVer || cachedUpdateComps == null)
             {
                 var resolved = new WorldComponent[updateTypes.Length];
                 for (int t = 0; t < updateTypes.Length; t++)
@@ -221,6 +526,7 @@ namespace Multiplayer.Compat
                 cachedUpdateWorld = new WeakReference(world);
                 cachedUpdateList = comps;
                 cachedUpdateCompCount = comps.Count;
+                cachedUpdateListVersion = listVer;
                 cachedUpdateComps = resolved;
             }
 
