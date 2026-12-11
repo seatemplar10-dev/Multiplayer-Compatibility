@@ -28,6 +28,13 @@ namespace Multiplayer.Compat
         private static Type finishPatchType, vpePatchType;
 
         private static FieldInfo fPapers, fProjects, fIgnored;
+        private static Func<object, HashSet<Book>> gPapers;
+        private static Action<object, HashSet<Book>> sPapers;
+        private static Func<object, HashSet<ResearchProjectDef>> gIgnored;
+        private static Action<object, HashSet<ResearchProjectDef>> sIgnored;
+        private static Action<object> callUpdateProjects;
+        private static Game cachedModCompGame;
+        private static GameComponent cachedModComp;
         private static FieldInfo fCompProjects;
         private static FieldInfo fModSettings, fInGameInitNewGame, fResearchPaperDef;
         private static FieldInfo fSpawnMissing, fLetterLost, fMessageLost, fMinTech, fRetainPct, fExcluded;
@@ -74,6 +81,10 @@ namespace Multiplayer.Compat
             fPapers = AccessTools.Field(gcType, "papers");
             fProjects = AccessTools.Field(gcType, "projects");
             fIgnored = AccessTools.Field(gcType, "ignored");
+            gPapers = FastField.MakeGetter<HashSet<Book>>(fPapers);
+            sPapers = FastField.MakeSetter<HashSet<Book>>(fPapers);
+            gIgnored = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fIgnored);
+            sIgnored = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fIgnored);
             fCompProjects = AccessTools.Field(compType, "projects");
             fModSettings = AccessTools.Field(modType, "settings");
             fInGameInitNewGame = utilType == null ? null : AccessTools.Field(utilType, "InGameInitNewGame");
@@ -87,6 +98,7 @@ namespace Multiplayer.Compat
             fExcluded = AccessTools.Field(settingsType, "excludedResearches");
 
             mUpdateProjects = AccessTools.DeclaredMethod(gcType, "UpdateProjects");
+            callUpdateProjects = FastField.MakeInstanceVoid0(mUpdateProjects);
             mUpdateResearchProgress = AccessTools.DeclaredMethod(gcType, "UpdateResearchProgress");
             mIgnoreProject = AccessTools.DeclaredMethod(gcType, "IgnoreProject");
             mCreatePaper = AccessTools.DeclaredMethod(gcType, "CreatePaper");
@@ -215,7 +227,15 @@ namespace Multiplayer.Compat
         internal static bool IsRealPlayer(Faction f)
             => f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f, TribalsEraStore.Spectator());
 
-        private static GameComponent GetModComp() => Current.Game?.GetComponent(gcType);
+        private static GameComponent GetModComp()
+        {
+            var g = Current.Game;
+            if (g == null) return null;
+            if (ReferenceEquals(g, cachedModCompGame) && cachedModComp != null)
+                return cachedModComp;
+            cachedModCompGame = g;
+            return cachedModComp = g.GetComponent(gcType);
+        }
 
         internal static ThingDef GetPaperDef() => fResearchPaperDef?.GetValue(null) as ThingDef;
 
@@ -956,18 +976,50 @@ namespace Multiplayer.Compat
             if (rec == null || !Active) return;
             var comp = GetModComp();
             if (comp == null) return;
+
             rec.papers.Clear();
-            if (fPapers.GetValue(comp) is HashSet<Book> ps)
+            var ps = gPapers != null ? gPapers(comp) : fPapers.GetValue(comp) as HashSet<Book>;
+            if (ps != null)
             {
-                foreach (var b in ps.Where(x => x != null && !x.Destroyed).OrderBy(x => x.thingIDNumber))
-                    rec.papers.Add(b);
+                foreach (var b in ps)
+                {
+                    if (b != null && !b.Destroyed)
+                        rec.papers.Add(b);
+                }
             }
+
             rec.ignored.Clear();
-            if (fIgnored.GetValue(comp) is HashSet<ResearchProjectDef> ig)
+            var ig = gIgnored != null ? gIgnored(comp) : fIgnored.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (ig != null)
             {
-                foreach (var d in ig.Where(x => x != null).OrderBy(x => x.defName, StringComparer.Ordinal))
-                    rec.ignored.Add(d);
+                foreach (var d in ig)
+                {
+                    if (d != null)
+                        rec.ignored.Add(d);
+                }
             }
+            SortRecordDeterministic(rec);
+        }
+
+        internal static bool IsLiveCompEmpty()
+        {
+            if (!Active) return true;
+            var comp = GetModComp();
+            if (comp == null) return true;
+            var ps = gPapers != null ? gPapers(comp) : fPapers.GetValue(comp) as HashSet<Book>;
+            if (ps != null && ps.Count > 0) return false;
+            var ig = gIgnored != null ? gIgnored(comp) : fIgnored.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (ig != null && ig.Count > 0) return false;
+            return true;
+        }
+
+        internal static void SortRecordDeterministic(RpFactionRecord rec)
+        {
+            if (rec == null) return;
+            if (rec.papers != null && rec.papers.Count > 1)
+                rec.papers.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+            if (rec.ignored != null && rec.ignored.Count > 1)
+                rec.ignored.Sort((a, b) => string.CompareOrdinal(a.defName, b.defName));
         }
 
         internal static void LoadLiveComp(RpFactionRecord rec)
@@ -976,8 +1028,12 @@ namespace Multiplayer.Compat
             var comp = GetModComp();
             if (comp == null) return;
 
-            var ps = fPapers.GetValue(comp) as HashSet<Book>;
-            if (ps == null) { ps = new HashSet<Book>(); fPapers.SetValue(comp, ps); }
+            var ps = gPapers != null ? gPapers(comp) : fPapers.GetValue(comp) as HashSet<Book>;
+            if (ps == null)
+            {
+                ps = new HashSet<Book>();
+                if (sPapers != null) sPapers(comp, ps); else fPapers.SetValue(comp, ps);
+            }
             ps.Clear();
             if (rec?.papers != null)
             {
@@ -985,8 +1041,12 @@ namespace Multiplayer.Compat
                     if (rec.papers[i] != null && !rec.papers[i].Destroyed) ps.Add(rec.papers[i]);
             }
 
-            var ig = fIgnored.GetValue(comp) as HashSet<ResearchProjectDef>;
-            if (ig == null) { ig = new HashSet<ResearchProjectDef>(); fIgnored.SetValue(comp, ig); }
+            var ig = gIgnored != null ? gIgnored(comp) : fIgnored.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (ig == null)
+            {
+                ig = new HashSet<ResearchProjectDef>();
+                if (sIgnored != null) sIgnored(comp, ig); else fIgnored.SetValue(comp, ig);
+            }
             ig.Clear();
             if (rec?.ignored != null)
             {
@@ -994,7 +1054,8 @@ namespace Multiplayer.Compat
                     if (rec.ignored[i] != null) ig.Add(rec.ignored[i]);
             }
 
-            mUpdateProjects?.Invoke(comp, null);
+            if (callUpdateProjects != null) callUpdateProjects(comp);
+            else mUpdateProjects?.Invoke(comp, null);
         }
 
         internal static bool InSwap
@@ -1007,6 +1068,8 @@ namespace Multiplayer.Compat
         {
             inRpSwap = false;
             inCreatePaper = false;
+            cachedModCompGame = null;
+            cachedModComp = null;
             RestoreLocalSettings();
             GameComponent_ResearchPapersMp.Instance = null;
         }
@@ -1037,6 +1100,7 @@ namespace Multiplayer.Compat
 
         private SortedDictionary<int, RpFactionRecord> records = new SortedDictionary<int, RpFactionRecord>();
         private int activeFactionId = -1;
+        private bool liveClearedForNonPlayer;
 
         public bool settingsCaptured;
         private bool spawnMissingPapers = true;
@@ -1139,20 +1203,34 @@ namespace Multiplayer.Compat
         {
             if (!ResearchPapersCompat.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (ResearchPapersCompat.InSwap) return;
+
+            bool targetIsReal = ResearchPapersCompat.IsRealPlayer(newFaction);
+            if (targetIsReal)
+            {
+                if (activeFactionId == newFaction.loadID)
+                    return;
+            }
+            else if (activeFactionId == -1 && liveClearedForNonPlayer && ResearchPapersCompat.IsLiveCompEmpty())
+            {
+                return;
+            }
+
             ResearchPapersCompat.InSwap = true;
             try
             {
                 if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator()))
                     ResearchPapersCompat.SnapshotLiveComp(GetOrCreate(activeFactionId));
 
-                if (!ResearchPapersCompat.IsRealPlayer(newFaction))
+                if (!targetIsReal)
                 {
                     activeFactionId = -1;
+                    liveClearedForNonPlayer = true;
                     ResearchPapersCompat.LoadLiveComp(null);
                     return;
                 }
 
                 activeFactionId = newFaction.loadID;
+                liveClearedForNonPlayer = false;
                 ResearchPapersCompat.LoadLiveComp(GetOrCreate(activeFactionId));
             }
             finally
@@ -1170,9 +1248,9 @@ namespace Multiplayer.Compat
                 activeFactionId = -1;
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; EnsureSettingsSynced(); activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void LoadedGame() { base.LoadedGame(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; EnsureSettingsSynced(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void LoadedGame() { base.LoadedGame(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
 
         public override void ExposeData()
         {
@@ -1205,6 +1283,7 @@ namespace Multiplayer.Compat
                 foreach (var kv in records)
                 {
                     if (TribalsEraStore.IsSpectatorId(kv.Key, spec)) continue;
+                    ResearchPapersCompat.SortRecordDeterministic(kv.Value);
                     ids.Add(kv.Key);
                     vals.Add(kv.Value);
                 }
@@ -1230,6 +1309,7 @@ namespace Multiplayer.Compat
             {
                 records ??= new SortedDictionary<int, RpFactionRecord>();
                 activeFactionId = -1;
+                liveClearedForNonPlayer = false;
                 StripSpectator();
             }
         }

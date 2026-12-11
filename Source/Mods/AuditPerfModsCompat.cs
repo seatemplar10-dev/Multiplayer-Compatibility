@@ -1,12 +1,16 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
 using Verse;
 using Verse.AI;
+using Verse.Profile;
 
 namespace Multiplayer.Compat
 {
@@ -272,10 +276,21 @@ namespace Multiplayer.Compat
 
     // 3. Performance Optimizer (Taranchuk.PerformanceOptimizer) — Waylith 1.7 hardening
     // Prevent FasterGetCompReplacement from scanning/transpiling Waylith, RLO, MPCompat,
-    // or Sea's custom DLLs at startup.
+    // or Sea's custom DLLs at startup, and install a thread-safe static-def cache on
+    // StatWorker_MarketValue.CalculableRecipe when PO's own option is disabled.
     [MpCompatFor("Taranchuk.PerformanceOptimizer")]
     public class AuditPerformanceOptimizer17
     {
+        private readonly struct CachedRecipe
+        {
+            public readonly RecipeDef Value;
+            public CachedRecipe(RecipeDef value) { Value = value; }
+        }
+
+        private static readonly ConcurrentDictionary<BuildableDef, CachedRecipe> calculableRecipeCache =
+            new ConcurrentDictionary<BuildableDef, CachedRecipe>();
+        private static bool calculableCacheInstalled;
+
         public AuditPerformanceOptimizer17(ModContentPack mod)
         {
             try
@@ -300,11 +315,175 @@ namespace Multiplayer.Compat
                         skipSet.Add(s);
                     Log.Message($"[MPCompat - PerfMods] PerformanceOptimizer: added {extra.Length} Waylith/MP assemblies to FasterGetCompReplacement skip list");
                 }
+
+                // Install after startup (after RLO unpatches CalculableRecipe and PO applies settings).
+                LongEventHandler.ExecuteWhenFinished(InstallCalculableRecipeCache);
             }
             catch (Exception e)
             {
                 Log.Warning($"[MPCompat - PerfMods] PerformanceOptimizer 1.7 guard failed: {e.GetType().Name}: {e.Message}");
             }
+        }
+
+        private static void InstallCalculableRecipeCache()
+        {
+            if (calculableCacheInstalled)
+                return;
+            calculableCacheInstalled = true;
+
+            try
+            {
+                var target = AccessTools.DeclaredMethod(typeof(StatWorker_MarketValue), nameof(StatWorker_MarketValue.CalculableRecipe), new[] { typeof(BuildableDef) });
+                if (target == null)
+                    return;
+
+                // If PerformanceOptimizer's own CalculableRecipe optimization is already patched & active, skip.
+                var poType = AccessTools.TypeByName("PerformanceOptimizer.Optimization_StatWorker_MarketValue_CalculableRecipe");
+                var info = Harmony.GetPatchInfo(target);
+                if (poType != null && info?.Prefixes != null && info.Prefixes.Any(p => p.PatchMethod?.DeclaringType == poType))
+                {
+                    Log.Message("[MPCompat - PerfMods] StatWorker_MarketValue.CalculableRecipe already cached by PerformanceOptimizer; skipping fallback cache.");
+                    return;
+                }
+
+                MpCompat.harmony.Patch(
+                    target,
+                    prefix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(PreCalculableRecipe)) { priority = Priority.First },
+                    postfix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(PostCalculableRecipe)) { priority = Priority.Last });
+
+                var clearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+                if (clearAll != null)
+                {
+                    MpCompat.harmony.Patch(clearAll, postfix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(ClearCalculableRecipeCache)));
+                }
+
+                Log.Message("[MPCompat - PerfMods] StatWorker_MarketValue.CalculableRecipe static-def cache active (FIELD1u).");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - PerfMods] CalculableRecipe cache install failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        private static bool PreCalculableRecipe(BuildableDef def, out bool __state, ref RecipeDef __result)
+        {
+            if (def == null)
+            {
+                __state = false;
+                return true;
+            }
+            if (calculableRecipeCache.TryGetValue(def, out var cached))
+            {
+                __result = cached.Value;
+                __state = false;
+                return false;
+            }
+            __state = true;
+            return true;
+        }
+
+        private static void PostCalculableRecipe(BuildableDef def, bool __state, RecipeDef __result)
+        {
+            if (__state && def != null)
+                calculableRecipeCache[def] = new CachedRecipe(__result);
+        }
+
+        private static void ClearCalculableRecipeCache()
+        {
+            calculableRecipeCache.Clear();
+        }
+    }
+
+    // 4. Codex Ordinis - Core (codexordinis.core) — FIELD1u perf guard for Codex 2.1.7 Ranks.WallSettle().
+    // In MP multifaction, Ranks.WallSettle() iterates AllFactionsListForReading where x.IsPlayer, which includes
+    // MP's hidden Spectator faction. Because Spectator has no StandingRecord and mayReadLive is false in MP,
+    // BandEra(Spectator) returns 0 -> unreadFactions >= 1 -> WallRules.SettleDone returns false ->
+    // wallSettled stays 0 forever and WallSettle() re-runs WallMove() + PawnsFinder on EVERY single game tick.
+    // Fix: exclude MP's Spectator faction from WallSettle's faction list so wallSettled settles to 1 once
+    // all real player factions are read, and throttle retries while unsettled to deterministic TicksGame % 250 == 0.
+    [MpCompatFor("codexordinis.core")]
+    public class AuditAresCodexPerf
+    {
+        private static readonly MethodInfo AllFactionsGetter =
+            AccessTools.PropertyGetter(typeof(FactionManager), nameof(FactionManager.AllFactionsListForReading));
+        private static int replacedReads;
+
+        public AuditAresCodexPerf(ModContentPack mod)
+        {
+            try
+            {
+                var ranksType = AccessTools.TypeByName("Ares.Ranks");
+                var wallSettle = ranksType == null ? null : AccessTools.DeclaredMethod(ranksType, "WallSettle", Type.EmptyTypes);
+                if (wallSettle == null)
+                    return;
+
+                replacedReads = 0;
+                var transpiler = new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(TranspileWallSettle));
+                MpCompat.harmony.Patch(wallSettle, transpiler: transpiler);
+
+                if (replacedReads == 0)
+                {
+                    MpCompat.harmony.Unpatch(wallSettle, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
+                    Log.Warning("[MPCompat - PerfMods] AresCodex Ranks.WallSettle shape changed (0 AllFactionsListForReading reads); skipping FIELD1u WallSettle guard for forward-compat.");
+                    return;
+                }
+
+                MpCompat.harmony.Patch(
+                    wallSettle,
+                    prefix: new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(PreWallSettle)) { priority = Priority.First });
+
+                Log.Message($"[MPCompat - PerfMods] AresCodex Ranks.WallSettle guard active (spectator filter reads={replacedReads}, unsettled retry every 250 ticks).");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - PerfMods] AresCodex WallSettle guard failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        private static bool PreWallSettle(ref bool __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            var tm = Find.TickManager;
+            if (tm != null && tm.TicksGame % 250 != 0)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileWallSettle(IEnumerable<CodeInstruction> instructions)
+        {
+            var helper = AccessTools.Method(typeof(AuditAresCodexPerf), nameof(NonSpectatorFactions));
+            foreach (var ci in instructions)
+            {
+                if (AllFactionsGetter != null && ci.Calls(AllFactionsGetter))
+                {
+                    replacedReads++;
+                    yield return new CodeInstruction(OpCodes.Call, helper).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        private static List<Faction> NonSpectatorFactions(FactionManager mgr)
+        {
+            var all = mgr?.AllFactionsListForReading;
+            if (all == null || !MP.IsInMultiplayer)
+                return all;
+
+            var spec = TribalsEraStore.Spectator();
+            var filtered = new List<Faction>(all.Count);
+            for (int i = 0; i < all.Count; i++)
+            {
+                var f = all[i];
+                if (f != null && !TribalsEraStore.IsSpectator(f, spec))
+                    filtered.Add(f);
+            }
+            return filtered;
         }
     }
 }

@@ -42,6 +42,16 @@ namespace Multiplayer.Compat
         private static Type[] updateTypes;
         private static bool runningFromTick;
         private static FastInvokeHandler workQueueProcess;
+        private static WeakReference cachedUpdateWorld = new WeakReference(null);
+        private static List<WorldComponent> cachedUpdateList;
+        private static int cachedUpdateCompCount = -1;
+        private static WorldComponent[] cachedUpdateComps;
+        private static Func<object, Queue<IEnumerator<bool>>> wqGetJobs;
+        private static Func<object, Queue<IEnumerator<bool>>> wqGetPriorityJobs;
+        private static Func<object, bool> wqGetProcessing;
+        private static Action<object, bool> wqSetProcessing;
+        private static Func<Delegate> wqGetDiagnosticSample;
+        private static bool fastWorkQueueReady;
 
         private const int TerritoryRefreshTicks = 300;
         private static AccessTools.FieldRef<object, float> solverNextCheck;
@@ -69,7 +79,17 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod("FactionTerritories2.Component:WorldComponentTick"),
                 postfix: new HarmonyMethod(typeof(Hegemony), nameof(RunUpdatesFromTick)));
 
-            workQueueProcess = MethodInvoker.GetHandler(AccessTools.DeclaredMethod("JaegerUtilityFramework.WorkQueue:Process", new[] { typeof(int), typeof(double) }));
+            var wqType = AccessTools.TypeByName("JaegerUtilityFramework.WorkQueue");
+            workQueueProcess = MethodInvoker.GetHandler(AccessTools.DeclaredMethod(wqType, "Process", new[] { typeof(int), typeof(double) }));
+            if (wqType != null)
+            {
+                wqGetJobs = FastField.MakeGetter<Queue<IEnumerator<bool>>>(AccessTools.DeclaredField(wqType, "jobs"));
+                wqGetPriorityJobs = FastField.MakeGetter<Queue<IEnumerator<bool>>>(AccessTools.DeclaredField(wqType, "priorityJobs"));
+                wqGetProcessing = FastField.MakeGetter<bool>(AccessTools.DeclaredField(wqType, "processing"));
+                wqSetProcessing = FastField.MakeSetter<bool>(AccessTools.DeclaredField(wqType, "processing"));
+                wqGetDiagnosticSample = FastField.MakeStaticGetter<Delegate>(AccessTools.DeclaredField(wqType, "DiagnosticSample"));
+                fastWorkQueueReady = wqGetJobs != null && wqGetPriorityJobs != null && wqGetProcessing != null && wqSetProcessing != null && wqGetDiagnosticSample != null;
+            }
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod("FactionTerritories2.WorldWorkBudget:Process"),
                 prefix: new HarmonyMethod(typeof(Hegemony), nameof(FixedStepBudget)));
 
@@ -152,6 +172,18 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(self, nameof(PreRetaliationAttacked)));
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod("FactionTerritories2.TerritoryEncounters:Owner"), // [9e]
                 prefix: new HarmonyMethod(self, nameof(PreEncounterOwner)));
+
+            var clearAll = AccessTools.DeclaredMethod(typeof(Verse.Profile.MemoryUtility), nameof(Verse.Profile.MemoryUtility.ClearAllMapsAndWorld));
+            if (clearAll != null)
+                MpCompat.harmony.Patch(clearAll, postfix: new HarmonyMethod(self, nameof(ClearCachedWorldComps)));
+        }
+
+        private static void ClearCachedWorldComps()
+        {
+            cachedUpdateWorld = new WeakReference(null);
+            cachedUpdateList = null;
+            cachedUpdateCompCount = -1;
+            cachedUpdateComps = null;
         }
 
         #region F1 work queues
@@ -166,11 +198,37 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || world == null)
                 return;
 
+            var comps = world.components;
+            if (comps == null)
+                return;
+
+            if (!ReferenceEquals(cachedUpdateWorld.Target, world) || !ReferenceEquals(cachedUpdateList, comps) || cachedUpdateCompCount != comps.Count || cachedUpdateComps == null)
+            {
+                var resolved = new WorldComponent[updateTypes.Length];
+                for (int t = 0; t < updateTypes.Length; t++)
+                {
+                    var targetType = updateTypes[t];
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (c != null && c.GetType() == targetType)
+                        {
+                            resolved[t] = c;
+                            break;
+                        }
+                    }
+                }
+                cachedUpdateWorld = new WeakReference(world);
+                cachedUpdateList = comps;
+                cachedUpdateCompCount = comps.Count;
+                cachedUpdateComps = resolved;
+            }
+
             runningFromTick = true;
             try
             {
-                foreach (var type in updateTypes)
-                    world.components.Find(c => c.GetType() == type)?.WorldComponentUpdate();
+                for (int i = 0; i < cachedUpdateComps.Length; i++)
+                    cachedUpdateComps[i]?.WorldComponentUpdate();
             }
             finally
             {
@@ -178,13 +236,63 @@ namespace Multiplayer.Compat
             }
         }
 
-        // WorldWorkBudget.Process(WorkQueue queue, int steps, double milliseconds) -> queue.Process(steps, no time limit)
+        // WorldWorkBudget.Process(WorkQueue queue, int steps, double milliseconds) -> exact step-only drain without Stopwatch.GetTimestamp per step.
         private static bool FixedStepBudget(object[] __args, ref int __result)
         {
             if (!MP.IsInMultiplayer)
                 return true;
 
-            __result = (int)workQueueProcess(__args[0], Math.Max(1, (int)__args[1]), 1e9);
+            var queueObj = __args[0];
+            int maxSteps = Math.Max(1, (int)__args[1]);
+            if (!fastWorkQueueReady || queueObj == null || wqGetDiagnosticSample() != null)
+            {
+                __result = (int)workQueueProcess(queueObj, maxSteps, 1e9);
+                return false;
+            }
+
+            var priority = wqGetPriorityJobs(queueObj);
+            var normal = wqGetJobs(queueObj);
+            if (wqGetProcessing(queueObj))
+                throw new InvalidOperationException("Recursive processing is not supported.");
+
+            wqSetProcessing(queueObj, true);
+            int num = 0;
+            try
+            {
+                while ((priority.Count > 0 || normal.Count > 0) && num < maxSteps)
+                {
+                    var activeQueue = priority.Count > 0 ? priority : normal;
+                    var enumerator = activeQueue.Dequeue();
+                    bool keepRunning;
+                    try
+                    {
+                        keepRunning = enumerator.MoveNext();
+                    }
+                    catch (Exception ex)
+                    {
+                        try
+                        {
+                            enumerator.Dispose();
+                        }
+                        catch (Exception ex2)
+                        {
+                            throw new AggregateException("Work iteration and its cleanup both failed.", ex, ex2);
+                        }
+                        throw;
+                    }
+                    num++;
+                    if (keepRunning)
+                        activeQueue.Enqueue(enumerator);
+                    else
+                        enumerator.Dispose();
+                }
+            }
+            finally
+            {
+                wqSetProcessing(queueObj, false);
+            }
+
+            __result = num;
             return false;
         }
 

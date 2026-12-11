@@ -66,17 +66,36 @@ namespace Multiplayer.Compat
         public static bool HooksInstalled => hooksInstalled;
 
         static FieldInfo fPoints, fTech, fEthos, fEthosLocked, fCorner, fFireTicks, fFireUpdate, fLastResearch, fFinished;
+        static Func<object, int> gPoints, gFireTicks, gFireUpdate, gLastResearch;
+        static Action<object, int> sPoints, sFireTicks, sFireUpdate, sLastResearch;
+        static Func<object, TechLevel?> gTech;
+        static Action<object, TechLevel?> sTech;
+        static Func<object, string> gEthos;
+        static Action<object, string> sEthos;
+        static Func<object, bool> gEthosLocked;
+        static Action<object, bool> sEthosLocked;
+        static Func<object, IList> gCorner;
+        static Action<object, IList> sCorner;
+        static Func<object, HashSet<ResearchProjectDef>> gFinished;
+        static Action<object, HashSet<ResearchProjectDef>> sFinished;
         static bool fieldsBound, hooksInstalled, errorLogged;
         static FieldInfo multifactionField, mpGameField, spectatorField;
+        static Func<object, bool> multifactionGetter;
+        static Func<object> mpGameGetter;
+        static Func<object, Faction> spectatorFieldGetter;
         static int activeLogged = -1;
         static bool activeLookupDone, spectatorLookupDone;
         static Func<object> gameCompGetter, worldCompGetter;
         static Func<Faction> realPlayerGetter;
         static FieldInfo instanceField;
+        static Func<object> instanceGetter;
         static FieldInfo originalTechLevelsField;
+        static Func<Dictionary<FactionDef, TechLevel>> originalTechLevelsGetter;
         static readonly Dictionary<FactionDef, TechLevel> startupPristine = new Dictionary<FactionDef, TechLevel>();
         static bool startupPristineCaptured;
         [ThreadStatic] static bool inSwap;
+        [ThreadStatic] static Record spectatorScratch;
+        [ThreadStatic] static Dictionary<FactionDef, Faction> mirrorByDefScratch;
 
         static void CaptureStartupPristine()
         {
@@ -108,7 +127,9 @@ namespace Multiplayer.Compat
             }
             var startup = AccessTools.TypeByName("VFETribals.Startup");
             originalTechLevelsField = startup == null ? null : AccessTools.DeclaredField(startup, "originalTechLevels");
+            originalTechLevelsGetter = FastField.MakeStaticGetter<Dictionary<FactionDef, TechLevel>>(originalTechLevelsField);
             instanceField = AccessTools.DeclaredField(compType, "Instance");
+            instanceGetter = FastField.MakeStaticGetter<object>(instanceField);
 
             LongEventHandler.ExecuteWhenFinished(CaptureStartupPristine);
 
@@ -207,7 +228,11 @@ namespace Multiplayer.Compat
                     var spec = Spectator();
                     StripSpectatorRecords(store, spec);
                     if (store.eraCurrentFactionId != -1 && !IsSpectatorId(store.eraCurrentFactionId, spec))
-                        store.records[store.eraCurrentFactionId] = Snapshot(__instance, null);
+                    {
+                        if (!store.records.TryGetValue(store.eraCurrentFactionId, out var curRec) || curRec == null)
+                            store.records[store.eraCurrentFactionId] = curRec = new Record();
+                        SnapshotInto(__instance, curRec, null);
+                    }
                 }
                 else if (Scribe.mode == LoadSaveMode.PostLoadInit && IsActive())
                 {
@@ -409,15 +434,39 @@ namespace Multiplayer.Compat
             fFireUpdate = AccessTools.DeclaredField(t, "lastLargeFireUpdate");
             fLastResearch = AccessTools.DeclaredField(t, "lastTickResearchFinished");
             fFinished = AccessTools.DeclaredField(t, "finishedResearchProjects");
-            return fieldsBound = new[] { fPoints, fTech, fEthos, fEthosLocked, fCorner, fFireTicks, fFireUpdate, fLastResearch, fFinished }.All(f => f != null);
+            fieldsBound = new[] { fPoints, fTech, fEthos, fEthosLocked, fCorner, fFireTicks, fFireUpdate, fLastResearch, fFinished }.All(f => f != null);
+            if (fieldsBound)
+            {
+                gPoints = FastField.MakeGetter<int>(fPoints);
+                sPoints = FastField.MakeSetter<int>(fPoints);
+                gTech = FastField.MakeGetter<TechLevel?>(fTech);
+                sTech = FastField.MakeSetter<TechLevel?>(fTech);
+                gEthos = FastField.MakeGetter<string>(fEthos);
+                sEthos = FastField.MakeSetter<string>(fEthos);
+                gEthosLocked = FastField.MakeGetter<bool>(fEthosLocked);
+                sEthosLocked = FastField.MakeSetter<bool>(fEthosLocked);
+                gCorner = FastField.MakeGetter<IList>(fCorner);
+                sCorner = FastField.MakeSetter<IList>(fCorner);
+                gFireTicks = FastField.MakeGetter<int>(fFireTicks);
+                sFireTicks = FastField.MakeSetter<int>(fFireTicks);
+                gFireUpdate = FastField.MakeGetter<int>(fFireUpdate);
+                sFireUpdate = FastField.MakeSetter<int>(fFireUpdate);
+                gLastResearch = FastField.MakeGetter<int>(fLastResearch);
+                sLastResearch = FastField.MakeSetter<int>(fLastResearch);
+                gFinished = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fFinished);
+                sFinished = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fFinished);
+            }
+            return fieldsBound;
         }
 
         /// <summary>Binds the fields on a type without installing hooks (D2 harness).</summary>
         internal static bool BindForTest(Type compType)
         {
             instanceField = AccessTools.DeclaredField(compType, "Instance");
+            instanceGetter = FastField.MakeStaticGetter<object>(instanceField);
             var startup = AccessTools.TypeByName("VFETribals.Startup");
             originalTechLevelsField = startup == null ? null : AccessTools.DeclaredField(startup, "originalTechLevels");
+            originalTechLevelsGetter = FastField.MakeStaticGetter<Dictionary<FactionDef, TechLevel>>(originalTechLevelsField);
             return BindFields(compType);
         }
 
@@ -524,7 +573,9 @@ namespace Multiplayer.Compat
             {
                 if (store.eraCurrentFactionId != faction.loadID)
                 {
-                    return store.records.TryGetValue(faction.loadID, out var rec) ? rec.cornerstones : null;
+                    return store.records.TryGetValue(faction.loadID, out var rec) && rec?.cornerstones != null
+                        ? new List<Def>(rec.cornerstones)
+                        : null;
                 }
             }
             if (fCorner.GetValue(comp) is IEnumerable live)
@@ -554,14 +605,23 @@ namespace Multiplayer.Compat
 
                 // 1. write the live fields into the record of the faction that was current (never for the spectator, never def.techLevel)
                 if (store.eraCurrentFactionId != -1 && !IsSpectatorId(store.eraCurrentFactionId, spectator))
-                    store.records[store.eraCurrentFactionId] = Snapshot(comp, null);
+                {
+                    if (!store.records.TryGetValue(store.eraCurrentFactionId, out var prevRec) || prevRec == null)
+                        store.records[store.eraCurrentFactionId] = prevRec = new Record();
+                    SnapshotInto(comp, prevRec, null);
+                }
 
                 // 2. load the record of the new faction into the live fields
                 Record rec;
-                if (IsSpectator(nw, spectator)) rec = PristineRecord(nw.def);
+                if (IsSpectator(nw, spectator))
+                {
+                    var scr = spectatorScratch ?? (spectatorScratch = new Record());
+                    scr.playerTechLevel = Pristine(nw.def) ?? nw.def.techLevel;
+                    rec = scr;
+                }
                 else
                 {
-                    if (!store.records.TryGetValue(nw.loadID, out rec))
+                    if (!store.records.TryGetValue(nw.loadID, out rec) || rec == null)
                     {
                         store.records[nw.loadID] = rec = PristineRecord(nw.def);
                     }
@@ -609,7 +669,8 @@ namespace Multiplayer.Compat
                 if (!testMirrorNewOnly)
                 {
                     var factions = Find.FactionManager.AllFactionsListForReading;
-                    var byDef = new Dictionary<FactionDef, Faction>();
+                    var byDef = mirrorByDefScratch ?? (mirrorByDefScratch = new Dictionary<FactionDef, Faction>(8));
+                    byDef.Clear();
                     for (var i = 0; i < factions.Count; i++)
                     {
                         var f = factions[i];
@@ -643,38 +704,69 @@ namespace Multiplayer.Compat
         /// <summary>Copies the live fields (own list and set copies). <paramref name="techFallbackDef"/>: for the seed, a null live era becomes that def's current era.</summary>
         static Record Snapshot(object comp, FactionDef techFallbackDef)
         {
-            var r = new Record
-            {
-                playerTechLevel = (TechLevel?)fTech.GetValue(comp),
-                availableCornerstonePoints = (int)fPoints.GetValue(comp),
-                ethos = (string)fEthos.GetValue(comp),
-                ethosLocked = (bool)fEthosLocked.GetValue(comp),
-                largeFireActiveTicks = (int)fFireTicks.GetValue(comp),
-                lastLargeFireUpdate = (int)fFireUpdate.GetValue(comp),
-                lastTickResearchFinished = (int)fLastResearch.GetValue(comp),
-            };
-            if (r.playerTechLevel == null && techFallbackDef != null) r.playerTechLevel = techFallbackDef.techLevel;
-            if (fCorner.GetValue(comp) is IEnumerable live) foreach (var o in live) r.cornerstones.Add((Def)o);
-            if (fFinished.GetValue(comp) is HashSet<ResearchProjectDef> fin) r.finishedResearchProjects = new HashSet<ResearchProjectDef>(fin);
+            var r = new Record();
+            SnapshotInto(comp, r, techFallbackDef);
             return r;
+        }
+
+        /// <summary>Refills an existing Record in place from live fields (zero Record/List/HashSet allocation per swap).</summary>
+        static void SnapshotInto(object comp, Record r, FactionDef techFallbackDef)
+        {
+            r.playerTechLevel = gTech != null ? gTech(comp) : (TechLevel?)fTech.GetValue(comp);
+            r.availableCornerstonePoints = gPoints != null ? gPoints(comp) : (int)fPoints.GetValue(comp);
+            r.ethos = gEthos != null ? gEthos(comp) : (string)fEthos.GetValue(comp);
+            r.ethosLocked = gEthosLocked != null ? gEthosLocked(comp) : (bool)fEthosLocked.GetValue(comp);
+            r.largeFireActiveTicks = gFireTicks != null ? gFireTicks(comp) : (int)fFireTicks.GetValue(comp);
+            r.lastLargeFireUpdate = gFireUpdate != null ? gFireUpdate(comp) : (int)fFireUpdate.GetValue(comp);
+            r.lastTickResearchFinished = gLastResearch != null ? gLastResearch(comp) : (int)fLastResearch.GetValue(comp);
+            if (r.playerTechLevel == null && techFallbackDef != null) r.playerTechLevel = techFallbackDef.techLevel;
+
+            r.cornerstones.Clear();
+            var liveList = gCorner != null ? gCorner(comp) : fCorner.GetValue(comp) as IList;
+            if (liveList != null)
+            {
+                for (int i = 0; i < liveList.Count; i++)
+                    r.cornerstones.Add((Def)liveList[i]);
+            }
+            else if (fCorner.GetValue(comp) is IEnumerable live)
+            {
+                foreach (var o in live) r.cornerstones.Add((Def)o);
+            }
+
+            r.finishedResearchProjects.Clear();
+            var fin = gFinished != null ? gFinished(comp) : fFinished.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (fin != null)
+            {
+                foreach (var p in fin) r.finishedResearchProjects.Add(p);
+            }
         }
 
         /// <summary>Writes the record into the live fields. Lists and the set are refilled in place so the live object never aliases a record.</summary>
         static void Load(object comp, Record r)
         {
-            fTech.SetValue(comp, r.playerTechLevel);
-            fPoints.SetValue(comp, r.availableCornerstonePoints);
-            fEthos.SetValue(comp, r.ethos);
-            fEthosLocked.SetValue(comp, r.ethosLocked);
-            fFireTicks.SetValue(comp, r.largeFireActiveTicks);
-            fFireUpdate.SetValue(comp, r.lastLargeFireUpdate);
-            fLastResearch.SetValue(comp, r.lastTickResearchFinished);
-            var list = fCorner.GetValue(comp) as IList;
-            if (list == null) fCorner.SetValue(comp, list = (IList)Activator.CreateInstance(fCorner.FieldType));
+            if (sTech != null) sTech(comp, r.playerTechLevel); else fTech.SetValue(comp, r.playerTechLevel);
+            if (sPoints != null) sPoints(comp, r.availableCornerstonePoints); else fPoints.SetValue(comp, r.availableCornerstonePoints);
+            if (sEthos != null) sEthos(comp, r.ethos); else fEthos.SetValue(comp, r.ethos);
+            if (sEthosLocked != null) sEthosLocked(comp, r.ethosLocked); else fEthosLocked.SetValue(comp, r.ethosLocked);
+            if (sFireTicks != null) sFireTicks(comp, r.largeFireActiveTicks); else fFireTicks.SetValue(comp, r.largeFireActiveTicks);
+            if (sFireUpdate != null) sFireUpdate(comp, r.lastLargeFireUpdate); else fFireUpdate.SetValue(comp, r.lastLargeFireUpdate);
+            if (sLastResearch != null) sLastResearch(comp, r.lastTickResearchFinished); else fLastResearch.SetValue(comp, r.lastTickResearchFinished);
+
+            var list = gCorner != null ? gCorner(comp) : fCorner.GetValue(comp) as IList;
+            if (list == null)
+            {
+                list = (IList)Activator.CreateInstance(fCorner.FieldType);
+                if (sCorner != null) sCorner(comp, list); else fCorner.SetValue(comp, list);
+            }
             list.Clear();
-            foreach (var d in r.cornerstones) list.Add(d);
-            var set = fFinished.GetValue(comp) as HashSet<ResearchProjectDef>;
-            if (set == null) fFinished.SetValue(comp, set = new HashSet<ResearchProjectDef>());
+            for (int i = 0; i < r.cornerstones.Count; i++) list.Add(r.cornerstones[i]);
+
+            var set = gFinished != null ? gFinished(comp) : fFinished.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (set == null)
+            {
+                set = new HashSet<ResearchProjectDef>();
+                if (sFinished != null) sFinished(comp, set); else fFinished.SetValue(comp, set);
+            }
             set.Clear();
             foreach (var p in r.finishedResearchProjects) set.Add(p);
         }
@@ -717,17 +809,19 @@ namespace Multiplayer.Compat
                     activeLookupDone = true;
                     // 27 Nov field fault: the class is Multiplayer.Client.Comp.MultiplayerGameComp in MP 1.7 (the old name found nothing, so this was always false)
                     multifactionField = AccessTools.Field("Multiplayer.Client.Comp.MultiplayerGameComp:multifaction");
+                    multifactionGetter = FastField.MakeGetter<bool>(multifactionField);
                     mpGameField = AccessTools.Field("Multiplayer.Client.Multiplayer:game");
+                    mpGameGetter = FastField.MakeStaticGetter<object>(mpGameField);
                     var getter = AccessTools.PropertyGetter("Multiplayer.Client.Multiplayer:GameComp");
                     gameCompGetter = getter == null ? null : (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), getter);
                     if (multifactionField == null || gameCompGetter == null)
                         Log.Warning(logPrefix + "row 523: MultiplayerGameComp.multifaction not found, one era per game as before");
                 }
                 if (multifactionField == null || gameCompGetter == null) return false;
-                if (mpGameField != null && mpGameField.GetValue(null) == null) return false;
+                if (mpGameField != null && (mpGameGetter != null ? mpGameGetter() : mpGameField.GetValue(null)) == null) return false;
                 var gc = gameCompGetter();
                 if (gc == null) return false;
-                var on = (bool)multifactionField.GetValue(gc);
+                var on = multifactionGetter != null ? multifactionGetter(gc) : (bool)multifactionField.GetValue(gc);
                 // 27 Nov: one line each time the value changes, so Player.log shows whether the era store really runs (the start lines print either way)
                 if ((on ? 1 : 0) != activeLogged)
                 {
@@ -752,11 +846,14 @@ namespace Multiplayer.Compat
                 {
                     spectatorLookupDone = true;   // 27 Nov hang: look up once per session, success or not
                     spectatorField = AccessTools.Field("Multiplayer.Client.MultiplayerWorldComp:spectatorFaction");
+                    spectatorFieldGetter = FastField.MakeGetter<Faction>(spectatorField);
                     var getter = AccessTools.PropertyGetter("Multiplayer.Client.Multiplayer:WorldComp");
                     worldCompGetter = getter == null ? null : (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), getter);
                 }
                 if (spectatorField == null || worldCompGetter == null) return null;
-                return spectatorField.GetValue(worldCompGetter()) as Faction;
+                var wc = worldCompGetter();
+                if (wc == null) return null;
+                return spectatorFieldGetter != null ? spectatorFieldGetter(wc) : spectatorField.GetValue(wc) as Faction;
             }
             catch (Exception) { return null; }
         }
@@ -768,12 +865,15 @@ namespace Multiplayer.Compat
             return realPlayerGetter();
         }
 
-        static object DefaultCompInstance() => instanceField?.GetValue(null);
+        static object DefaultCompInstance() => instanceGetter != null ? instanceGetter() : instanceField?.GetValue(null);
 
         static TechLevel? DefaultPristine(FactionDef def)
         {
             if (def == null) return null;
-            if (originalTechLevelsField != null && originalTechLevelsField.GetValue(null) is Dictionary<FactionDef, TechLevel> table && table.TryGetValue(def, out var level))
+            var table = originalTechLevelsGetter != null
+                ? originalTechLevelsGetter()
+                : originalTechLevelsField?.GetValue(null) as Dictionary<FactionDef, TechLevel>;
+            if (table != null && table.TryGetValue(def, out var level))
                 return level;
             if (startupPristineCaptured && startupPristine.TryGetValue(def, out var snap))
                 return snap;

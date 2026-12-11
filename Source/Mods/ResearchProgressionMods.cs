@@ -311,6 +311,47 @@ namespace Multiplayer.Compat
         internal static FieldInfo fRateLastProgress, fRateSamples;
         internal static MethodInfo mRateWorldTick, mRatePruneFinished;
 
+        // ResearchTracker compiled fast accessors (FIELD1u)
+        internal static Func<object, List<ResearchProjectDef>> gCurrentAvailableProjects, gLastOfferedProjects, gLastOfferedForRevision, gCurrentProjects;
+        internal static Action<object, List<ResearchProjectDef>> sCurrentAvailableProjects, sLastOfferedProjects, sLastOfferedForRevision, sCurrentProjects;
+        internal static Func<object, Dictionary<ResearchProjectDef, int>> gNotChosenProjects;
+        internal static Action<object, Dictionary<ResearchProjectDef, int>> sNotChosenProjects;
+        internal static Func<object, Dictionary<string, int>> gCurrentRerollState, gSnoozeHeldSlots;
+        internal static Action<object, Dictionary<string, int>> sCurrentRerollState, sSnoozeHeldSlots;
+        internal static Func<object, HashSet<ResearchProjectDef>> gAdditionalAvailableProjects;
+        internal static Action<object, HashSet<ResearchProjectDef>> sAdditionalAvailableProjects;
+        internal static Func<object, IList> gCompletedHistory;
+        internal static Func<object, bool> gResearchPaused, gAdditionalProjectsRefresh, gPendingWorldGenOffers, gResearchTabOpened;
+        internal static Action<object, bool> sResearchPaused, sAdditionalProjectsRefresh, sPendingWorldGenOffers, sActiveByTypeKeyStale, sResearchTabOpened;
+        internal static Func<object, string> gPausedTypeKey;
+        internal static Action<object, string> sPausedTypeKey;
+        internal static Func<object, Dictionary<string, bool>> gRerolled, gLastPicked;
+        internal static Action<object, Dictionary<string, bool>> sRerolled, sLastPicked;
+        internal static Func<object, IDictionary> gProjectDefsCacheByType, gCurrentProjectDefsCacheByType, gLoggedMessages;
+        internal static Func<object, HashSet<string>> gCompletedTypes;
+        internal static Func<object, int> gTickCounter, callGetOffersRev, callGetCompletionRev;
+        internal static Action<object, int> sTickCounter, callSetOffersRev, callSetCompletionRev;
+        internal static Func<object, ResearchProjectDef> gHistProject;
+        internal static Action<object, ResearchProjectDef> sHistProject;
+        internal static Func<object, int> gHistTick;
+        internal static Action<object, int> sHistTick;
+
+        // ResearchSnoozeTracker compiled fast accessors
+        internal static Func<object, HashSet<ResearchProjectDef>> gSnoozedProjects;
+        internal static Action<object, HashSet<ResearchProjectDef>> sSnoozedProjects;
+        internal static Func<object, int> gSnoozeVersion;
+        internal static Action<object, int> sSnoozeVersion, sExcludedSnoozeVersion, sExcludedCompletionRevision;
+
+        // ResearchRateTracker compiled fast accessors
+        internal static Func<object, IDictionary> gProjectDataCache;
+        internal static Func<object, List<float>> gGlobalRateSamples, gRateSamples;
+        internal static Action<object, List<float>> sGlobalRateSamples, sRateSamples;
+        internal static Func<object, float> gNextSampleTick, gRateLastProgress;
+        internal static Action<object, float> sNextSampleTick, sRateLastProgress;
+        internal static Func<object, HashSet<string>> gPreviousProjectDefNames;
+        internal static Action<object, HashSet<string>> sPreviousProjectDefNames;
+        internal static Func<object, Dictionary<string, List<float>>> gCategoryRateSamples;
+
         // FinishProject patch reflection
         internal static MethodInfo mBuildCompletionLetterText;
         internal static FieldInfo fFinishDepth, fFinishedChain;
@@ -444,6 +485,74 @@ namespace Multiplayer.Compat
                 fRateLastProgress = AccessTools.Field(projectRateDataType, "lastSampleProgress");
                 fRateSamples = AccessTools.Field(projectRateDataType, "rateSamples");
             }
+
+            // Compiled fast accessors for hot-path FactionContext swaps (FIELD1u)
+            gCurrentAvailableProjects = FastField.MakeGetter<List<ResearchProjectDef>>(fCurrentAvailableProjects);
+            sCurrentAvailableProjects = FastField.MakeSetter<List<ResearchProjectDef>>(fCurrentAvailableProjects);
+            gLastOfferedProjects = FastField.MakeGetter<List<ResearchProjectDef>>(fLastOfferedProjects);
+            sLastOfferedProjects = FastField.MakeSetter<List<ResearchProjectDef>>(fLastOfferedProjects);
+            gLastOfferedForRevision = FastField.MakeGetter<List<ResearchProjectDef>>(fLastOfferedForRevision);
+            sLastOfferedForRevision = FastField.MakeSetter<List<ResearchProjectDef>>(fLastOfferedForRevision);
+            gCurrentProjects = FastField.MakeGetter<List<ResearchProjectDef>>(fCurrentProjects);
+            sCurrentProjects = FastField.MakeSetter<List<ResearchProjectDef>>(fCurrentProjects);
+            gNotChosenProjects = FastField.MakeGetter<Dictionary<ResearchProjectDef, int>>(fNotChosenProjects);
+            sNotChosenProjects = FastField.MakeSetter<Dictionary<ResearchProjectDef, int>>(fNotChosenProjects);
+            gCurrentRerollState = FastField.MakeGetter<Dictionary<string, int>>(fCurrentRerollState);
+            sCurrentRerollState = FastField.MakeSetter<Dictionary<string, int>>(fCurrentRerollState);
+            gSnoozeHeldSlots = FastField.MakeGetter<Dictionary<string, int>>(fSnoozeHeldSlots);
+            sSnoozeHeldSlots = FastField.MakeSetter<Dictionary<string, int>>(fSnoozeHeldSlots);
+            gAdditionalAvailableProjects = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fAdditionalAvailableProjects);
+            sAdditionalAvailableProjects = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fAdditionalAvailableProjects);
+            gCompletedHistory = FastField.MakeGetter<IList>(fCompletedHistory);
+            gResearchPaused = FastField.MakeGetter<bool>(fResearchPaused);
+            sResearchPaused = FastField.MakeSetter<bool>(fResearchPaused);
+            gPausedTypeKey = FastField.MakeGetter<string>(fPausedTypeKey);
+            sPausedTypeKey = FastField.MakeSetter<string>(fPausedTypeKey);
+            gRerolled = FastField.MakeGetter<Dictionary<string, bool>>(fRerolled);
+            sRerolled = FastField.MakeSetter<Dictionary<string, bool>>(fRerolled);
+            gLastPicked = FastField.MakeGetter<Dictionary<string, bool>>(fLastPicked);
+            sLastPicked = FastField.MakeSetter<Dictionary<string, bool>>(fLastPicked);
+            gProjectDefsCacheByType = FastField.MakeGetter<IDictionary>(fProjectDefsCacheByType);
+            gCurrentProjectDefsCacheByType = FastField.MakeGetter<IDictionary>(fCurrentProjectDefsCacheByType);
+            gCompletedTypes = FastField.MakeGetter<HashSet<string>>(fCompletedTypes);
+            gLoggedMessages = FastField.MakeGetter<IDictionary>(fLoggedMessages);
+            gTickCounter = FastField.MakeGetter<int>(fTickCounter);
+            sTickCounter = FastField.MakeSetter<int>(fTickCounter);
+            gAdditionalProjectsRefresh = FastField.MakeGetter<bool>(fAdditionalProjectsRefresh);
+            sAdditionalProjectsRefresh = FastField.MakeSetter<bool>(fAdditionalProjectsRefresh);
+            gPendingWorldGenOffers = FastField.MakeGetter<bool>(fPendingWorldGenOffers);
+            sPendingWorldGenOffers = FastField.MakeSetter<bool>(fPendingWorldGenOffers);
+            sActiveByTypeKeyStale = FastField.MakeSetter<bool>(fActiveByTypeKeyStale);
+            gResearchTabOpened = FastField.MakeGetter<bool>(fResearchTabOpened);
+            sResearchTabOpened = FastField.MakeSetter<bool>(fResearchTabOpened);
+            callGetOffersRev = FastField.MakeInstanceFunc0<int>(mGetOffersRev);
+            callSetOffersRev = FastField.MakeInstanceAction1<int>(mSetOffersRev);
+            callGetCompletionRev = FastField.MakeInstanceFunc0<int>(mGetCompletionRev);
+            callSetCompletionRev = FastField.MakeInstanceAction1<int>(mSetCompletionRev);
+            gHistProject = FastField.MakeGetter<ResearchProjectDef>(fHistProject);
+            sHistProject = FastField.MakeSetter<ResearchProjectDef>(fHistProject);
+            gHistTick = FastField.MakeGetter<int>(fHistTick);
+            sHistTick = FastField.MakeSetter<int>(fHistTick);
+
+            gSnoozedProjects = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fSnoozedProjects);
+            sSnoozedProjects = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fSnoozedProjects);
+            gSnoozeVersion = FastField.MakeGetter<int>(fSnoozeVersion);
+            sSnoozeVersion = FastField.MakeSetter<int>(fSnoozeVersion);
+            sExcludedSnoozeVersion = FastField.MakeSetter<int>(fExcludedSnoozeVersion);
+            sExcludedCompletionRevision = FastField.MakeSetter<int>(fExcludedCompletionRevision);
+
+            gProjectDataCache = FastField.MakeGetter<IDictionary>(fProjectDataCache);
+            gGlobalRateSamples = FastField.MakeGetter<List<float>>(fGlobalRateSamples);
+            sGlobalRateSamples = FastField.MakeSetter<List<float>>(fGlobalRateSamples);
+            gNextSampleTick = FastField.MakeGetter<float>(fNextSampleTick);
+            sNextSampleTick = FastField.MakeSetter<float>(fNextSampleTick);
+            gPreviousProjectDefNames = FastField.MakeGetter<HashSet<string>>(fPreviousProjectDefNames);
+            sPreviousProjectDefNames = FastField.MakeSetter<HashSet<string>>(fPreviousProjectDefNames);
+            gCategoryRateSamples = FastField.MakeGetter<Dictionary<string, List<float>>>(fCategoryRateSamples);
+            gRateLastProgress = FastField.MakeGetter<float>(fRateLastProgress);
+            sRateLastProgress = FastField.MakeSetter<float>(fRateLastProgress);
+            gRateSamples = FastField.MakeGetter<List<float>>(fRateSamples);
+            sRateSamples = FastField.MakeSetter<List<float>>(fRateSamples);
 
             var finishPatchType = AccessTools.TypeByName("CM_Semi_Random_Research.Patch_ResearchManager_FinishProject");
             mBuildCompletionLetterText = finishPatchType == null ? null : AccessTools.Method(finishPatchType, "BuildCompletionLetterText");
@@ -659,6 +768,7 @@ namespace Multiplayer.Compat
         private static void PreClearAllMapsAndWorld()
         {
             ResetFinishProjectState();
+            GameComponent_SrrMp.ClearCaches();
             if (sessionSettingsApplied && localSettingsBackup != null)
             {
                 WriteSettingsSnapshot(localSettingsBackup);
@@ -1156,7 +1266,62 @@ namespace Multiplayer.Compat
 
     public class GameComponent_SrrMp : GameComponent
     {
-        public static GameComponent_SrrMp Instance => Current.Game?.GetComponent<GameComponent_SrrMp>();
+        private static Game cachedGame;
+        private static GameComponent_SrrMp cachedInstance;
+        private static World cachedWorld;
+        private static int cachedWorldCompCount = -1;
+        private static WorldComponent cachedTracker, cachedSnooze, cachedRate;
+        private static readonly SrrFactionRecord EmptyRecord = new SrrFactionRecord();
+
+        public static GameComponent_SrrMp Instance
+        {
+            get
+            {
+                var g = Current.Game;
+                if (g == null) return null;
+                if (ReferenceEquals(g, cachedGame) && cachedInstance != null)
+                    return cachedInstance;
+                cachedGame = g;
+                return cachedInstance = g.GetComponent<GameComponent_SrrMp>();
+            }
+        }
+
+        internal static void ClearCaches()
+        {
+            cachedGame = null;
+            cachedInstance = null;
+            cachedWorld = null;
+            cachedWorldCompCount = -1;
+            cachedTracker = null;
+            cachedSnooze = null;
+            cachedRate = null;
+        }
+
+        private static void EnsureWorldComps(out WorldComponent tracker, out WorldComponent snooze, out WorldComponent rate)
+        {
+            var w = Find.World;
+            if (w == null)
+            {
+                tracker = snooze = rate = null;
+                return;
+            }
+            int count = w.components?.Count ?? -1;
+            bool needRefresh = !ReferenceEquals(w, cachedWorld) || count != cachedWorldCompCount
+                || (SemiRandomResearchCompat.trackerType != null && cachedTracker == null)
+                || (SemiRandomResearchCompat.snoozeType != null && cachedSnooze == null)
+                || (SemiRandomResearchCompat.rateType != null && cachedRate == null);
+            if (needRefresh)
+            {
+                cachedWorld = w;
+                cachedWorldCompCount = count;
+                cachedTracker = SemiRandomResearchCompat.trackerType == null ? null : w.GetComponent(SemiRandomResearchCompat.trackerType);
+                cachedSnooze = SemiRandomResearchCompat.snoozeType == null ? null : w.GetComponent(SemiRandomResearchCompat.snoozeType);
+                cachedRate = SemiRandomResearchCompat.rateType == null ? null : w.GetComponent(SemiRandomResearchCompat.rateType);
+            }
+            tracker = cachedTracker;
+            snooze = cachedSnooze;
+            rate = cachedRate;
+        }
 
         public Dictionary<int, SrrFactionRecord> records = new Dictionary<int, SrrFactionRecord>();
         private List<int> recKeys;
@@ -1166,9 +1331,14 @@ namespace Multiplayer.Compat
         internal SemiRandomResearchCompat.SrrSettingsSnapshot syncedSettings = new SemiRandomResearchCompat.SrrSettingsSnapshot();
 
         private int activeFactionId = -1;
+        private bool liveIsEmpty;
         [ThreadStatic] private static bool inSwap;
 
-        public GameComponent_SrrMp(Game game) { }
+        public GameComponent_SrrMp(Game game)
+        {
+            cachedGame = game;
+            cachedInstance = this;
+        }
 
         private void InitSession()
         {
@@ -1186,17 +1356,20 @@ namespace Multiplayer.Compat
                 hasSyncedSettings = true;
             }
             SemiRandomResearchCompat.ApplySessionSettings(syncedSettings ?? new SemiRandomResearchCompat.SrrSettingsSnapshot());
+            liveIsEmpty = false;
             var f = Faction.OfPlayerSilentFail;
             if (f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f))
                 SwapToFaction(f);
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); InitSession(); }
-        public override void LoadedGame() { base.LoadedGame(); InitSession(); }
-        public override void FinalizeInit() { base.FinalizeInit(); InitSession(); }
+        public override void StartedNewGame() { base.StartedNewGame(); cachedGame = Current.Game; cachedInstance = this; InitSession(); }
+        public override void LoadedGame() { base.LoadedGame(); cachedGame = Current.Game; cachedInstance = this; InitSession(); }
+        public override void FinalizeInit() { base.FinalizeInit(); cachedGame = Current.Game; cachedInstance = this; InitSession(); }
 
         public override void ExposeData()
         {
+            cachedGame = Current.Game;
+            cachedInstance = this;
             if (!SemiRandomResearchCompat.Active) return;
 
             if (Scribe.mode == LoadSaveMode.Saving)
@@ -1238,6 +1411,7 @@ namespace Multiplayer.Compat
             {
                 StripSpectatorRecords();
                 activeFactionId = -1;
+                liveIsEmpty = false;
                 if (MP.IsInMultiplayer)
                 {
                     // Legacy save migration: seed first real player from WorldComponents if no per-faction records exist yet
@@ -1288,24 +1462,35 @@ namespace Multiplayer.Compat
         {
             if (!SemiRandomResearchCompat.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (inSwap || Find.World == null) return;
+
+            var spec = TribalsEraStore.Spectator();
+            bool targetIsReal = target != null && target.IsPlayer && !TribalsEraStore.IsSpectator(target, spec);
+            if (targetIsReal)
+            {
+                if (activeFactionId == target.loadID)
+                    return;
+            }
+            else if (activeFactionId == -1 && liveIsEmpty)
+            {
+                return;
+            }
+
             inSwap = true;
             try
             {
-                if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId))
-                {
-                    if (target != null && target.IsPlayer && !TribalsEraStore.IsSpectator(target) && target.loadID == activeFactionId)
-                        return;
+                if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId, spec))
                     CaptureFromLive(GetOrCreateRecord(activeFactionId));
-                }
 
-                if (target == null || !target.IsPlayer || TribalsEraStore.IsSpectator(target))
+                if (!targetIsReal)
                 {
                     activeFactionId = -1;
-                    ApplyToLive(new SrrFactionRecord());
+                    liveIsEmpty = true;
+                    ApplyToLive(EmptyRecord);
                     return;
                 }
 
                 activeFactionId = target.loadID;
+                liveIsEmpty = false;
                 ApplyToLive(GetOrCreateRecord(activeFactionId));
             }
             finally
@@ -1317,80 +1502,91 @@ namespace Multiplayer.Compat
         private static void CaptureFromLive(SrrFactionRecord rec)
         {
             rec.EnsureNonNull();
-            var tracker = Find.World?.GetComponent(SemiRandomResearchCompat.trackerType);
+            EnsureWorldComps(out var tracker, out var snooze, out var rate);
             if (tracker != null)
             {
-                rec.currentAvailableProjects = CloneList(SemiRandomResearchCompat.fCurrentAvailableProjects?.GetValue(tracker) as List<ResearchProjectDef>);
-                rec.lastOfferedProjects = CloneList(SemiRandomResearchCompat.fLastOfferedProjects?.GetValue(tracker) as List<ResearchProjectDef>);
-                rec.notChosenProjects = CloneDict(SemiRandomResearchCompat.fNotChosenProjects?.GetValue(tracker) as Dictionary<ResearchProjectDef, int>);
-                rec.currentRerollState = CloneDict(SemiRandomResearchCompat.fCurrentRerollState?.GetValue(tracker) as Dictionary<string, int>);
-                rec.currentProjects = CloneList(SemiRandomResearchCompat.fCurrentProjects?.GetValue(tracker) as List<ResearchProjectDef>);
-                rec.additionalAvailableProjects = CloneSet(SemiRandomResearchCompat.fAdditionalAvailableProjects?.GetValue(tracker) as HashSet<ResearchProjectDef>);
-                rec.snoozeHeldSlots = CloneDict(SemiRandomResearchCompat.fSnoozeHeldSlots?.GetValue(tracker) as Dictionary<string, int>);
-                rec.researchPaused = SemiRandomResearchCompat.fResearchPaused != null && (bool)SemiRandomResearchCompat.fResearchPaused.GetValue(tracker);
-                rec.pausedTypeKey = SemiRandomResearchCompat.fPausedTypeKey?.GetValue(tracker) as string;
-                rec.rerolled = CloneDict(SemiRandomResearchCompat.fRerolled?.GetValue(tracker) as Dictionary<string, bool>);
-                rec.lastPicked = CloneDict(SemiRandomResearchCompat.fLastPicked?.GetValue(tracker) as Dictionary<string, bool>);
-                rec.tickCounter = SemiRandomResearchCompat.fTickCounter != null ? (int)SemiRandomResearchCompat.fTickCounter.GetValue(tracker) : 0;
-                rec.additionalProjectsRefresh = SemiRandomResearchCompat.fAdditionalProjectsRefresh == null || (bool)SemiRandomResearchCompat.fAdditionalProjectsRefresh.GetValue(tracker);
-                rec.pendingWorldGenOffers = SemiRandomResearchCompat.fPendingWorldGenOffers != null && (bool)SemiRandomResearchCompat.fPendingWorldGenOffers.GetValue(tracker);
-                rec.researchTabOpened = SemiRandomResearchCompat.fResearchTabOpened != null && (bool)SemiRandomResearchCompat.fResearchTabOpened.GetValue(tracker);
-                rec.offersRevision = SemiRandomResearchCompat.mGetOffersRev != null ? (int)SemiRandomResearchCompat.mGetOffersRev.Invoke(tracker, null) : 0;
-                rec.completionRevision = SemiRandomResearchCompat.mGetCompletionRev != null ? (int)SemiRandomResearchCompat.mGetCompletionRev.Invoke(tracker, null) : 0;
+                CopyListInto(GetField(tracker, SemiRandomResearchCompat.gCurrentAvailableProjects, SemiRandomResearchCompat.fCurrentAvailableProjects), ref rec.currentAvailableProjects);
+                CopyListInto(GetField(tracker, SemiRandomResearchCompat.gLastOfferedProjects, SemiRandomResearchCompat.fLastOfferedProjects), ref rec.lastOfferedProjects);
+                CopyDictInto(GetField(tracker, SemiRandomResearchCompat.gNotChosenProjects, SemiRandomResearchCompat.fNotChosenProjects), ref rec.notChosenProjects);
+                CopyDictInto(GetField(tracker, SemiRandomResearchCompat.gCurrentRerollState, SemiRandomResearchCompat.fCurrentRerollState), ref rec.currentRerollState);
+                CopyListInto(GetField(tracker, SemiRandomResearchCompat.gCurrentProjects, SemiRandomResearchCompat.fCurrentProjects), ref rec.currentProjects);
+                CopySetInto(GetField(tracker, SemiRandomResearchCompat.gAdditionalAvailableProjects, SemiRandomResearchCompat.fAdditionalAvailableProjects), ref rec.additionalAvailableProjects);
+                CopyDictInto(GetField(tracker, SemiRandomResearchCompat.gSnoozeHeldSlots, SemiRandomResearchCompat.fSnoozeHeldSlots), ref rec.snoozeHeldSlots);
+                rec.researchPaused = GetBoolField(tracker, SemiRandomResearchCompat.gResearchPaused, SemiRandomResearchCompat.fResearchPaused, false);
+                rec.pausedTypeKey = GetField(tracker, SemiRandomResearchCompat.gPausedTypeKey, SemiRandomResearchCompat.fPausedTypeKey);
+                CopyDictInto(GetField(tracker, SemiRandomResearchCompat.gRerolled, SemiRandomResearchCompat.fRerolled), ref rec.rerolled);
+                CopyDictInto(GetField(tracker, SemiRandomResearchCompat.gLastPicked, SemiRandomResearchCompat.fLastPicked), ref rec.lastPicked);
+                rec.tickCounter = GetIntField(tracker, SemiRandomResearchCompat.gTickCounter, SemiRandomResearchCompat.fTickCounter, 0);
+                rec.additionalProjectsRefresh = GetBoolField(tracker, SemiRandomResearchCompat.gAdditionalProjectsRefresh, SemiRandomResearchCompat.fAdditionalProjectsRefresh, true);
+                rec.pendingWorldGenOffers = GetBoolField(tracker, SemiRandomResearchCompat.gPendingWorldGenOffers, SemiRandomResearchCompat.fPendingWorldGenOffers, false);
+                rec.researchTabOpened = GetBoolField(tracker, SemiRandomResearchCompat.gResearchTabOpened, SemiRandomResearchCompat.fResearchTabOpened, false);
+                rec.offersRevision = SemiRandomResearchCompat.callGetOffersRev != null ? SemiRandomResearchCompat.callGetOffersRev(tracker) : (SemiRandomResearchCompat.mGetOffersRev != null ? (int)SemiRandomResearchCompat.mGetOffersRev.Invoke(tracker, null) : 0);
+                rec.completionRevision = SemiRandomResearchCompat.callGetCompletionRev != null ? SemiRandomResearchCompat.callGetCompletionRev(tracker) : (SemiRandomResearchCompat.mGetCompletionRev != null ? (int)SemiRandomResearchCompat.mGetCompletionRev.Invoke(tracker, null) : 0);
 
                 rec.completedHistory.Clear();
-                if (SemiRandomResearchCompat.fCompletedHistory?.GetValue(tracker) is IList histList &&
-                    SemiRandomResearchCompat.fHistProject != null && SemiRandomResearchCompat.fHistTick != null)
+                var histList = GetField(tracker, SemiRandomResearchCompat.gCompletedHistory, SemiRandomResearchCompat.fCompletedHistory);
+                if (histList != null && SemiRandomResearchCompat.fHistProject != null && SemiRandomResearchCompat.fHistTick != null)
                 {
                     for (int i = 0; i < histList.Count; i++)
                     {
                         var item = histList[i];
                         if (item == null) continue;
-                        var proj = SemiRandomResearchCompat.fHistProject.GetValue(item) as ResearchProjectDef;
+                        var proj = SemiRandomResearchCompat.gHistProject != null
+                            ? SemiRandomResearchCompat.gHistProject(item)
+                            : SemiRandomResearchCompat.fHistProject.GetValue(item) as ResearchProjectDef;
                         if (proj == null) continue;
+                        int tick = SemiRandomResearchCompat.gHistTick != null
+                            ? SemiRandomResearchCompat.gHistTick(item)
+                            : (int)SemiRandomResearchCompat.fHistTick.GetValue(item);
                         rec.completedHistory.Add(new SrrHistoryEntryRecord
                         {
                             project = proj,
-                            tick = (int)SemiRandomResearchCompat.fHistTick.GetValue(item)
+                            tick = tick
                         });
                     }
                 }
             }
 
-            var snooze = SemiRandomResearchCompat.snoozeType == null ? null : Find.World?.GetComponent(SemiRandomResearchCompat.snoozeType);
             if (snooze != null)
             {
-                rec.snoozedProjects = CloneSet(SemiRandomResearchCompat.fSnoozedProjects?.GetValue(snooze) as HashSet<ResearchProjectDef>);
+                CopySetInto(GetField(snooze, SemiRandomResearchCompat.gSnoozedProjects, SemiRandomResearchCompat.fSnoozedProjects), ref rec.snoozedProjects);
             }
 
-            var rate = SemiRandomResearchCompat.rateType == null ? null : Find.World?.GetComponent(SemiRandomResearchCompat.rateType);
             if (rate != null)
             {
-                rec.nextSampleTick = SemiRandomResearchCompat.fNextSampleTick != null ? (float)SemiRandomResearchCompat.fNextSampleTick.GetValue(rate) : 0f;
-                rec.globalRateSamples = CloneList(SemiRandomResearchCompat.fGlobalRateSamples?.GetValue(rate) as List<float>);
-                rec.previousProjectDefNames = CloneSet(SemiRandomResearchCompat.fPreviousProjectDefNames?.GetValue(rate) as HashSet<string>);
+                rec.nextSampleTick = GetFloatField(rate, SemiRandomResearchCompat.gNextSampleTick, SemiRandomResearchCompat.fNextSampleTick, 0f);
+                CopyListInto(GetField(rate, SemiRandomResearchCompat.gGlobalRateSamples, SemiRandomResearchCompat.fGlobalRateSamples), ref rec.globalRateSamples);
+                CopySetInto(GetField(rate, SemiRandomResearchCompat.gPreviousProjectDefNames, SemiRandomResearchCompat.fPreviousProjectDefNames), ref rec.previousProjectDefNames);
 
                 rec.projectRates.Clear();
-                if (SemiRandomResearchCompat.fProjectDataCache?.GetValue(rate) is IDictionary pdDict &&
-                    SemiRandomResearchCompat.fRateLastProgress != null && SemiRandomResearchCompat.fRateSamples != null)
+                var pdDict = GetField(rate, SemiRandomResearchCompat.gProjectDataCache, SemiRandomResearchCompat.fProjectDataCache);
+                if (pdDict != null && SemiRandomResearchCompat.fRateLastProgress != null && SemiRandomResearchCompat.fRateSamples != null)
                 {
                     foreach (DictionaryEntry de in pdDict)
                     {
                         if (de.Key is string k && de.Value != null)
                         {
+                            float lastProg = SemiRandomResearchCompat.gRateLastProgress != null
+                                ? SemiRandomResearchCompat.gRateLastProgress(de.Value)
+                                : (float)SemiRandomResearchCompat.fRateLastProgress.GetValue(de.Value);
+                            var samples = SemiRandomResearchCompat.gRateSamples != null
+                                ? SemiRandomResearchCompat.gRateSamples(de.Value)
+                                : SemiRandomResearchCompat.fRateSamples.GetValue(de.Value) as List<float>;
                             rec.projectRates.Add(new SrrProjectRateRecord
                             {
                                 defName = k,
-                                lastSampleProgress = (float)SemiRandomResearchCompat.fRateLastProgress.GetValue(de.Value),
-                                rateSamples = CloneList(SemiRandomResearchCompat.fRateSamples.GetValue(de.Value) as List<float>)
+                                lastSampleProgress = lastProg,
+                                rateSamples = CloneList(samples)
                             });
                         }
                     }
-                    rec.projectRates.Sort((a, b) => string.CompareOrdinal(a.defName, b.defName));
+                    if (rec.projectRates.Count > 1)
+                        rec.projectRates.Sort((a, b) => string.CompareOrdinal(a.defName, b.defName));
                 }
 
                 rec.categoryRates.Clear();
-                if (SemiRandomResearchCompat.fCategoryRateSamples?.GetValue(rate) is Dictionary<string, List<float>> catDict)
+                var catDict = GetField(rate, SemiRandomResearchCompat.gCategoryRateSamples, SemiRandomResearchCompat.fCategoryRateSamples);
+                if (catDict != null)
                 {
                     foreach (var kv in catDict)
                     {
@@ -1400,7 +1596,8 @@ namespace Multiplayer.Compat
                             rateSamples = CloneList(kv.Value)
                         });
                     }
-                    rec.categoryRates.Sort((a, b) => string.CompareOrdinal(a.key, b.key));
+                    if (rec.categoryRates.Count > 1)
+                        rec.categoryRates.Sort((a, b) => string.CompareOrdinal(a.key, b.key));
                 }
             }
         }
@@ -1408,38 +1605,40 @@ namespace Multiplayer.Compat
         private static void ApplyToLive(SrrFactionRecord rec)
         {
             rec.EnsureNonNull();
-            var tracker = Find.World?.GetComponent(SemiRandomResearchCompat.trackerType);
+            EnsureWorldComps(out var tracker, out var snooze, out var rate);
             if (tracker != null)
             {
-                var avail = CloneList(rec.currentAvailableProjects);
-                var offered = rec.lastOfferedProjects.Count > 0 ? CloneList(rec.lastOfferedProjects) : CloneList(rec.currentAvailableProjects);
-                SemiRandomResearchCompat.fCurrentAvailableProjects?.SetValue(tracker, avail);
-                SemiRandomResearchCompat.fLastOfferedProjects?.SetValue(tracker, offered);
-                SemiRandomResearchCompat.fLastOfferedForRevision?.SetValue(tracker, CloneList(offered));
-                SemiRandomResearchCompat.fNotChosenProjects?.SetValue(tracker, CloneDict(rec.notChosenProjects));
-                SemiRandomResearchCompat.fCurrentRerollState?.SetValue(tracker, CloneDict(rec.currentRerollState));
-                SemiRandomResearchCompat.fCurrentProjects?.SetValue(tracker, CloneList(rec.currentProjects));
-                SemiRandomResearchCompat.fAdditionalAvailableProjects?.SetValue(tracker, CloneSet(rec.additionalAvailableProjects));
-                SemiRandomResearchCompat.fSnoozeHeldSlots?.SetValue(tracker, CloneDict(rec.snoozeHeldSlots));
-                SemiRandomResearchCompat.fResearchPaused?.SetValue(tracker, rec.researchPaused);
-                SemiRandomResearchCompat.fPausedTypeKey?.SetValue(tracker, rec.pausedTypeKey);
-                SemiRandomResearchCompat.fRerolled?.SetValue(tracker, CloneDict(rec.rerolled));
-                SemiRandomResearchCompat.fLastPicked?.SetValue(tracker, CloneDict(rec.lastPicked));
-                SemiRandomResearchCompat.fTickCounter?.SetValue(tracker, rec.tickCounter);
-                SemiRandomResearchCompat.fAdditionalProjectsRefresh?.SetValue(tracker, rec.additionalProjectsRefresh);
-                SemiRandomResearchCompat.fPendingWorldGenOffers?.SetValue(tracker, rec.pendingWorldGenOffers);
-                SemiRandomResearchCompat.fResearchTabOpened?.SetValue(tracker, rec.researchTabOpened);
-                SemiRandomResearchCompat.mSetOffersRev?.Invoke(tracker, new object[] { rec.offersRevision });
-                SemiRandomResearchCompat.mSetCompletionRev?.Invoke(tracker, new object[] { rec.completionRevision });
+                var offeredSrc = rec.lastOfferedProjects.Count > 0 ? rec.lastOfferedProjects : rec.currentAvailableProjects;
+                var liveAvail = CopyListIntoField(tracker, SemiRandomResearchCompat.gCurrentAvailableProjects, SemiRandomResearchCompat.sCurrentAvailableProjects, SemiRandomResearchCompat.fCurrentAvailableProjects, rec.currentAvailableProjects, null);
+                var liveOffered = CopyListIntoField(tracker, SemiRandomResearchCompat.gLastOfferedProjects, SemiRandomResearchCompat.sLastOfferedProjects, SemiRandomResearchCompat.fLastOfferedProjects, offeredSrc, liveAvail);
+                CopyListIntoField(tracker, SemiRandomResearchCompat.gLastOfferedForRevision, SemiRandomResearchCompat.sLastOfferedForRevision, SemiRandomResearchCompat.fLastOfferedForRevision, offeredSrc, liveOffered);
+                CopyDictIntoField(tracker, SemiRandomResearchCompat.gNotChosenProjects, SemiRandomResearchCompat.sNotChosenProjects, SemiRandomResearchCompat.fNotChosenProjects, rec.notChosenProjects);
+                CopyDictIntoField(tracker, SemiRandomResearchCompat.gCurrentRerollState, SemiRandomResearchCompat.sCurrentRerollState, SemiRandomResearchCompat.fCurrentRerollState, rec.currentRerollState);
+                CopyListIntoField(tracker, SemiRandomResearchCompat.gCurrentProjects, SemiRandomResearchCompat.sCurrentProjects, SemiRandomResearchCompat.fCurrentProjects, rec.currentProjects, null);
+                CopySetIntoField(tracker, SemiRandomResearchCompat.gAdditionalAvailableProjects, SemiRandomResearchCompat.sAdditionalAvailableProjects, SemiRandomResearchCompat.fAdditionalAvailableProjects, rec.additionalAvailableProjects);
+                CopyDictIntoField(tracker, SemiRandomResearchCompat.gSnoozeHeldSlots, SemiRandomResearchCompat.sSnoozeHeldSlots, SemiRandomResearchCompat.fSnoozeHeldSlots, rec.snoozeHeldSlots);
+                SetField(tracker, SemiRandomResearchCompat.sResearchPaused, SemiRandomResearchCompat.fResearchPaused, rec.researchPaused);
+                SetField(tracker, SemiRandomResearchCompat.sPausedTypeKey, SemiRandomResearchCompat.fPausedTypeKey, rec.pausedTypeKey);
+                CopyDictIntoField(tracker, SemiRandomResearchCompat.gRerolled, SemiRandomResearchCompat.sRerolled, SemiRandomResearchCompat.fRerolled, rec.rerolled);
+                CopyDictIntoField(tracker, SemiRandomResearchCompat.gLastPicked, SemiRandomResearchCompat.sLastPicked, SemiRandomResearchCompat.fLastPicked, rec.lastPicked);
+                SetField(tracker, SemiRandomResearchCompat.sTickCounter, SemiRandomResearchCompat.fTickCounter, rec.tickCounter);
+                SetField(tracker, SemiRandomResearchCompat.sAdditionalProjectsRefresh, SemiRandomResearchCompat.fAdditionalProjectsRefresh, rec.additionalProjectsRefresh);
+                SetField(tracker, SemiRandomResearchCompat.sPendingWorldGenOffers, SemiRandomResearchCompat.fPendingWorldGenOffers, rec.pendingWorldGenOffers);
+                SetField(tracker, SemiRandomResearchCompat.sResearchTabOpened, SemiRandomResearchCompat.fResearchTabOpened, rec.researchTabOpened);
+                if (SemiRandomResearchCompat.callSetOffersRev != null) SemiRandomResearchCompat.callSetOffersRev(tracker, rec.offersRevision);
+                else SemiRandomResearchCompat.mSetOffersRev?.Invoke(tracker, new object[] { rec.offersRevision });
+                if (SemiRandomResearchCompat.callSetCompletionRev != null) SemiRandomResearchCompat.callSetCompletionRev(tracker, rec.completionRevision);
+                else SemiRandomResearchCompat.mSetCompletionRev?.Invoke(tracker, new object[] { rec.completionRevision });
 
                 // Invalidate per-faction derived caches on every faction swap
-                (SemiRandomResearchCompat.fProjectDefsCacheByType?.GetValue(tracker) as IDictionary)?.Clear();
-                (SemiRandomResearchCompat.fCurrentProjectDefsCacheByType?.GetValue(tracker) as IDictionary)?.Clear();
-                (SemiRandomResearchCompat.fCompletedTypes?.GetValue(tracker) as HashSet<string>)?.Clear();
-                (SemiRandomResearchCompat.fLoggedMessages?.GetValue(tracker) as IDictionary)?.Clear();
-                SemiRandomResearchCompat.fActiveByTypeKeyStale?.SetValue(tracker, true);
+                GetField(tracker, SemiRandomResearchCompat.gProjectDefsCacheByType, SemiRandomResearchCompat.fProjectDefsCacheByType)?.Clear();
+                GetField(tracker, SemiRandomResearchCompat.gCurrentProjectDefsCacheByType, SemiRandomResearchCompat.fCurrentProjectDefsCacheByType)?.Clear();
+                GetField(tracker, SemiRandomResearchCompat.gCompletedTypes, SemiRandomResearchCompat.fCompletedTypes)?.Clear();
+                GetField(tracker, SemiRandomResearchCompat.gLoggedMessages, SemiRandomResearchCompat.fLoggedMessages)?.Clear();
+                SetField(tracker, SemiRandomResearchCompat.sActiveByTypeKeyStale, SemiRandomResearchCompat.fActiveByTypeKeyStale, true);
 
-                if (SemiRandomResearchCompat.fCompletedHistory?.GetValue(tracker) is IList histList &&
+                var histList = GetField(tracker, SemiRandomResearchCompat.gCompletedHistory, SemiRandomResearchCompat.fCompletedHistory);
+                if (histList != null &&
                     SemiRandomResearchCompat.historyEntryType != null &&
                     SemiRandomResearchCompat.fHistProject != null && SemiRandomResearchCompat.fHistTick != null)
                 {
@@ -1449,34 +1648,33 @@ namespace Multiplayer.Compat
                         var e = rec.completedHistory[i];
                         if (e?.project == null) continue;
                         var inst = Activator.CreateInstance(SemiRandomResearchCompat.historyEntryType);
-                        SemiRandomResearchCompat.fHistProject.SetValue(inst, e.project);
-                        SemiRandomResearchCompat.fHistTick.SetValue(inst, e.tick);
+                        SetField(inst, SemiRandomResearchCompat.sHistProject, SemiRandomResearchCompat.fHistProject, e.project);
+                        SetField(inst, SemiRandomResearchCompat.sHistTick, SemiRandomResearchCompat.fHistTick, e.tick);
                         histList.Add(inst);
                     }
                 }
             }
 
-            var snooze = SemiRandomResearchCompat.snoozeType == null ? null : Find.World?.GetComponent(SemiRandomResearchCompat.snoozeType);
             if (snooze != null)
             {
-                SemiRandomResearchCompat.fSnoozedProjects?.SetValue(snooze, CloneSet(rec.snoozedProjects));
+                CopySetIntoField(snooze, SemiRandomResearchCompat.gSnoozedProjects, SemiRandomResearchCompat.sSnoozedProjects, SemiRandomResearchCompat.fSnoozedProjects, rec.snoozedProjects);
                 if (SemiRandomResearchCompat.fSnoozeVersion != null)
                 {
-                    int v = (int)SemiRandomResearchCompat.fSnoozeVersion.GetValue(snooze);
-                    SemiRandomResearchCompat.fSnoozeVersion.SetValue(snooze, v + 1);
+                    int v = GetIntField(snooze, SemiRandomResearchCompat.gSnoozeVersion, SemiRandomResearchCompat.fSnoozeVersion, 0);
+                    SetField(snooze, SemiRandomResearchCompat.sSnoozeVersion, SemiRandomResearchCompat.fSnoozeVersion, v + 1);
                 }
-                SemiRandomResearchCompat.fExcludedSnoozeVersion?.SetValue(snooze, -1);
-                SemiRandomResearchCompat.fExcludedCompletionRevision?.SetValue(snooze, -1);
+                SetField(snooze, SemiRandomResearchCompat.sExcludedSnoozeVersion, SemiRandomResearchCompat.fExcludedSnoozeVersion, -1);
+                SetField(snooze, SemiRandomResearchCompat.sExcludedCompletionRevision, SemiRandomResearchCompat.fExcludedCompletionRevision, -1);
             }
 
-            var rate = SemiRandomResearchCompat.rateType == null ? null : Find.World?.GetComponent(SemiRandomResearchCompat.rateType);
             if (rate != null)
             {
-                SemiRandomResearchCompat.fNextSampleTick?.SetValue(rate, rec.nextSampleTick);
-                SemiRandomResearchCompat.fGlobalRateSamples?.SetValue(rate, CloneList(rec.globalRateSamples));
-                SemiRandomResearchCompat.fPreviousProjectDefNames?.SetValue(rate, CloneSet(rec.previousProjectDefNames));
+                SetField(rate, SemiRandomResearchCompat.sNextSampleTick, SemiRandomResearchCompat.fNextSampleTick, rec.nextSampleTick);
+                CopyListIntoField(rate, SemiRandomResearchCompat.gGlobalRateSamples, SemiRandomResearchCompat.sGlobalRateSamples, SemiRandomResearchCompat.fGlobalRateSamples, rec.globalRateSamples, null);
+                CopySetIntoField(rate, SemiRandomResearchCompat.gPreviousProjectDefNames, SemiRandomResearchCompat.sPreviousProjectDefNames, SemiRandomResearchCompat.fPreviousProjectDefNames, rec.previousProjectDefNames);
 
-                if (SemiRandomResearchCompat.fProjectDataCache?.GetValue(rate) is IDictionary pdDict &&
+                var pdDict = GetField(rate, SemiRandomResearchCompat.gProjectDataCache, SemiRandomResearchCompat.fProjectDataCache);
+                if (pdDict != null &&
                     SemiRandomResearchCompat.projectRateDataType != null &&
                     SemiRandomResearchCompat.fRateLastProgress != null && SemiRandomResearchCompat.fRateSamples != null)
                 {
@@ -1486,13 +1684,14 @@ namespace Multiplayer.Compat
                         var pr = rec.projectRates[i];
                         if (pr == null || string.IsNullOrEmpty(pr.defName)) continue;
                         var inst = Activator.CreateInstance(SemiRandomResearchCompat.projectRateDataType);
-                        SemiRandomResearchCompat.fRateLastProgress.SetValue(inst, pr.lastSampleProgress);
-                        SemiRandomResearchCompat.fRateSamples.SetValue(inst, CloneList(pr.rateSamples));
+                        SetField(inst, SemiRandomResearchCompat.sRateLastProgress, SemiRandomResearchCompat.fRateLastProgress, pr.lastSampleProgress);
+                        SetField(inst, SemiRandomResearchCompat.sRateSamples, SemiRandomResearchCompat.fRateSamples, CloneList(pr.rateSamples));
                         pdDict[pr.defName] = inst;
                     }
                 }
 
-                if (SemiRandomResearchCompat.fCategoryRateSamples?.GetValue(rate) is Dictionary<string, List<float>> catDict)
+                var catDict = GetField(rate, SemiRandomResearchCompat.gCategoryRateSamples, SemiRandomResearchCompat.fCategoryRateSamples);
+                if (catDict != null)
                 {
                     catDict.Clear();
                     for (int i = 0; i < rec.categoryRates.Count; i++)
@@ -1505,9 +1704,107 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static T GetField<T>(object target, Func<object, T> fast, FieldInfo fi) where T : class
+            => fast != null ? fast(target) : (fi?.GetValue(target) as T);
+
+        private static bool GetBoolField(object target, Func<object, bool> fast, FieldInfo fi, bool fallback)
+            => fast != null ? fast(target) : (fi != null ? (bool)fi.GetValue(target) : fallback);
+
+        private static int GetIntField(object target, Func<object, int> fast, FieldInfo fi, int fallback)
+            => fast != null ? fast(target) : (fi != null ? (int)fi.GetValue(target) : fallback);
+
+        private static float GetFloatField(object target, Func<object, float> fast, FieldInfo fi, float fallback)
+            => fast != null ? fast(target) : (fi != null ? (float)fi.GetValue(target) : fallback);
+
+        private static void SetField<T>(object target, Action<object, T> fast, FieldInfo fi, T val)
+        {
+            if (fast != null) fast(target, val);
+            else fi?.SetValue(target, val);
+        }
+
+        private static void CopyListInto<T>(List<T> src, ref List<T> dst)
+        {
+            if (dst == null) dst = new List<T>();
+            dst.Clear();
+            if (src != null && src.Count > 0) dst.AddRange(src);
+        }
+
+        private static void CopySetInto<T>(HashSet<T> src, ref HashSet<T> dst)
+        {
+            if (dst == null) dst = new HashSet<T>();
+            dst.Clear();
+            if (src != null && src.Count > 0)
+            {
+                foreach (var x in src) dst.Add(x);
+            }
+        }
+
+        private static void CopyDictInto<K, V>(Dictionary<K, V> src, ref Dictionary<K, V> dst)
+        {
+            if (dst == null) dst = new Dictionary<K, V>();
+            dst.Clear();
+            if (src != null && src.Count > 0)
+            {
+                foreach (var kv in src) dst[kv.Key] = kv.Value;
+            }
+        }
+
+        private static List<T> CopyListIntoField<T>(object target, Func<object, List<T>> getter, Action<object, List<T>> setter, FieldInfo fi, List<T> src, List<T> avoidAlias)
+        {
+            if (fi == null) return null;
+            var dst = GetField(target, getter, fi);
+            if (dst == null || ReferenceEquals(dst, src) || (avoidAlias != null && ReferenceEquals(dst, avoidAlias)))
+            {
+                dst = new List<T>(src?.Count ?? 0);
+                SetField(target, setter, fi, dst);
+            }
+            else
+            {
+                dst.Clear();
+            }
+            if (src != null && src.Count > 0) dst.AddRange(src);
+            return dst;
+        }
+
+        private static void CopySetIntoField<T>(object target, Func<object, HashSet<T>> getter, Action<object, HashSet<T>> setter, FieldInfo fi, HashSet<T> src)
+        {
+            if (fi == null) return;
+            var dst = GetField(target, getter, fi);
+            if (dst == null || ReferenceEquals(dst, src))
+            {
+                dst = new HashSet<T>();
+                SetField(target, setter, fi, dst);
+            }
+            else
+            {
+                dst.Clear();
+            }
+            if (src != null && src.Count > 0)
+            {
+                foreach (var x in src) dst.Add(x);
+            }
+        }
+
+        private static void CopyDictIntoField<K, V>(object target, Func<object, Dictionary<K, V>> getter, Action<object, Dictionary<K, V>> setter, FieldInfo fi, Dictionary<K, V> src)
+        {
+            if (fi == null) return;
+            var dst = GetField(target, getter, fi);
+            if (dst == null || ReferenceEquals(dst, src))
+            {
+                dst = new Dictionary<K, V>(src?.Count ?? 0);
+                SetField(target, setter, fi, dst);
+            }
+            else
+            {
+                dst.Clear();
+            }
+            if (src != null && src.Count > 0)
+            {
+                foreach (var kv in src) dst[kv.Key] = kv.Value;
+            }
+        }
+
         private static List<T> CloneList<T>(List<T> src) => src == null ? new List<T>() : new List<T>(src);
-        private static HashSet<T> CloneSet<T>(HashSet<T> src) => src == null ? new HashSet<T>() : new HashSet<T>(src);
-        private static Dictionary<K, V> CloneDict<K, V>(Dictionary<K, V> src) => src == null ? new Dictionary<K, V>() : new Dictionary<K, V>(src);
     }
 
     // =========================================================================
@@ -1540,6 +1837,8 @@ namespace Multiplayer.Compat
         internal static FieldInfo fThreatCaps, fUncappedEras, fRandomStyleEvents, fRequireMastery;
         internal static MethodInfo mIsEraUncapped, mGetThreatCap;
         internal static FieldInfo fMasteredEras, fPendingMasteryEras;
+        internal static Func<HashSet<TechLevel>> gMasteredEras, gPendingMasteryEras;
+        internal static Action<HashSet<TechLevel>> sMasteredEras, sPendingMasteryEras;
         internal static PropertyInfo pPetoIsActive;
 
         internal sealed class PetoSettingsSnapshot
@@ -1609,6 +1908,10 @@ namespace Multiplayer.Compat
 
             fMasteredEras = AccessTools.Field(stateType, "masteredEras");
             fPendingMasteryEras = AccessTools.Field(stateType, "pendingMasteryEras");
+            gMasteredEras = FastField.MakeStaticGetter<HashSet<TechLevel>>(fMasteredEras);
+            sMasteredEras = FastField.MakeStaticSetter<HashSet<TechLevel>>(fMasteredEras);
+            gPendingMasteryEras = FastField.MakeStaticGetter<HashSet<TechLevel>>(fPendingMasteryEras);
+            sPendingMasteryEras = FastField.MakeStaticSetter<HashSet<TechLevel>>(fPendingMasteryEras);
             pPetoIsActive = identityType == null ? null : AccessTools.Property(identityType, "IsActive");
 
             MP.RegisterSyncMethod(typeof(PetoProgressionCompat), nameof(SyncPetoSettings));
@@ -1790,6 +2093,7 @@ namespace Multiplayer.Compat
                 WriteSettingsSnapshot(localSettingsBackup);
             sessionSettingsApplied = false;
             localSettingsBackup = null;
+            GameComponent_PetoMp.ClearCaches();
         }
 
         private static bool PreStorytellerNotifyDefChanged()
@@ -2005,7 +2309,27 @@ namespace Multiplayer.Compat
 
     public class GameComponent_PetoMp : GameComponent
     {
-        public static GameComponent_PetoMp Instance => Current.Game?.GetComponent<GameComponent_PetoMp>();
+        private static Game cachedGame;
+        private static GameComponent_PetoMp cachedInstance;
+
+        public static GameComponent_PetoMp Instance
+        {
+            get
+            {
+                var g = Current.Game;
+                if (g == null) return null;
+                if (ReferenceEquals(g, cachedGame) && cachedInstance != null)
+                    return cachedInstance;
+                cachedGame = g;
+                return cachedInstance = g.GetComponent<GameComponent_PetoMp>();
+            }
+        }
+
+        internal static void ClearCaches()
+        {
+            cachedGame = null;
+            cachedInstance = null;
+        }
 
         public Dictionary<int, PetoFactionRecord> records = new Dictionary<int, PetoFactionRecord>();
         private List<int> recKeys;
@@ -2019,9 +2343,14 @@ namespace Multiplayer.Compat
         private List<bool> uncapVals;
 
         private int activeFactionId = -1;
+        private bool liveIsEmpty;
         [ThreadStatic] private static bool inSwap;
 
-        public GameComponent_PetoMp(Game game) { }
+        public GameComponent_PetoMp(Game game)
+        {
+            cachedGame = game;
+            cachedInstance = this;
+        }
 
         private void InitSession(bool rebuildStoryteller)
         {
@@ -2039,17 +2368,20 @@ namespace Multiplayer.Compat
                 hasSyncedSettings = true;
             }
             PetoProgressionCompat.ApplySessionSettings(syncedSettings ?? PetoProgressionCompat.PetoSettingsSnapshot.CreateDefaults(), rebuildStorytellerComps: rebuildStoryteller);
+            liveIsEmpty = false;
             var f = Faction.OfPlayerSilentFail;
             if (f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f))
                 SwapToFaction(f);
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); InitSession(rebuildStoryteller: true); }
-        public override void LoadedGame() { base.LoadedGame(); InitSession(rebuildStoryteller: true); }
-        public override void FinalizeInit() { base.FinalizeInit(); InitSession(rebuildStoryteller: true); }
+        public override void StartedNewGame() { base.StartedNewGame(); cachedGame = Current.Game; cachedInstance = this; InitSession(rebuildStoryteller: true); }
+        public override void LoadedGame() { base.LoadedGame(); cachedGame = Current.Game; cachedInstance = this; InitSession(rebuildStoryteller: true); }
+        public override void FinalizeInit() { base.FinalizeInit(); cachedGame = Current.Game; cachedInstance = this; InitSession(rebuildStoryteller: true); }
 
         public override void ExposeData()
         {
+            cachedGame = Current.Game;
+            cachedInstance = this;
             if (!PetoProgressionCompat.Active) return;
 
             if (Scribe.mode == LoadSaveMode.Saving)
@@ -2079,6 +2411,7 @@ namespace Multiplayer.Compat
             {
                 StripSpectatorRecords();
                 activeFactionId = -1;
+                liveIsEmpty = false;
                 if (MP.IsInMultiplayer)
                 {
                     // Legacy save migration from static PetoProgression.State
@@ -2140,16 +2473,47 @@ namespace Multiplayer.Compat
             if (!PetoProgressionCompat.Active || !MP.IsInMultiplayer) return;
             if (activeFactionId < 0 || TribalsEraStore.IsSpectatorId(activeFactionId)) return;
             var rec = GetOrCreateRecord(activeFactionId);
-            if (PetoProgressionCompat.fMasteredEras?.GetValue(null) is HashSet<TechLevel> m)
-                rec.masteredEras = new HashSet<TechLevel>(m);
-            if (PetoProgressionCompat.fPendingMasteryEras?.GetValue(null) is HashSet<TechLevel> p)
-                rec.pendingMasteryEras = new HashSet<TechLevel>(p);
+            var m = PetoProgressionCompat.gMasteredEras != null
+                ? PetoProgressionCompat.gMasteredEras()
+                : PetoProgressionCompat.fMasteredEras?.GetValue(null) as HashSet<TechLevel>;
+            rec.masteredEras.Clear();
+            if (m != null)
+            {
+                foreach (var x in m) rec.masteredEras.Add(x);
+            }
+            var p = PetoProgressionCompat.gPendingMasteryEras != null
+                ? PetoProgressionCompat.gPendingMasteryEras()
+                : PetoProgressionCompat.fPendingMasteryEras?.GetValue(null) as HashSet<TechLevel>;
+            rec.pendingMasteryEras.Clear();
+            if (p != null)
+            {
+                foreach (var x in p) rec.pendingMasteryEras.Add(x);
+            }
         }
 
         internal void ForceApplyToLive(PetoFactionRecord rec)
         {
-            PetoProgressionCompat.fMasteredEras?.SetValue(null, new HashSet<TechLevel>(rec.masteredEras));
-            PetoProgressionCompat.fPendingMasteryEras?.SetValue(null, new HashSet<TechLevel>(rec.pendingMasteryEras));
+            CopyStaticSet(PetoProgressionCompat.gMasteredEras, PetoProgressionCompat.sMasteredEras, PetoProgressionCompat.fMasteredEras, rec?.masteredEras);
+            CopyStaticSet(PetoProgressionCompat.gPendingMasteryEras, PetoProgressionCompat.sPendingMasteryEras, PetoProgressionCompat.fPendingMasteryEras, rec?.pendingMasteryEras);
+        }
+
+        private static void CopyStaticSet(Func<HashSet<TechLevel>> getter, Action<HashSet<TechLevel>> setter, FieldInfo fi, HashSet<TechLevel> src)
+        {
+            if (fi == null) return;
+            var dst = getter != null ? getter() : fi.GetValue(null) as HashSet<TechLevel>;
+            if (dst == null || ReferenceEquals(dst, src))
+            {
+                dst = new HashSet<TechLevel>();
+                if (setter != null) setter(dst); else fi.SetValue(null, dst);
+            }
+            else
+            {
+                dst.Clear();
+            }
+            if (src != null)
+            {
+                foreach (var x in src) dst.Add(x);
+            }
         }
 
         internal void RegisterPendingMasteryForFaction(Faction f, TechLevel tl)
@@ -2171,25 +2535,35 @@ namespace Multiplayer.Compat
         {
             if (!PetoProgressionCompat.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (inSwap) return;
+
+            var spec = TribalsEraStore.Spectator();
+            bool targetIsReal = target != null && target.IsPlayer && !TribalsEraStore.IsSpectator(target, spec);
+            if (targetIsReal)
+            {
+                if (activeFactionId == target.loadID)
+                    return;
+            }
+            else if (activeFactionId == -1 && liveIsEmpty)
+            {
+                return;
+            }
+
             inSwap = true;
             try
             {
-                if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId))
-                {
-                    if (target != null && target.IsPlayer && !TribalsEraStore.IsSpectator(target) && target.loadID == activeFactionId)
-                        return;
+                if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId, spec))
                     FlushActiveIfReal();
-                }
 
-                if (target == null || !target.IsPlayer || TribalsEraStore.IsSpectator(target))
+                if (!targetIsReal)
                 {
                     activeFactionId = -1;
-                    PetoProgressionCompat.fMasteredEras?.SetValue(null, new HashSet<TechLevel>());
-                    PetoProgressionCompat.fPendingMasteryEras?.SetValue(null, new HashSet<TechLevel>());
+                    liveIsEmpty = true;
+                    ForceApplyToLive(null);
                     return;
                 }
 
                 activeFactionId = target.loadID;
+                liveIsEmpty = false;
                 ForceApplyToLive(GetOrCreateRecord(activeFactionId));
             }
             finally
