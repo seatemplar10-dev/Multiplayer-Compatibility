@@ -316,8 +316,18 @@ namespace Multiplayer.Compat
                     Log.Message($"[MPCompat - PerfMods] PerformanceOptimizer: added {extra.Length} Waylith/MP assemblies to FasterGetCompReplacement skip list");
                 }
 
-                // Install after startup (after RLO unpatches CalculableRecipe and PO applies settings).
-                LongEventHandler.ExecuteWhenFinished(InstallCalculableRecipeCache);
+                // Install AFTER StaticConstructorOnStartupUtility.CallAll() and AFTER PerformanceOptimizer applies its patches.
+                // (LongEventHandler.ExecuteWhenFinished from Mod ctor runs FIFO *before* CallAll / PO.Initialize.)
+                var poInit = AccessTools.DeclaredMethod("PerformanceOptimizer.PerformanceOptimizerSettings:Initialize");
+                if (poInit != null)
+                {
+                    MpCompat.harmony.Patch(poInit,
+                        postfix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(InstallCalculableRecipeCache)) { priority = Priority.Last });
+                }
+                else
+                {
+                    LongEventHandler.ExecuteWhenFinished(InstallCalculableRecipeCache);
+                }
             }
             catch (Exception e)
             {
@@ -357,7 +367,13 @@ namespace Multiplayer.Compat
                     MpCompat.harmony.Patch(clearAll, postfix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(ClearCalculableRecipeCache)));
                 }
 
-                Log.Message("[MPCompat - PerfMods] StatWorker_MarketValue.CalculableRecipe static-def cache active (FIELD1u).");
+                var initNew = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.InitNewGame));
+                if (initNew != null)
+                {
+                    MpCompat.harmony.Patch(initNew, prefix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(ClearCalculableRecipeCache)));
+                }
+
+                Log.Message("[MPCompat - PerfMods] StatWorker_MarketValue.CalculableRecipe static-def cache active (FIELD1u, post-PO.Initialize).");
             }
             catch (Exception e)
             {
@@ -421,7 +437,8 @@ namespace Multiplayer.Compat
                 var transpiler = new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(TranspileWallSettle));
                 MpCompat.harmony.Patch(wallSettle, transpiler: transpiler);
 
-                if (replacedReads == 0)
+                int initialReads = replacedReads;
+                if (initialReads == 0)
                 {
                     MpCompat.harmony.Unpatch(wallSettle, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
                     Log.Warning("[MPCompat - PerfMods] AresCodex Ranks.WallSettle shape changed (0 AllFactionsListForReading reads); skipping FIELD1u WallSettle guard for forward-compat.");
@@ -432,7 +449,7 @@ namespace Multiplayer.Compat
                     wallSettle,
                     prefix: new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(PreWallSettle)) { priority = Priority.First });
 
-                Log.Message($"[MPCompat - PerfMods] AresCodex Ranks.WallSettle guard active (spectator filter reads={replacedReads}, unsettled retry every 250 ticks).");
+                Log.Message($"[MPCompat - PerfMods] AresCodex Ranks.WallSettle guard active (spectator filter reads={initialReads}, unsettled retry every 250 ticks).");
             }
             catch (Exception e)
             {

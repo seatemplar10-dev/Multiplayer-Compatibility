@@ -34,6 +34,7 @@ namespace Multiplayer.Compat
         private static Action<object, HashSet<ResearchProjectDef>> sIgnored;
         private static Action<object> callUpdateProjects;
         private static Game cachedModCompGame;
+        private static List<GameComponent> cachedModCompList;
         private static GameComponent cachedModComp;
         private static FieldInfo fCompProjects;
         private static FieldInfo fModSettings, fInGameInitNewGame, fResearchPaperDef;
@@ -231,10 +232,19 @@ namespace Multiplayer.Compat
         {
             var g = Current.Game;
             if (g == null) return null;
-            if (ReferenceEquals(g, cachedModCompGame) && cachedModComp != null)
+            var comps = g.components;
+            if (ReferenceEquals(g, cachedModCompGame) && ReferenceEquals(comps, cachedModCompList) && cachedModComp != null)
                 return cachedModComp;
             cachedModCompGame = g;
+            cachedModCompList = comps;
             return cachedModComp = g.GetComponent(gcType);
+        }
+
+        internal static void InvalidateModCompCache()
+        {
+            cachedModCompGame = null;
+            cachedModCompList = null;
+            cachedModComp = null;
         }
 
         internal static ThingDef GetPaperDef() => fResearchPaperDef?.GetValue(null) as ThingDef;
@@ -1068,8 +1078,7 @@ namespace Multiplayer.Compat
         {
             inRpSwap = false;
             inCreatePaper = false;
-            cachedModCompGame = null;
-            cachedModComp = null;
+            InvalidateModCompCache();
             RestoreLocalSettings();
             GameComponent_ResearchPapersMp.Instance = null;
         }
@@ -1248,14 +1257,16 @@ namespace Multiplayer.Compat
                 activeFactionId = -1;
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; EnsureSettingsSynced(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void LoadedGame() { base.LoadedGame(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void LoadedGame() { base.LoadedGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
 
         public override void ExposeData()
         {
             base.ExposeData();
             Instance = this;
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+                ResearchPapersCompat.InvalidateModCompCache();
             if (!ResearchPapersCompat.Active) return;
 
             if (Scribe.mode == LoadSaveMode.Saving)

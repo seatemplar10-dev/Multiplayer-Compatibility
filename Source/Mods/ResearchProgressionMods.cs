@@ -1269,6 +1269,7 @@ namespace Multiplayer.Compat
         private static Game cachedGame;
         private static GameComponent_SrrMp cachedInstance;
         private static World cachedWorld;
+        private static List<WorldComponent> cachedWorldComps;
         private static int cachedWorldCompCount = -1;
         private static WorldComponent cachedTracker, cachedSnooze, cachedRate;
         private static readonly SrrFactionRecord EmptyRecord = new SrrFactionRecord();
@@ -1291,6 +1292,7 @@ namespace Multiplayer.Compat
             cachedGame = null;
             cachedInstance = null;
             cachedWorld = null;
+            cachedWorldComps = null;
             cachedWorldCompCount = -1;
             cachedTracker = null;
             cachedSnooze = null;
@@ -1305,14 +1307,16 @@ namespace Multiplayer.Compat
                 tracker = snooze = rate = null;
                 return;
             }
-            int count = w.components?.Count ?? -1;
-            bool needRefresh = !ReferenceEquals(w, cachedWorld) || count != cachedWorldCompCount
+            var comps = w.components;
+            int count = comps?.Count ?? -1;
+            bool needRefresh = !ReferenceEquals(w, cachedWorld) || !ReferenceEquals(comps, cachedWorldComps) || count != cachedWorldCompCount
                 || (SemiRandomResearchCompat.trackerType != null && cachedTracker == null)
                 || (SemiRandomResearchCompat.snoozeType != null && cachedSnooze == null)
                 || (SemiRandomResearchCompat.rateType != null && cachedRate == null);
             if (needRefresh)
             {
                 cachedWorld = w;
+                cachedWorldComps = comps;
                 cachedWorldCompCount = count;
                 cachedTracker = SemiRandomResearchCompat.trackerType == null ? null : w.GetComponent(SemiRandomResearchCompat.trackerType);
                 cachedSnooze = SemiRandomResearchCompat.snoozeType == null ? null : w.GetComponent(SemiRandomResearchCompat.snoozeType);
@@ -1321,6 +1325,37 @@ namespace Multiplayer.Compat
             tracker = cachedTracker;
             snooze = cachedSnooze;
             rate = cachedRate;
+        }
+
+        private static bool IsLiveTrackerEmpty()
+        {
+            EnsureWorldComps(out var tracker, out var snooze, out var rate);
+            if (tracker != null)
+            {
+                var avail = GetField(tracker, SemiRandomResearchCompat.gCurrentAvailableProjects, SemiRandomResearchCompat.fCurrentAvailableProjects);
+                if (avail != null && avail.Count > 0) return false;
+                var cur = GetField(tracker, SemiRandomResearchCompat.gCurrentProjects, SemiRandomResearchCompat.fCurrentProjects);
+                if (cur != null && cur.Count > 0) return false;
+                var offered = GetField(tracker, SemiRandomResearchCompat.gLastOfferedProjects, SemiRandomResearchCompat.fLastOfferedProjects);
+                if (offered != null && offered.Count > 0) return false;
+                var add = GetField(tracker, SemiRandomResearchCompat.gAdditionalAvailableProjects, SemiRandomResearchCompat.fAdditionalAvailableProjects);
+                if (add != null && add.Count > 0) return false;
+                var notChosen = GetField(tracker, SemiRandomResearchCompat.gNotChosenProjects, SemiRandomResearchCompat.fNotChosenProjects);
+                if (notChosen != null && notChosen.Count > 0) return false;
+                var hist = GetField(tracker, SemiRandomResearchCompat.gCompletedHistory, SemiRandomResearchCompat.fCompletedHistory);
+                if (hist != null && hist.Count > 0) return false;
+            }
+            if (snooze != null)
+            {
+                var sn = GetField(snooze, SemiRandomResearchCompat.gSnoozedProjects, SemiRandomResearchCompat.fSnoozedProjects);
+                if (sn != null && sn.Count > 0) return false;
+            }
+            if (rate != null)
+            {
+                var gr = GetField(rate, SemiRandomResearchCompat.gGlobalRateSamples, SemiRandomResearchCompat.fGlobalRateSamples);
+                if (gr != null && gr.Count > 0) return false;
+            }
+            return true;
         }
 
         public Dictionary<int, SrrFactionRecord> records = new Dictionary<int, SrrFactionRecord>();
@@ -1470,7 +1505,7 @@ namespace Multiplayer.Compat
                 if (activeFactionId == target.loadID)
                     return;
             }
-            else if (activeFactionId == -1 && liveIsEmpty)
+            else if (activeFactionId == -1 && liveIsEmpty && IsLiveTrackerEmpty())
             {
                 return;
             }
@@ -2516,6 +2551,19 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static bool IsLivePetoEmpty()
+        {
+            var m = PetoProgressionCompat.gMasteredEras != null
+                ? PetoProgressionCompat.gMasteredEras()
+                : PetoProgressionCompat.fMasteredEras?.GetValue(null) as HashSet<TechLevel>;
+            if (m != null && m.Count > 0) return false;
+            var p = PetoProgressionCompat.gPendingMasteryEras != null
+                ? PetoProgressionCompat.gPendingMasteryEras()
+                : PetoProgressionCompat.fPendingMasteryEras?.GetValue(null) as HashSet<TechLevel>;
+            if (p != null && p.Count > 0) return false;
+            return true;
+        }
+
         internal void RegisterPendingMasteryForFaction(Faction f, TechLevel tl)
         {
             if (f == null || !f.IsPlayer || TribalsEraStore.IsSpectator(f)) return;
@@ -2543,7 +2591,7 @@ namespace Multiplayer.Compat
                 if (activeFactionId == target.loadID)
                     return;
             }
-            else if (activeFactionId == -1 && liveIsEmpty)
+            else if (activeFactionId == -1 && liveIsEmpty && IsLivePetoEmpty())
             {
                 return;
             }

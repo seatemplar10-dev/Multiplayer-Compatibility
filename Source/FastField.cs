@@ -72,7 +72,7 @@ namespace Multiplayer.Compat
 
         internal static Func<TVal> MakeStaticGetter<TVal>(FieldInfo field)
         {
-            if (field == null || !field.IsStatic || field.DeclaringType == null)
+            if (field == null || !field.IsStatic || field.IsLiteral || field.DeclaringType == null)
                 return null;
             if (!ValidateReadType(field.FieldType, typeof(TVal)))
                 return null;
@@ -155,7 +155,7 @@ namespace Multiplayer.Compat
         internal static Func<object, TResult> MakeInstanceFunc0<TResult>(MethodInfo method)
         {
             if (method == null || method.IsStatic || method.ContainsGenericParameters || method.DeclaringType == null || method.DeclaringType.IsValueType
-                || method.GetParameters().Length != 0 || !ValidateReadType(method.ReturnType, typeof(TResult)))
+                || method.ReturnType == typeof(void) || method.GetParameters().Length != 0 || !ValidateReadType(method.ReturnType, typeof(TResult)))
                 return null;
 
             try
@@ -214,18 +214,26 @@ namespace Multiplayer.Compat
 
         private static bool ValidateReadType(Type sourceType, Type targetType)
         {
+            if (sourceType == typeof(void) || targetType == typeof(void)) return false;
             if (sourceType == targetType) return true;
             if (sourceType.IsValueType) return !targetType.IsValueType && targetType.IsAssignableFrom(sourceType);
             if (targetType.IsValueType) return false;
-            return true;
+            return targetType.IsAssignableFrom(sourceType)
+                || sourceType.IsAssignableFrom(targetType)
+                || (sourceType.IsInterface && !targetType.IsSealed)
+                || (targetType.IsInterface && !sourceType.IsSealed);
         }
 
         private static bool ValidateWriteType(Type sourceType, Type targetType)
         {
+            if (sourceType == typeof(void) || targetType == typeof(void)) return false;
             if (sourceType == targetType) return true;
             if (targetType.IsValueType) return !sourceType.IsValueType && sourceType.IsAssignableFrom(targetType);
             if (sourceType.IsValueType) return false;
-            return true;
+            return targetType.IsAssignableFrom(sourceType)
+                || sourceType.IsAssignableFrom(targetType)
+                || (sourceType.IsInterface && !targetType.IsSealed)
+                || (targetType.IsInterface && !sourceType.IsSealed);
         }
 
         private static void EmitConvertOut(ILGenerator il, Type sourceType, Type targetType)

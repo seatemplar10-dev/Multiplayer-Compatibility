@@ -189,6 +189,7 @@ namespace Multiplayer.Compat
         {
             suppressDef = null;
             inSwap = false;
+            mirrorByDefScratch?.Clear();
             if (!startupPristineCaptured) return;
             foreach (var kv in startupPristine)
             {
