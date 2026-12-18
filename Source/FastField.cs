@@ -99,7 +99,7 @@ namespace Multiplayer.Compat
 
         internal static Action<TVal> MakeStaticSetter<TVal>(FieldInfo field)
         {
-            if (field == null || !field.IsStatic || field.IsInitOnly || field.DeclaringType == null)
+            if (field == null || !field.IsStatic || field.IsInitOnly || field.IsLiteral || field.DeclaringType == null)
                 return null;
             if (!ValidateWriteType(typeof(TVal), field.FieldType))
                 return null;

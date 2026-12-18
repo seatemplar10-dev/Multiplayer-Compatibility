@@ -42,6 +42,7 @@ namespace Multiplayer.Compat
             }
 
             Wave1PlatformDeterminism.InstallMpEngineHooks(harmony);
+            Field1wSimTpsPack.Install(harmony);
             MpCompatLoader.Load(content);
             harmony.PatchAll();
             // FIXES row 305: a message from another player's tick or command is not drawn or played here (ForeignFactionMessages.cs)

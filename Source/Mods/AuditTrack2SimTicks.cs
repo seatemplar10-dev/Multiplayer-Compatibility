@@ -1491,10 +1491,15 @@ namespace Multiplayer.Compat
         }
     }
 
-    // 19e. makinglovetomy.warqueenmechwife.allnightlong — SEX_GenerateMechanitorBases & SEX_MassMindManager Find.CurrentMap
+    // 19e. makinglovetomy.warqueenmechwife.allnightlong — SEX_GenerateMechanitorBases & SEX_MassMindManager Find.CurrentMap + TPS counter reset
     [MpCompatFor("makinglovetomy.warqueenmechwife.allnightlong")]
     internal class Track2WarqueenMech
     {
+        private static FieldInfo fMassMindTicks;
+        private static FieldInfo fTicksUntilCheck;
+        private static MethodInfo mIsAnyColonist;
+        private static MethodInfo mConsequences;
+
         public Track2WarqueenMech(ModContentPack mod)
         {
             Track2SimHelpers.TryPatch("SexWithWarqueenMech", () =>
@@ -1507,15 +1512,56 @@ namespace Multiplayer.Compat
                 else
                     Log.Warning($"{Track2SimHelpers.Tag} SexWithWarqueenMech: SEX_GenerateMechanitorBases.WorldComponentTick not found");
 
-                var massMind = AccessTools.DeclaredMethod("SexWithWarqueenMech.SEX_MassMindManager:ConsequencesOfMyActions");
+                var massMindType = AccessTools.TypeByName("SexWithWarqueenMech.SEX_MassMindManager");
+                var massMind = massMindType == null ? null : AccessTools.DeclaredMethod(massMindType, "ConsequencesOfMyActions");
                 if (massMind != null && Track2SimHelpers.PatchCurrentMapWithStaticHelper("SexWithWarqueenMech", massMind,
                     AccessTools.Method(typeof(Track2SimHelpers), nameof(Track2SimHelpers.DeterministicHomeMap))))
                     patched++;
                 else
                     Log.Warning($"{Track2SimHelpers.Tag} SexWithWarqueenMech: SEX_MassMindManager.ConsequencesOfMyActions not found");
 
+                // FIELD1w TPS: SEX_MassMindManager.WorldComponentTick never resets massMindTicks when no colonist taps MassMind,
+                // causing PawnsFinder scans on every single world tick forever (~4.5 ms). Reset unconditionally on interval.
+                var mmTick = massMindType == null ? null : AccessTools.DeclaredMethod(massMindType, "WorldComponentTick", Type.EmptyTypes);
+                fMassMindTicks = massMindType == null ? null : AccessTools.Field(massMindType, "massMindTicks");
+                fTicksUntilCheck = massMindType == null ? null : AccessTools.Field(massMindType, "ticksUntilMassMindCheck");
+                mIsAnyColonist = massMindType == null ? null : AccessTools.Method(massMindType, "IsAnyColonistTappingIntoMassMind", Type.EmptyTypes);
+                mConsequences = massMind;
+                if (mmTick != null && fMassMindTicks != null && fTicksUntilCheck != null && mIsAnyColonist != null && mConsequences != null)
+                {
+                    MpCompat.harmony.Patch(mmTick, prefix: new HarmonyMethod(typeof(Track2WarqueenMech), nameof(PreMassMindTick)) { priority = Priority.First });
+                    Log.Message("[MPCompat - FIELD1w TPS] SexWithWarqueenMech: SEX_MassMindManager.WorldComponentTick counter reset active.");
+                }
+
                 Log.Message($"{Track2SimHelpers.Tag} SexWithWarqueenMech: patched {patched} of 2 Find.CurrentMap sites");
             });
+        }
+
+        private static bool PreMassMindTick(object __instance)
+        {
+            if (Faction.OfMechanoids != null && Faction.OfMechanoids.deactivated)
+                return false;
+
+            int ticks = (int)fMassMindTicks.GetValue(__instance) + 1;
+            int interval = (int)fTicksUntilCheck.GetValue(__instance);
+            if (interval <= 0)
+            {
+                interval = 20000;
+                fTicksUntilCheck.SetValue(__instance, interval);
+            }
+
+            if (ticks < interval)
+            {
+                fMassMindTicks.SetValue(__instance, ticks);
+                return false;
+            }
+
+            fMassMindTicks.SetValue(__instance, 0);
+            if ((bool)mIsAnyColonist.Invoke(__instance, null) && Rand.Value < 0.01f)
+            {
+                mConsequences.Invoke(__instance, null);
+            }
+            return false;
         }
 
         private static Map MechanitorCheckMap()

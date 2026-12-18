@@ -69,6 +69,9 @@ namespace Multiplayer.Compat
             Gate(assemblies, "BlueprintLoader", "LoadWholeBlueprintAtPath", nameof(PreNullObject));
             Gate(assemblies, "BlueprintLoader", "LoadRandomBlueprintPartAtPath", nameof(PreNullObject));
             Gate(assemblies, "GenStep_ScatterRealRuins", "Generate", nameof(PreScatterRealRuins));
+            // FIELD1w (S4-11): RealRuins 1.7 patches GenStep_ScatterRuinsSimple.ScatterAt based on unsynced per-PC
+            // preserveStandardRuins setting. Force it to always allow vanilla ScatterRuinsSimple deterministically in MP.
+            PatchVanillaRuinsScatterGate(assemblies);
             // Older build: GenStep_ScatterPOIRuins declares Generate. Newer build: it inherits GenStep_RealRuinsSite.Generate (Large / Medium
             // ruins share it), so that one is patched and the prefix skips only instances of the POI class.
             if (GatePoi(assemblies) == 0)
@@ -196,20 +199,45 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        // The original is: preserveStandardRuins -> vanilla ScatterRuinsSimple; StoredSnapshotsCount() < 10 -> log and return; ...the real scatter.
+        // FIELD1w (S4-11): In RealRuins 1.7, vanilla GenStep_ScatterRuinsSimple runs via its own GenStep (gated by
+        // RealRuins+GenStep_ScatterRuinsSimple_ScatterAt_Patch on unsynced per-PC preserveStandardRuins). We force that
+        // patch to return true in MP (so vanilla ruins always scatter deterministically across peers) and do NOT invoke
+        // a duplicate GenStep_ScatterRuinsSimple here.
+        private static void PatchVanillaRuinsScatterGate(List<Assembly> assemblies)
+        {
+            foreach (var asm in assemblies)
+            {
+                var outer = asm.GetType(ns + "RealRuins", false);
+                var nested = outer?.GetNestedType("GenStep_ScatterRuinsSimple_ScatterAt_Patch", BindingFlags.Public | BindingFlags.NonPublic);
+                var pre = nested == null ? null : AccessTools.DeclaredMethod(nested, "Prefix");
+                if (pre == null) continue;
+                try
+                {
+                    MpCompat.harmony.Patch(pre, prefix: new HarmonyMethod(typeof(RealRuinsPerPcFiles), nameof(PreAllowVanillaRuinsScatter)) { priority = Priority.First });
+                    Log.Message($"MPCompat :: Real Ruins: deterministic vanilla ScatterRuinsSimple gate active in {asm.GetName().Name} (S4-11).");
+                }
+                catch (Exception e)
+                {
+                    Log.Warning($"MPCompat :: Real Ruins: could not patch GenStep_ScatterRuinsSimple_ScatterAt_Patch in {asm.GetName().Name}: {e.Message}");
+                }
+            }
+        }
+
+        private static bool PreAllowVanillaRuinsScatter(ref bool __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            __result = true;
+            return false;
+        }
+
         private static bool PreScatterRealRuins(GenStep __instance, Map map, GenStepParams parms)
         {
             if (!MP.IsInMultiplayer) return true;
 
-            var settings = __instance.GetType().Assembly.GetType(ns + "RealRuins_ModSettings", false);
-            var preserve = settings != null && AccessTools.Field(settings, "preserveStandardRuins")?.GetValue(null) is true;
-            if (preserve)
-                new GenStep_ScatterRuinsSimple().Generate(map, parms);
-
             if (!announcedMapGen)
             {
                 announcedMapGen = true;
-                Log.Message("MPCompat :: Real Ruins: ruin scattering is off in multiplayer (its blueprint folder is different on every PC)");
+                Log.Message("MPCompat :: Real Ruins: ruin scattering is off in multiplayer (its blueprint folder is different on every PC); vanilla ScatterRuinsSimple runs deterministically.");
             }
             return false;
         }

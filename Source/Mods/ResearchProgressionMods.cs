@@ -591,7 +591,7 @@ namespace Multiplayer.Compat
             }
 
             harmony.Patch(AccessTools.Method(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld)),
-                prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreClearAllMapsAndWorld)));
+                postfix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreClearAllMapsAndWorld)));
             patched++;
 
             // 2. FactionContext hooks for per-faction swapping via MpLifecycleBridge
@@ -1990,7 +1990,7 @@ namespace Multiplayer.Compat
             patched++;
 
             harmony.Patch(AccessTools.Method(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld)),
-                prefix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PreClearAllMapsAndWorld)));
+                postfix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PreClearAllMapsAndWorld)));
             patched++;
 
             // 2. FactionContext hooks for per-faction State swap via MpLifecycleBridge

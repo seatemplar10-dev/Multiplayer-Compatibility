@@ -92,6 +92,12 @@ namespace Multiplayer.Compat
                 }
                 Log.Message($"{Tag}Isolated MP Rand in {matPatched}/3 Graphic_{{Random,Cluster,Flicker}}.get_MatSingle getters.");
 
+                // FIELD1w (S4-01): Verse.FishShadowComponent.MapComponentTick calls unbracketed body.GetHashCode() +
+                // FindFishFleckLocation (body.cells.RandomElement() early-exit loop over unsaved HashSet). Entire method is pure visual flecks.
+                var fishTick = AccessTools.DeclaredMethod(typeof(FishShadowComponent), nameof(FishShadowComponent.MapComponentTick), Type.EmptyTypes);
+                if (fishTick != null && Track2SMF.PatchPushPopRandMp(fishTick, "FishShadowComponent.MapComponentTick"))
+                    Log.Message(Tag + "Isolated MP Rand in Verse.FishShadowComponent.MapComponentTick (S4-01).");
+
                 // Post-load self-check over all loaded DefDatabases (including implied Blueprint_*/Frame_*/Corpse_*/Meat_* defs).
                 LongEventHandler.ExecuteWhenFinished(VerifyDefHashesPostLoad);
             }

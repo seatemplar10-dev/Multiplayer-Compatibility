@@ -172,18 +172,9 @@ namespace Multiplayer.Compat
         }
     }
 
-    [MpCompatFor("ninagoblin.alliesarehelpful")]
-    class FullG1AlliesHelpful
-    {
-        public FullG1AlliesHelpful(ModContentPack mod)
-        {
-            FullG1.EnsureClearHook();
-            var m = AccessTools.Method("PawnTendAndRescuePatch:Postfix");
-            if (m == null) { Log.Error(FullG1.Tag + "alliesarehelpful: PawnTendAndRescuePatch.Postfix not found"); return; }
-            MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(FullG1), nameof(FullG1.TendPre)), finalizer: new HarmonyMethod(typeof(FullG1), nameof(FullG1.TendFin)));
-            Log.Message(FullG1.Tag + "alliesarehelpful: tend/rescue caches use the pawn map and absolute buckets registered");
-        }
-    }
+    // Retired in FIELD1w: consolidated into AlliesAreHelpfulFull1127 (FullL1_3.cs), which provides per-map bucketed caches,
+    // Find.CurrentMap transpilation without currentMapIndex mutation, early ally filtering, and FreeColonistsAndPrisonersSpawned.
+    // class FullG1AlliesHelpful removed so it cannot conflict with AlliesAreHelpfulFull1127.
 
     [MpCompatFor("natsuki.manipulatorbeam")]
     class FullG1ManipulatorBeam

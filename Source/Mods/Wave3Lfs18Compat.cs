@@ -797,20 +797,16 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>[LFS] UI Rethemed - Animals (P12: BatchChanges medCare, P13: AutoSlaughterWindow -> vanilla in MP,
-    /// Council: AnimalHandlers.Set synced + CompAnimalHandler multifaction/render/save-time handler wipe guarded).</summary>
+    /// <summary>[LFS] UI Rethemed - Animals (P12: BatchChanges medCare, P13: AutoSlaughterWindow -> vanilla in MP).
+    /// Note: AnimalHandlers.Set & CompAnimalHandler.{get_Handler, PostExposeData} are consolidated in Wave2UiRethemedAnimals (FIELD1w S4-20).</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.animals")]
     public class Wave3Lfs18Animals
     {
-        private static FastInvokeHandler animalHandlersSetInvoker;
-        private static FieldInfo compHandlerField;
-
         public Wave3Lfs18Animals(ModContentPack mod)
         {
             try
             {
                 Wave3Lfs18Shared.EnsureSharedSyncs();
-                MP.RegisterSyncMethod(typeof(Wave3Lfs18Animals), nameof(SyncSetAnimalHandler));
                 int patched = 0;
 
                 // P12: BatchChanges medCare lambda.
@@ -830,40 +826,7 @@ namespace Multiplayer.Compat
                     patched++;
                 }
 
-                // Council: AnimalHandlers.Set(Pawn animal, Pawn handler) writes CompAnimalHandler.handler locally without sync.
-                var handlersT = AccessTools.TypeByName("UIRethemed.Animals.AnimalHandlers");
-                var setM = handlersT == null ? null : AccessTools.DeclaredMethod(handlersT, "Set", new[] { typeof(Pawn), typeof(Pawn) });
-                if (setM != null)
-                {
-                    animalHandlersSetInvoker = MethodInvoker.GetHandler(setM);
-                    MpCompat.harmony.Patch(setM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreAnimalHandlersSet)) { priority = Priority.First });
-                    patched++;
-                }
-
-                // Council: CompAnimalHandler.get_Handler (render/UI!) & PostExposeData (Saving!) check handler.Faction != Faction.OfPlayer
-                // and wipe handler = null, breaking Multifaction and mutating state from getters/saves.
-                var compT = AccessTools.TypeByName("UIRethemed.Animals.CompAnimalHandler");
-                if (compT != null)
-                {
-                    compHandlerField = AccessTools.DeclaredField(compT, "handler");
-                    if (compHandlerField != null)
-                    {
-                        var getHandlerM = AccessTools.PropertyGetter(compT, "Handler");
-                        if (getHandlerM != null)
-                        {
-                            MpCompat.harmony.Patch(getHandlerM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreCompGetHandler)) { priority = Priority.First });
-                            patched++;
-                        }
-                        var exposeM = AccessTools.DeclaredMethod(compT, "PostExposeData", Type.EmptyTypes);
-                        if (exposeM != null)
-                        {
-                            MpCompat.harmony.Patch(exposeM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreCompPostExposeData)) { priority = Priority.First });
-                            patched++;
-                        }
-                    }
-                }
-
-                Log.Message($"{Wave3Lfs18Shared.Tag}Animals: patched {patched} sites (BatchChanges medCare, AutoSlaughterWindow, AnimalHandlers.Set, CompAnimalHandler getter/expose).");
+                Log.Message($"{Wave3Lfs18Shared.Tag}Animals: patched {patched} sites (BatchChanges medCare, AutoSlaughterWindow; handler sync consolidated in Wave2UiRethemedAnimals).");
             }
             catch (Exception ex)
             {
@@ -871,84 +834,10 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static bool IsValidHandlerForParent(ThingComp comp, Pawn h)
-        {
-            if (h == null || h.Discarded || h.Dead || h.Destroyed)
-                return false;
-            var ownerFaction = comp?.parent?.Faction;
-            return ownerFaction != null && h.Faction == ownerFaction;
-        }
-
         private static bool PreAutoSlaughterFor(Map map, ref Window __result)
         {
             if (!MP.IsInMultiplayer) return true;
             __result = new Dialog_AutoSlaughter(map);
-            return false;
-        }
-
-        private static bool PreAnimalHandlersSet(Pawn animal, Pawn handler)
-        {
-            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || animal == null)
-                return true;
-            SyncSetAnimalHandler(animal, handler);
-            return false;
-        }
-
-        private static void SyncSetAnimalHandler(Pawn animal, Pawn handler)
-        {
-            if (animal == null || animal.Destroyed) return;
-            if (handler != null && (handler.Dead || handler.Destroyed || handler.Faction != animal.Faction))
-                return;
-            animalHandlersSetInvoker?.Invoke(null, animal, handler);
-        }
-
-        private static bool PreCompGetHandler(ThingComp __instance, ref Pawn __result)
-        {
-            if (!MP.IsInMultiplayer || __instance == null || compHandlerField == null)
-                return true;
-
-            var h = compHandlerField.GetValue(__instance) as Pawn;
-            if (h == null)
-            {
-                __result = null;
-                return false;
-            }
-            if (IsValidHandlerForParent(__instance, h))
-            {
-                __result = h;
-                return false;
-            }
-
-            // Invalid handler (dead/destroyed/changed faction): never mutate live field from render/UI (MP.InInterface).
-            if (!MP.InInterface)
-                compHandlerField.SetValue(__instance, null);
-            __result = null;
-            return false;
-        }
-
-        private static bool PreCompPostExposeData(ThingComp __instance)
-        {
-            if (!MP.IsInMultiplayer || __instance == null || compHandlerField == null)
-                return true;
-
-            if (Scribe.mode == LoadSaveMode.Saving)
-            {
-                var cur = compHandlerField.GetValue(__instance) as Pawn;
-                // Do NOT mutate live field during Saving; filter against parent.Faction (multifaction-safe).
-                Pawn toSave = IsValidHandlerForParent(__instance, cur) ? cur : null;
-                Scribe_References.Look(ref toSave, "UIRethemedAnimals_handler");
-            }
-            else if (Scribe.mode == LoadSaveMode.LoadingVars)
-            {
-                Pawn tmp = null;
-                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler");
-            }
-            else if (Scribe.mode == LoadSaveMode.ResolvingCrossRefs)
-            {
-                Pawn tmp = null;
-                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler");
-                compHandlerField.SetValue(__instance, tmp);
-            }
             return false;
         }
     }

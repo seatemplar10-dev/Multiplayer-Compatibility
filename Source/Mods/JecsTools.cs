@@ -90,8 +90,45 @@ namespace Multiplayer.Compat
                 }
             }
 
+            // FIELD1w TPS: JecsTools.HarmonyPatches.Scenario_TickScenario_Postfix calls ConcurrentDictionary.Clear()
+            // every world tick (~8.5 ms locking all buckets + allocating Tables even when empty). Track dirty flag on ApplyKnockback.
+            PatchKnockbackTickClear();
+
             if (Prefs.DevMode)
                 Log.Message($"Patched {patchedElementsCount} out of {totalPatchCount} elements of JecsTools.");
+        }
+
+        private static volatile bool knockbackDirty;
+
+        private static void PatchKnockbackTickClear()
+        {
+            try
+            {
+                var hpType = AccessTools.TypeByName("JecsTools.HarmonyPatches");
+                var kbType = AccessTools.TypeByName("JecsTools.HediffComp_Knockback");
+                var mTick = hpType == null ? null : AccessTools.DeclaredMethod(hpType, "Scenario_TickScenario_Postfix", Type.EmptyTypes);
+                var mApply = kbType == null ? null : AccessTools.DeclaredMethod(kbType, "ApplyKnockback");
+                if (mTick == null || mApply == null) return;
+
+                MpCompat.harmony.Patch(mApply, prefix: new HarmonyMethod(typeof(JecsTools), nameof(PreApplyKnockback)) { priority = Priority.First });
+                MpCompat.harmony.Patch(mTick, prefix: new HarmonyMethod(typeof(JecsTools), nameof(PreScenarioTickScenarioPostfix)) { priority = Priority.First });
+                Track2SMF.RegisterReset(() => knockbackDirty = true);
+                Log.Message("[MPCompat - FIELD1w TPS] JecsTools: knockbackLastTicks dirty-flag guard active.");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] JecsTools knockback guard failed: " + ex.Message);
+            }
+        }
+
+        private static void PreApplyKnockback() => knockbackDirty = true;
+
+        private static bool PreScenarioTickScenarioPostfix()
+        {
+            if (!knockbackDirty)
+                return false;
+            knockbackDirty = false;
+            return true;
         }
 
         #endregion

@@ -1601,11 +1601,22 @@ namespace Multiplayer.Compat
         {
             if (setMethod == null) return;
             Pawn animal = FindPawnById(animalId);
-            if (animal == null) return;
+            if (animal == null || animal.Destroyed) return;
             Pawn handler = handlerId >= 0 ? FindPawnById(handlerId) : null;
+            if (handlerId >= 0 && handler == null) return; // handler died/vanished in flight: do not silently wipe existing handler
+            if (handler != null && (handler.Discarded || handler.Dead || handler.Destroyed || handler.Faction != animal.Faction))
+                return;
             inSyncSet = true;
             try { setMethod.Invoke(null, new object[] { animal, handler }); }
             finally { inSyncSet = false; }
+        }
+
+        private static bool IsValidHandlerForParent(ThingComp comp, Pawn h)
+        {
+            if (h == null || h.Discarded || h.Dead || h.Destroyed)
+                return false;
+            Faction owner = comp?.parent?.Faction;
+            return owner != null && h.Faction == owner;
         }
 
         private static Pawn FindPawnById(int thingId)
@@ -1635,9 +1646,7 @@ namespace Multiplayer.Compat
                 return false;
             }
 
-            Faction owner = __instance.parent?.Faction ?? Faction.OfPlayer;
-            bool gone = h.Dead || h.Destroyed || h.Faction != owner;
-            if (!gone)
+            if (IsValidHandlerForParent(__instance, h))
             {
                 __result = h;
                 return false;
@@ -1667,19 +1676,28 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || __instance == null || handlerField == null)
                 return true;
 
-            var h = handlerField.GetValue(__instance) as Pawn;
             if (Scribe.mode == LoadSaveMode.Saving)
             {
                 // Never mutate live state on the saving peer only; pass a filtered local to Scribe_References.
-                Faction owner = __instance.parent?.Faction;
-                bool gone = h != null && (h.Discarded || h.Dead || h.Destroyed || (owner != null && h.Faction != owner));
-                Pawn toSave = gone ? null : h;
+                var h = handlerField.GetValue(__instance) as Pawn;
+                Pawn toSave = IsValidHandlerForParent(__instance, h) ? h : null;
                 Scribe_References.Look(ref toSave, "UIRethemedAnimals_handler", false);
                 return false;
             }
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                Pawn tmp = null;
+                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler", false);
+                return false;
+            }
+            if (Scribe.mode == LoadSaveMode.ResolvingCrossRefs)
+            {
+                Pawn tmp = null;
+                Scribe_References.Look(ref tmp, "UIRethemedAnimals_handler", false);
+                handlerField.SetValue(__instance, tmp);
+                return false;
+            }
 
-            Scribe_References.Look(ref h, "UIRethemedAnimals_handler", false);
-            handlerField.SetValue(__instance, h);
             return false;
         }
     }

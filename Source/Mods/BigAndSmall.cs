@@ -436,6 +436,30 @@ namespace Multiplayer.Compat
 
         private static MethodInfo bsGetCache;
         private static FieldInfo geneGlobalCacheField, scalerTCacheField, scalerTDictCacheField;
+        private static FieldInfo injectedBsPawnCacheField;
+        private static bool injectedFieldSearched;
+
+        private static int ClearInjectedPawnCache(Pawn p)
+        {
+            if (!injectedFieldSearched)
+            {
+                injectedFieldSearched = true;
+                foreach (var f in typeof(Pawn).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (f.Name.IndexOf("BSPawnCache", StringComparison.Ordinal) >= 0)
+                    {
+                        injectedBsPawnCacheField = f;
+                        break;
+                    }
+                }
+            }
+            if (injectedBsPawnCacheField != null && injectedBsPawnCacheField.GetValue(p) != null)
+            {
+                injectedBsPawnCacheField.SetValue(p, null);
+                return 1;
+            }
+            return 0;
+        }
 
         // Runs on every PC when the synced command executes (p = the pawn read from the command, already renumbered).
         // The issuer's own intercepted call (page pawn, not executing a command) is left alone.
@@ -446,7 +470,7 @@ namespace Multiplayer.Compat
             try
             {
                 int caches = pawnCacheGetter == null
-                    ? 0
+                    ? ClearInjectedPawnCache(p)
                     : DropPawnKeys((IDictionary)pawnCacheGetter(), p) + DropPawnKeys((IDictionary)junkCacheField?.GetValue(null), p);
                 int scribed = DropCachesOf(scribedCacheProp?.GetValue(null), p);
                 int sched = DropFromScheduleOf(scheduleFullUpdateField, p) + DropFromScheduleOf(schedulePostUpdateField, p)

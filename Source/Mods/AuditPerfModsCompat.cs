@@ -8,6 +8,8 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using RimWorld.Planet;
+using UnityEngine;
 using Verse;
 using Verse.AI;
 using Verse.Profile;
@@ -53,11 +55,42 @@ namespace Multiplayer.Compat
                         prefix: new HarmonyMethod(typeof(AuditSlowerPawnTickRate), nameof(PreMineDoDamagePatch)));
                     Log.Message("[MPCompat - PerfMods] SlowerPawnTickRate: multifaction JobDriver_Mine guard active");
                 }
+
+                // FIELD1w safety hardening: (1) clamp non-animal UpdateRateTicks <= 15 so unviewed maps (VTR=15) never hit
+                // delta=45/60 and break IsHashIntervalTick(15/30/50, delta); (2) lock settings window in MP against mid-session desync.
+                var mUpdateRate = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.UpdateRateTicks));
+                if (mUpdateRate != null)
+                {
+                    MpCompat.harmony.Patch(mUpdateRate,
+                        postfix: new HarmonyMethod(typeof(AuditSlowerPawnTickRate), nameof(PostClampPawnUpdateRate)) { priority = Priority.Last });
+                }
+                var mSettings = AccessTools.DeclaredMethod("SlowerPawnTickRate.SlowerPawnTickRateSettings:DoSettingsWindowContents", new[] { typeof(Rect) })
+                    ?? AccessTools.DeclaredMethod("SlowerPawnTickRate.SlowerPawnTickRateMod:DoSettingsWindowContents", new[] { typeof(Rect) });
+                if (mSettings != null)
+                {
+                    MpCompat.harmony.Patch(mSettings,
+                        prefix: new HarmonyMethod(typeof(AuditSlowerPawnTickRate), nameof(PreSettingsWindow)) { priority = Priority.First });
+                }
+                Log.Message($"[MPCompat - FIELD1w TPS] SlowerPawnTickRate: non-animal <=15 clamp + MP settings lock active (settingsLocked={mSettings != null}).");
             }
             catch (Exception e)
             {
                 Log.Warning($"[MPCompat - PerfMods] SlowerPawnTickRate guard failed: {e.GetType().Name}: {e.Message}");
             }
+        }
+
+        private static void PostClampPawnUpdateRate(Pawn __instance, ref int __result)
+        {
+            if (__result > 15 && __instance?.RaceProps != null && !__instance.RaceProps.Animal)
+                __result = 15;
+        }
+
+        private static bool PreSettingsWindow(Rect inRect)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            Widgets.Label(inRect, "Multiplayer: Slower Pawn Tick Rate settings affect simulation timing and must match on every PC. Change them in single player and sync configs before hosting.");
+            return false;
         }
 
         private static bool PreMineDoDamagePatch(
@@ -316,23 +349,74 @@ namespace Multiplayer.Compat
                     Log.Message($"[MPCompat - PerfMods] PerformanceOptimizer: added {extra.Length} Waylith/MP assemblies to FasterGetCompReplacement skip list");
                 }
 
+                // FIELD1w TPS: redirect PerformanceOptimizer's 7 FasterGetCompReplacement MethodInfo fields to our
+                // lock-free, count-validated, negative-caching SafeComponentCache BEFORE PO.Initialize() transpiles callers.
+                SwapFasterGetCompMethods(tFast);
+
                 // Install AFTER StaticConstructorOnStartupUtility.CallAll() and AFTER PerformanceOptimizer applies its patches.
                 // (LongEventHandler.ExecuteWhenFinished from Mod ctor runs FIFO *before* CallAll / PO.Initialize.)
                 var poInit = AccessTools.DeclaredMethod("PerformanceOptimizer.PerformanceOptimizerSettings:Initialize");
                 if (poInit != null)
                 {
                     MpCompat.harmony.Patch(poInit,
+                        prefix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(PrePoInitialize)) { priority = Priority.First },
                         postfix: new HarmonyMethod(typeof(AuditPerformanceOptimizer17), nameof(InstallCalculableRecipeCache)) { priority = Priority.Last });
                 }
                 else
                 {
                     LongEventHandler.ExecuteWhenFinished(InstallCalculableRecipeCache);
                 }
+
+                var mResetStatic = AccessTools.DeclaredMethod("PerformanceOptimizer.PerformanceOptimizerMod:ResetStaticData", Type.EmptyTypes);
+                if (mResetStatic != null)
+                    MpCompat.harmony.Patch(mResetStatic, postfix: new HarmonyMethod(typeof(SafeComponentCache), nameof(SafeComponentCache.ClearAll)));
+                var mClearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+                if (mClearAll != null)
+                    MpCompat.harmony.Patch(mClearAll, postfix: new HarmonyMethod(typeof(SafeComponentCache), nameof(SafeComponentCache.ClearAll)));
+                var mMapDeinit = AccessTools.DeclaredMethod(typeof(MapDeiniter), nameof(MapDeiniter.Deinit));
+                if (mMapDeinit != null)
+                    MpCompat.harmony.Patch(mMapDeinit, postfix: new HarmonyMethod(typeof(SafeComponentCache), nameof(SafeComponentCache.ClearMaps)));
             }
             catch (Exception e)
             {
                 Log.Warning($"[MPCompat - PerfMods] PerformanceOptimizer 1.7 guard failed: {e.GetType().Name}: {e.Message}");
             }
+        }
+
+        private static bool fastCompSwapped;
+
+        private static void PrePoInitialize()
+        {
+            if (!fastCompSwapped)
+                SwapFasterGetCompMethods(AccessTools.TypeByName("PerformanceOptimizer.Optimization_FasterGetCompReplacement"));
+        }
+
+        private static void SwapFasterGetCompMethods(Type tFast)
+        {
+            if (tFast == null || fastCompSwapped) return;
+            int swapped = 0;
+            swapped += SwapField(tFast, "genericMapGetComp", nameof(SafeComponentCache.GetMapComponentFast));
+            swapped += SwapField(tFast, "genericWorldGetComp", nameof(SafeComponentCache.GetWorldComponentFast));
+            swapped += SwapField(tFast, "genericGameGetComp", nameof(SafeComponentCache.GetGameComponentFast));
+            swapped += SwapField(tFast, "genericHediffTryGetComp", nameof(SafeComponentCache.TryGetHediffCompFast));
+            swapped += SwapField(tFast, "genericWorldObjectGetComp", nameof(SafeComponentCache.GetWorldObjectCompFast));
+            swapped += SwapField(tFast, "genericThingDefCompProps", nameof(SafeComponentCache.GetThingDefPropsFast));
+            swapped += SwapField(tFast, "genericHediffDefCompProps", nameof(SafeComponentCache.GetHediffDefPropsFast));
+            if (swapped > 0)
+            {
+                fastCompSwapped = true;
+                Log.Message($"[MPCompat - FIELD1w TPS] PerformanceOptimizer: redirected {swapped}/7 FasterGetCompReplacement targets to worker-safe negative-caching SafeComponentCache.");
+            }
+        }
+
+        private static int SwapField(Type tFast, string fieldName, string methodName)
+        {
+            var f = AccessTools.Field(tFast, fieldName);
+            var m = AccessTools.DeclaredMethod(typeof(SafeComponentCache), methodName);
+            if (f == null || m == null || f.FieldType != typeof(MethodInfo))
+                return 0;
+            f.SetValue(null, m);
+            return 1;
         }
 
         private static void InstallCalculableRecipeCache()
@@ -429,32 +513,53 @@ namespace Multiplayer.Compat
             try
             {
                 var ranksType = AccessTools.TypeByName("Ares.Ranks");
-                var wallSettle = ranksType == null ? null : AccessTools.DeclaredMethod(ranksType, "WallSettle", Type.EmptyTypes);
-                if (wallSettle == null)
+                if (ranksType == null)
                     return;
 
-                replacedReads = 0;
+                // FIELD1w (S2-01): guard BOTH WallSettle (2.1.7+) AND WallOfficers (2.2.2+).
+                // Uses TribalsEraStore.IsSpectator (NEVER !x.Hidden — Vlad's Faction_36 Fist has hidden=True!).
+                string[] methods = { "WallSettle", "WallOfficers" };
                 var transpiler = new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(TranspileWallSettle));
-                MpCompat.harmony.Patch(wallSettle, transpiler: transpiler);
-
-                int initialReads = replacedReads;
-                if (initialReads == 0)
+                var prefix = new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(PreWallSettle)) { priority = Priority.First };
+                int guarded = 0;
+                for (int i = 0; i < methods.Length; i++)
                 {
-                    MpCompat.harmony.Unpatch(wallSettle, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
-                    Log.Warning("[MPCompat - PerfMods] AresCodex Ranks.WallSettle shape changed (0 AllFactionsListForReading reads); skipping FIELD1u WallSettle guard for forward-compat.");
-                    return;
+                    string name = methods[i];
+                    var target = AccessTools.DeclaredMethod(ranksType, name, Type.EmptyTypes);
+                    if (target == null)
+                        continue;
+
+                    replacedReads = 0;
+                    MpCompat.harmony.Patch(target, transpiler: transpiler);
+
+                    int initialReads = replacedReads;
+                    if (initialReads == 0)
+                    {
+                        MpCompat.harmony.Unpatch(target, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
+                        Log.Warning($"[MPCompat - PerfMods] AresCodex Ranks.{name} shape changed (0 AllFactionsListForReading reads); skipping Spectator guard.");
+                        continue;
+                    }
+
+                    var prefixToUse = target.ReturnType == typeof(bool)
+                        ? prefix
+                        : new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(PreWallVoid)) { priority = Priority.First };
+                    MpCompat.harmony.Patch(target, prefix: prefixToUse);
+                    guarded++;
+                    Log.Message($"[MPCompat - PerfMods] AresCodex Ranks.{name} guard active (spectator filter reads={initialReads}, ret={target.ReturnType.Name}, unsettled retry every 250 ticks).");
                 }
-
-                MpCompat.harmony.Patch(
-                    wallSettle,
-                    prefix: new HarmonyMethod(typeof(AuditAresCodexPerf), nameof(PreWallSettle)) { priority = Priority.First });
-
-                Log.Message($"[MPCompat - PerfMods] AresCodex Ranks.WallSettle guard active (spectator filter reads={initialReads}, unsettled retry every 250 ticks).");
             }
             catch (Exception e)
             {
-                Log.Warning($"[MPCompat - PerfMods] AresCodex WallSettle guard failed: {e.GetType().Name}: {e.Message}");
+                Log.Warning($"[MPCompat - PerfMods] AresCodex Wall guard failed: {e.GetType().Name}: {e.Message}");
             }
+        }
+
+        private static bool PreWallVoid()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            var tm = Find.TickManager;
+            return tm == null || tm.TicksGame % 250 == 0;
         }
 
         private static bool PreWallSettle(ref bool __result)

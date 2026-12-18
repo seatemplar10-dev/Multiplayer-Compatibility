@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Reflection;
 using HarmonyLib;
 using Multiplayer.API;
@@ -63,7 +64,44 @@ namespace Multiplayer.Compat
                 Log.Warning("MPCompat :: Tucked Furniture: TuckedFurnitureMod.DoSettingsWindowContents not found, the settings are not locked in Multiplayer");
             else
                 MpCompat.harmony.Patch(settingsWindow, prefix: new HarmonyMethod(typeof(TuckedFurniture), nameof(PreDoSettingsWindowContents)));
+
+            // FIELD1w TPS: memoize pure ThingDef check DubsBadHygieneCompatibility.IsBathroomFurniture (~9.2 ms saved).
+            var dbhType = AccessTools.TypeByName("TuckedFurniture.DubsBadHygieneCompatibility");
+            var mIsBathroom = dbhType == null ? null : AccessTools.DeclaredMethod(dbhType, "IsBathroomFurniture", new[] { typeof(ThingDef) });
+            if (mIsBathroom != null)
+            {
+                MpCompat.harmony.Patch(mIsBathroom,
+                    prefix: new HarmonyMethod(typeof(TuckedFurniture), nameof(PreIsBathroomFurniture)) { priority = Priority.First },
+                    postfix: new HarmonyMethod(typeof(TuckedFurniture), nameof(PostIsBathroomFurniture)) { priority = Priority.Last });
+                var mApply = AccessTools.DeclaredMethod(dbhType, "Apply");
+                if (mApply != null)
+                    MpCompat.harmony.Patch(mApply, postfix: new HarmonyMethod(typeof(TuckedFurniture), nameof(PostDbhApply)));
+                Log.Message("[MPCompat - FIELD1w TPS] TuckedFurniture: DubsBadHygieneCompatibility.IsBathroomFurniture memoized.");
+            }
         }
+
+        private static readonly ConcurrentDictionary<ThingDef, bool> bathroomFurnitureCache = new ConcurrentDictionary<ThingDef, bool>();
+
+        private static bool PreIsBathroomFurniture(ThingDef def, ref bool __result, out bool __state)
+        {
+            if (def == null) { __result = false; __state = false; return false; }
+            if (bathroomFurnitureCache.TryGetValue(def, out bool cached))
+            {
+                __result = cached;
+                __state = false;
+                return false;
+            }
+            __state = true;
+            return true;
+        }
+
+        private static void PostIsBathroomFurniture(ThingDef def, bool __result, bool __state)
+        {
+            if (__state && def != null)
+                bathroomFurnitureCache.TryAdd(def, __result);
+        }
+
+        private static void PostDbhApply() => bathroomFurnitureCache.Clear();
 
         // The mod's settings (path-cost thresholds, max offsets, untuck defaults, non-minifiable) feed the simulation and are per PC.
         // Locked while Multiplayer runs. Does not touch the synced "untuck when used" lambda, which writes the per-def overrides.

@@ -532,10 +532,11 @@ namespace Multiplayer.Compat
                     h.Patch(reopenM, prefix: new HarmonyMethod(typeof(PsycastSynergiesCompat), nameof(PreRosterReopenPick)) { priority = Priority.First });
             }
 
-            // --- Pillar J: Lifecycle cleanup on MP stop ---
+            // --- Pillar J: Lifecycle cleanup on MP stop & /joinpoint map/world reload (FIELD1w MEDIUM-1) ---
             var stopMp = AccessTools.Method("Multiplayer.Client.Multiplayer:StopMultiplayer");
             if (stopMp != null)
                 h.Patch(stopMp, finalizer: new HarmonyMethod(typeof(PsycastSynergiesCompat), nameof(StopMultiplayerFinalizer)));
+            Track2SMF.RegisterReset(StopMultiplayerFinalizer);
         }
 
         private static void PatchPilgrimStyleLambda(Harmony h)

@@ -1,9 +1,12 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using RimWorld.Planet;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -46,6 +49,16 @@ namespace Multiplayer.Compat
 
         private static FieldInfo rankSweepIndexF;
         private static FieldInfo rankSweepPawnsF;
+        private static MethodInfo rankCheckPawnM;
+        private static PropertyInfo core40kModSettingsP;
+        private static FieldInfo notifyOnRankEligibilityF;
+
+        private sealed class FactionCountCache
+        {
+            public int Tick = -1;
+            public readonly Dictionary<int, int> ByFaction = new Dictionary<int, int>(4);
+        }
+        private static readonly ConditionalWeakTable<object, FactionCountCache> colonistCountCaches = new ConditionalWeakTable<object, FactionCountCache>();
 
         public RimDark40kFramework(ModContentPack mod)
         {
@@ -55,22 +68,119 @@ namespace Multiplayer.Compat
                 ("Random gene / trait by weight", PatchRandomGeneAndTrait),
                 ("Chance to add each gene (dormant)", () => PatchSystemRand("Core40k.Gene_ChanceToAddEachGene", "SelectGeneToGive", true)),
                 ("Gender distribution (dormant)", () => PatchSystemRand("Core40k.GenderDistributionPatch", "Postfix", true)),
-                ("RankEligibilityNotifier multifaction & reset", PatchRankEligibilityNotifier));
+                ("RankEligibilityNotifier multifaction & reset", PatchRankEligibilityNotifier),
+                ("GameComponent_RankInfo per-faction colonist count cache (J1-05)", PatchRankInfoColonistCache));
+        }
+
+        private static void PatchRankInfoColonistCache()
+        {
+            var rankInfoT = AccessTools.TypeByName("Core40k.GameComponent_RankInfo");
+            var mGetCount = rankInfoT == null ? null : AccessTools.DeclaredMethod(rankInfoT, "GetColonistForCounting", Type.EmptyTypes);
+            var mRecount = rankInfoT == null ? null : AccessTools.DeclaredMethod(rankInfoT, "RecountRankLimits", Type.EmptyTypes);
+            if (mGetCount == null) return;
+
+            MpCompat.harmony.Patch(mGetCount, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreGetColonistForCounting)) { priority = Priority.First });
+            if (mRecount != null)
+                MpCompat.harmony.Patch(mRecount, postfix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PostRecountRankLimits)));
+            Log.Message(LogPrefix + "GameComponent_RankInfo.GetColonistForCounting keyed by (TicksGame, faction.loadID) in MP (J1-05).");
+        }
+
+        private static void PostRecountRankLimits(object __instance)
+        {
+            if (__instance != null && colonistCountCaches.TryGetValue(__instance, out var cache))
+            {
+                cache.Tick = -1;
+                cache.ByFaction.Clear();
+            }
+        }
+
+        private static bool PreGetColonistForCounting(object __instance, ref int __result)
+        {
+            if (!MP.IsInMultiplayer || __instance == null)
+                return true;
+
+            TickManager tm = Find.TickManager;
+            bool canCache = tm != null && !tm.Paused;
+            int ticks = tm?.TicksGame ?? -1;
+            int facId = Faction.OfPlayer?.loadID ?? -1;
+
+            var cache = colonistCountCaches.GetOrCreateValue(__instance);
+            if (canCache)
+            {
+                if (cache.Tick != ticks)
+                {
+                    cache.Tick = ticks;
+                    cache.ByFaction.Clear();
+                }
+                else if (cache.ByFaction.TryGetValue(facId, out int cached))
+                {
+                    __result = cached;
+                    return false;
+                }
+            }
+
+            int num = 0;
+            List<Map> maps = Find.Maps;
+            if (maps != null)
+            {
+                for (int i = 0; i < maps.Count; i++)
+                    num += maps[i].mapPawns.ColonistCount;
+            }
+            List<Caravan> caravans = Find.WorldObjects?.Caravans;
+            if (caravans != null)
+            {
+                for (int j = 0; j < caravans.Count; j++)
+                {
+                    Caravan caravan = caravans[j];
+                    if (caravan == null || !caravan.IsPlayerControlled)
+                        continue;
+                    List<Pawn> pawns = caravan.PawnsListForReading;
+                    for (int k = 0; k < pawns.Count; k++)
+                    {
+                        Faction faction = pawns[k]?.Faction;
+                        if (faction != null && faction.IsPlayer)
+                            num++;
+                    }
+                }
+            }
+
+            if (canCache)
+                cache.ByFaction[facId] = num;
+            __result = num;
+            return false;
         }
 
         private static void PatchRankEligibilityNotifier()
         {
             var notifierT = AccessTools.TypeByName("Core40k.RankEligibilityNotifier");
             if (notifierT == null) return;
-            var checkPawnM = AccessTools.DeclaredMethod(notifierT, "CheckPawn", new[] { typeof(Pawn), typeof(bool) });
-            if (checkPawnM != null)
+            rankCheckPawnM = AccessTools.DeclaredMethod(notifierT, "CheckPawn", new[] { typeof(Pawn), typeof(bool) });
+            if (rankCheckPawnM != null)
             {
-                MpCompat.harmony.Patch(checkPawnM,
+                MpCompat.harmony.Patch(rankCheckPawnM,
                     prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreCheckPawn)) { priority = Priority.First },
                     finalizer: new HarmonyMethod(typeof(RimDark40kFramework), nameof(FinCheckPawn)));
             }
             rankSweepIndexF = AccessTools.DeclaredField(notifierT, "sweepIndex");
             rankSweepPawnsF = AccessTools.DeclaredField(notifierT, "sweepPawns");
+
+            var utilsT = AccessTools.TypeByName("Core40k.Core40kUtils");
+            core40kModSettingsP = utilsT == null ? null : AccessTools.Property(utilsT, "ModSettings");
+            notifyOnRankEligibilityF = core40kModSettingsP?.PropertyType == null
+                ? null
+                : AccessTools.Field(core40kModSettingsP.PropertyType, "notifyOnRankEligibility");
+
+            var tickM = AccessTools.DeclaredMethod(notifierT, "Tick", Type.EmptyTypes);
+            var seedM = AccessTools.DeclaredMethod(notifierT, "SeedBaseline", Type.EmptyTypes);
+            if (tickM != null && rankCheckPawnM != null && rankSweepIndexF != null && rankSweepPawnsF != null)
+            {
+                MpCompat.harmony.Patch(tickM, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreNotifierTick)) { priority = Priority.First });
+            }
+            if (seedM != null && rankCheckPawnM != null)
+            {
+                MpCompat.harmony.Patch(seedM, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreNotifierSeedBaseline)) { priority = Priority.First });
+            }
+
             Track2SMF.RegisterReset(() =>
             {
                 try
@@ -80,7 +190,81 @@ namespace Multiplayer.Compat
                 }
                 catch { }
             });
-            Log.Message(LogPrefix + "RankEligibilityNotifier: CheckPawn faction context + /joinpoint cursor reset active.");
+            Log.Message(LogPrefix + "RankEligibilityNotifier: Multifaction Tick/SeedBaseline + CheckPawn faction context + /joinpoint cursor reset active (HIGH-2).");
+        }
+
+        private static List<Pawn> CollectAllRealPlayerColonists(bool excludeCryptosleep)
+        {
+            var result = new List<Pawn>();
+            var all = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
+            if (all == null) return result;
+            for (int i = 0; i < all.Count; i++)
+            {
+                Pawn p = all[i];
+                if (p == null || p.Dead || p.Destroyed || p.Faction == null || !p.Faction.IsPlayer || FullCust3.IsSpectator(p.Faction))
+                    continue;
+                // Multifaction-safe IsFreeColonist check (cannot call p.IsFreeColonist under Spectator Faction.OfPlayer!)
+                if (p.RaceProps == null || !p.RaceProps.Humanlike || p.HostFaction != null || p.IsSlave || p.IsSubhuman)
+                    continue;
+                if (excludeCryptosleep && p.InCryptosleep)
+                    continue;
+                result.Add(p);
+            }
+            result.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+            return result;
+        }
+
+        private static bool ShouldAnnounceRankEligibility()
+        {
+            try
+            {
+                object settings = core40kModSettingsP?.GetValue(null);
+                if (settings != null && notifyOnRankEligibilityF != null)
+                    return (bool)notifyOnRankEligibilityF.GetValue(settings);
+            }
+            catch { }
+            return true;
+        }
+
+        private static bool PreNotifierTick()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (Find.TickManager == null || Find.TickManager.TicksGame % 50 != 0)
+                return false;
+
+            // Deterministic absolute slice (TicksGame / 50) % 25 so mid-session /joinpoint clients stay 100% aligned with Host!
+            int slice = (Find.TickManager.TicksGame / 50) % 25;
+            var pawns = CollectAllRealPlayerColonists(excludeCryptosleep: true);
+            if (pawns.Count == 0)
+                return false;
+
+            int perSlice = (pawns.Count + 25 - 1) / 25;
+            int start = slice * perSlice;
+            if (start >= pawns.Count)
+                return false;
+            int end = Math.Min(start + perSlice, pawns.Count);
+
+            // Always run CheckPawn deterministically on every peer so announcedEligibleRanks stays identical across PCs;
+            // only gate the local toast message on local ModSettings.notifyOnRankEligibility.
+            bool announce = ShouldAnnounceRankEligibility();
+            for (int i = start; i < end; i++)
+            {
+                Pawn p = pawns[i];
+                if (p != null && !p.Dead && !p.Destroyed)
+                    rankCheckPawnM.Invoke(null, new object[] { p, announce });
+            }
+            return false;
+        }
+
+        private static bool PreNotifierSeedBaseline()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            var pawns = CollectAllRealPlayerColonists(excludeCryptosleep: false);
+            for (int i = 0; i < pawns.Count; i++)
+                rankCheckPawnM.Invoke(null, new object[] { pawns[i], false });
+            return false;
         }
 
         private static void PreCheckPawn(Pawn pawn, out bool __state)

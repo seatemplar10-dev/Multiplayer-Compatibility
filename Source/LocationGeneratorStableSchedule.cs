@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -29,6 +30,8 @@ namespace Multiplayer.Compat
         private const string LogPrefix = "[MPCompat] row 424: ";
         private static bool installed;
 
+        private static FieldInfo layerListField;
+
         public static void Install(Harmony harmony)
         {
             if (installed) return;
@@ -39,7 +42,24 @@ namespace Multiplayer.Compat
                 return;
             }
             harmony.Patch(target, transpiler: new HarmonyMethod(typeof(LocationGeneratorStableSchedule), nameof(Transpiler)));
+
+            // FIELD1w (S4-02): WorldComponent_LocationGenerator.LayerList is static and never cleared across reloads,
+            // duplicating [A, B, A, B] entries and skewing RandomElementByWeight cumulative intervals after reload.
+            layerListField = AccessTools.DeclaredField(typeof(WorldComponent_LocationGenerator), "LayerList");
+            var ctor = AccessTools.Constructor(typeof(WorldComponent_LocationGenerator), new[] { typeof(World) });
+            if (layerListField != null && ctor != null)
+            {
+                harmony.Patch(ctor, prefix: new HarmonyMethod(typeof(LocationGeneratorStableSchedule), nameof(ClearLayerList)));
+                Track2SMF.RegisterReset(ClearLayerList);
+                Log.Message(LogPrefix + "WorldComponent_LocationGenerator.LayerList reload-dedup guard active (S4-02).");
+            }
             installed = true;
+        }
+
+        private static void ClearLayerList()
+        {
+            try { (layerListField?.GetValue(null) as IDictionary)?.Clear(); }
+            catch { }
         }
 
         /// <summary>The schedule key of a planet layer: its saved layer id in multiplayer, the identity hash otherwise.</summary>

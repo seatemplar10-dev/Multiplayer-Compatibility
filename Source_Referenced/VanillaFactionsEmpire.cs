@@ -94,7 +94,7 @@ namespace Multiplayer.Compat
                 // Push/Pop state (with a seed using settlement ID and tile) to ensure the same tithe will be created for a specific settlement.
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(WorldComponent_Vassals), nameof(WorldComponent_Vassals.GetTitheInfo)),
                     prefix: new HarmonyMethod(typeof(VanillaFactionsEmpire), nameof(PreGetTitheInfo)),
-                    postfix: new HarmonyMethod(typeof(VanillaFactionsEmpire), nameof(PostGetTitheInfo)));
+                    finalizer: new HarmonyMethod(typeof(VanillaFactionsEmpire), nameof(PostGetTitheInfo)));
                 // Called from delegate inside of RoyaltyTabWorker_Vassals.DoLeftBottom
                 MP.RegisterSyncMethod(typeof(WorldComponent_Vassals), nameof(WorldComponent_Vassals.ReleaseAllVassalsOf));
             }
@@ -296,21 +296,23 @@ namespace Multiplayer.Compat
 
         #region Seeded Tithe Info for Settlements
 
-        private static void PreGetTitheInfo(Settlement settlement)
+        private static void PreGetTitheInfo(Settlement settlement, out bool __state)
         {
-            if (MP.IsInMultiplayer)
+            __state = false;
+            if (MP.IsInMultiplayer && settlement != null)
             {
                 // Ensure that no matter when the settlement tithe info is generated, it'll have identical contents for all players.
                 // Using combination of settlement ID and tile to get a somewhat unique seed.
                 // We could potentially add more to it, like something based on biome and/or faction. However, those could possibly
                 // change due to mods changing biomes/making factions attack each other.
                 Rand.PushState(Gen.HashCombineInt(settlement.ID, settlement.Tile));
+                __state = true;
             }
         }
 
-        private static void PostGetTitheInfo()
+        private static void PostGetTitheInfo(bool __state)
         {
-            if (MP.IsInMultiplayer)
+            if (__state)
                 Rand.PopState();
         }
 

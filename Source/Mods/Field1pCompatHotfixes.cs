@@ -6,7 +6,9 @@ using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
+using RimWorld.Planet;
 using Verse;
+using Verse.AI;
 using Verse.Profile;
 
 namespace Multiplayer.Compat
@@ -40,11 +42,35 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(Field1pFootstepsCompat), nameof(PrePlayFootstepAt)) { priority = Priority.First },
                 finalizer: new HarmonyMethod(typeof(Field1pFootstepsCompat), nameof(FinalizerPlayFootstepAt)) { priority = Priority.Last });
 
+            var mTryPlay = AccessTools.DeclaredMethod(mgrType, "TryPlayFootstep", new[] { typeof(Pawn_PathFollower) });
+            if (mTryPlay != null)
+            {
+                MpCompat.harmony.Patch(mTryPlay,
+                    prefix: new HarmonyMethod(typeof(Field1pFootstepsCompat), nameof(PreTryPlayFootstep)) { priority = Priority.First });
+            }
+
             var clearAll = AccessTools.Method(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
             if (clearAll != null && fStates != null)
                 MpCompat.harmony.Patch(clearAll, postfix: new HarmonyMethod(typeof(Field1pFootstepsCompat), nameof(PostClearAllMapsAndWorld)));
 
-            Log.Message("[MPCompat - FIELD1p] Footsteps: PlayFootstepAt Rand isolated + states cleared on unload");
+            Log.Message("[MPCompat - FIELD1p] Footsteps: PlayFootstepAt Rand isolated + off-camera TryPlayFootstep cull + states cleared on unload");
+        }
+
+        private static bool PreTryPlayFootstep(Pawn_PathFollower pather)
+        {
+            if (WorldRendererUtility.WorldSelected)
+                return false;
+            Pawn pawn = pather?.pawn;
+            Map map = pawn?.Map;
+            if (map == null)
+                return false;
+            Map viewed = Field1wSimTpsPack.GetViewedMap();
+            if (map != viewed)
+                return false;
+            CameraDriver cam = Find.CameraDriver;
+            if (cam != null && !cam.CurrentViewRect.ExpandedBy(8).Contains(pawn.Position))
+                return false;
+            return true;
         }
 
         private static void PrePlayFootstepAt(Pawn pawn, ref bool __state)

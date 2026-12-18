@@ -332,27 +332,48 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>Allies Are Helpful (ninagoblin.alliesarehelpful). PawnTendAndRescuePatch.Postfix (Pawn.TickRare, sim) fills static caches
-    /// from Find.CurrentMap and throttles them by static tick counters, so the result depends on what each PC is viewing and on when
-    /// each PC last refreshed. In multiplayer the cache is built for the ticking pawn's map and refreshed once per map change per tick.
-    /// Settings are class A (same files on both PCs).</summary>
+    /// <summary>Allies Are Helpful (ninagoblin.alliesarehelpful). Consolidated FIELD1w perf + MP determinism module:
+    /// - Early-exits non-eligible pawns (colonists/animals/mechs/hostiles/downed/mental-state) BEFORE UpdateCache().
+    /// - Keeps true per-map caches keyed by map.uniqueID aligned to deterministic absolute tick buckets (1100 / 1000).
+    /// - Transpiles Find.CurrentMap -> CurMap() and FreeColonistsAndPrisoners -> FreeColonistsAndPrisonersSpawned.</summary>
     [MpCompatFor("ninagoblin.alliesarehelpful")]
     public class AlliesAreHelpfulFull1127
     {
+        private sealed class MapAllyCache
+        {
+            public List<Pawn> TendTargets = new List<Pawn>();
+            public List<Pawn> RescueTargets = new List<Pawn>();
+            public List<Pawn> Enemies = new List<Pawn>();
+            public List<Building_Bed> MedicalBeds = new List<Building_Bed>();
+            public int LastCacheBucket = int.MinValue;
+            public int LastEnemyBucket = int.MinValue;
+        }
+
+        private static readonly Dictionary<int, MapAllyCache> PerMapCaches = new Dictionary<int, MapAllyCache>();
         private static Map ctxMap;
-        private static Map lastMap;
-        private static int lastTick = -1;
-        private static AccessTools.FieldRef<int> lastCache, lastEnemy;
-        public static int replacedCurrentMap, patchedMethods;
+        private static MapAllyCache activeMapCache;
+        private static AccessTools.FieldRef<int> fLastCache;
+        private static AccessTools.FieldRef<int> fLastEnemy;
+        private static AccessTools.FieldRef<List<Pawn>> fTendTargets;
+        private static AccessTools.FieldRef<List<Pawn>> fRescueTargets;
+        private static AccessTools.FieldRef<List<Pawn>> fEnemies;
+        private static AccessTools.FieldRef<List<Building_Bed>> fMedicalBeds;
+        public static int replacedCurrentMap, replacedSpawnedProps, patchedMethods;
 
         public AlliesAreHelpfulFull1127(ModContentPack mod)
         {
             var type = AccessTools.TypeByName("PawnTendAndRescuePatch");
-            lastCache = AccessTools.StaticFieldRefAccess<int>(AccessTools.DeclaredField(type, "_lastCacheUpdateTick"));
-            lastEnemy = AccessTools.StaticFieldRefAccess<int>(AccessTools.DeclaredField(type, "_lastEnemyCacheUpdateTick"));
-            // CU1 (27 Nov): UpdateCache calls GetTendTargets / GetRescueTargets, which read Find.CurrentMap themselves (and in lambdas):
-            // transpile every method of the patch class and its nested closure classes that reads CurrentMap.
+            if (type == null) return;
+
+            fLastCache = AccessTools.StaticFieldRefAccess<int>(AccessTools.DeclaredField(type, "_lastCacheUpdateTick"));
+            fLastEnemy = AccessTools.StaticFieldRefAccess<int>(AccessTools.DeclaredField(type, "_lastEnemyCacheUpdateTick"));
+            fTendTargets = AccessTools.StaticFieldRefAccess<List<Pawn>>(AccessTools.DeclaredField(type, "_cachedTendTargets"));
+            fRescueTargets = AccessTools.StaticFieldRefAccess<List<Pawn>>(AccessTools.DeclaredField(type, "_cachedRescueTargets"));
+            fEnemies = AccessTools.StaticFieldRefAccess<List<Pawn>>(AccessTools.DeclaredField(type, "_cachedEnemies"));
+            fMedicalBeds = AccessTools.StaticFieldRefAccess<List<Building_Bed>>(AccessTools.DeclaredField(type, "_medicalBedsCache"));
+
             var curGetter = AccessTools.PropertyGetter(typeof(Find), "CurrentMap");
+            var fcpGetter = AccessTools.PropertyGetter(typeof(MapPawns), nameof(MapPawns.FreeColonistsAndPrisoners));
             var types = new List<Type> { type };
             types.AddRange(type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic));
             foreach (var t in types)
@@ -360,41 +381,124 @@ namespace Multiplayer.Compat
                 {
                     if (m.IsAbstract || m.Name == "Postfix") continue;
                     bool reads = false;
-                    foreach (var ins in PatchProcessor.GetOriginalInstructions(m)) if (ins.Calls(curGetter)) { reads = true; break; }
+                    foreach (var ins in PatchProcessor.GetOriginalInstructions(m))
+                    {
+                        if (ins.Calls(curGetter) || (fcpGetter != null && ins.Calls(fcpGetter))) { reads = true; break; }
+                    }
                     if (!reads) continue;
                     MpCompat.harmony.Patch(m, transpiler: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(Transpile)));
                     patchedMethods++;
                 }
+
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(type, "Postfix"),
-                prefix: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(PrePostfix)),
-                finalizer: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(Fin)));
-            Log.Message("[MPCompat - FULL1127 L1] Allies Are Helpful: cache built per ticking pawn map (methods " + patchedMethods + ")");
+                prefix: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(PrePostfix)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(Fin)) { priority = Priority.Last });
+
+            var mDeinit = AccessTools.DeclaredMethod(typeof(MapDeiniter), nameof(MapDeiniter.Deinit));
+            if (mDeinit != null)
+                MpCompat.harmony.Patch(mDeinit, postfix: new HarmonyMethod(typeof(AlliesAreHelpfulFull1127), nameof(PostMapDeinit)));
+
+            Track2SMF.RegisterReset(ResetPerMapCaches);
+            Log.Message($"[MPCompat - FIELD1w TPS] Allies Are Helpful: per-map bucketed cache + early ally filter + spawned-only scan active (methods={patchedMethods}, curMap={replacedCurrentMap}, spawned={replacedSpawnedProps}).");
         }
 
-        private static void PrePostfix(Pawn __0)
+        private static void PostMapDeinit(Map map)
         {
-            if (!MP.IsInMultiplayer || __0?.Map == null) return;
-            ctxMap = __0.Map;
-            int now = Find.TickManager.TicksGame;
-            if (lastMap != ctxMap || lastTick != now)
-            {
-                lastMap = ctxMap; lastTick = now;
-                lastCache() = int.MinValue / 2;   // force one refresh per (map, tick): no dependence on the PC's refresh history
-                lastEnemy() = int.MinValue / 2;
-            }
+            if (map != null) PerMapCaches.Remove(map.uniqueID);
         }
 
-        private static void Fin() { ctxMap = null; }
+        public static void ResetPerMapCaches()
+        {
+            PerMapCaches.Clear();
+            ctxMap = null;
+            activeMapCache = null;
+        }
+
+        private static int activeNow;
+        private static int activeCacheBucket;
+        private static int activeEnemyBucket;
+
+        private static bool PrePostfix(Pawn __0, out bool __state)
+        {
+            __state = false;
+            if (__0 == null || __0.Dead || __0.Destroyed || __0.Map == null || __0.jobs?.jobQueue == null)
+                return false;
+
+            // Early filter BEFORE UpdateCache(): colonists, animals, mechs, hostiles, downed, mental-state pawns never run tend/rescue logic.
+            var race = __0.RaceProps;
+            Faction playerFac = Faction.OfPlayerSilentFail;
+            if (race == null || !race.Humanlike || __0.Faction == null || __0.Faction.IsPlayer
+                || __0.Downed || __0.InMentalState || (playerFac != null && __0.Faction.HostileTo(playerFac)))
+                return false;
+
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            Map map = __0.Map;
+            int now = Find.TickManager?.TicksGame ?? 0;
+            int cacheBucket = now / 1100;
+            int enemyBucket = now / 1000;
+
+            if (!PerMapCaches.TryGetValue(map.uniqueID, out MapAllyCache mc))
+            {
+                mc = new MapAllyCache();
+                PerMapCaches[map.uniqueID] = mc;
+            }
+
+            ctxMap = map;
+            activeMapCache = mc;
+            activeNow = now;
+            activeCacheBucket = cacheBucket;
+            activeEnemyBucket = enemyBucket;
+            fTendTargets() = mc.TendTargets;
+            fRescueTargets() = mc.RescueTargets;
+            fEnemies() = mc.Enemies;
+            fMedicalBeds() = mc.MedicalBeds;
+            fLastCache() = (mc.LastCacheBucket != cacheBucket) ? (now - 1101) : now;
+            fLastEnemy() = (mc.LastEnemyBucket != enemyBucket) ? (now - 1001) : now;
+            __state = true;
+            return true;
+        }
+
+        private static void Fin(bool __state)
+        {
+            if (__state && activeMapCache != null)
+            {
+                // Stamp buckets ONLY if UpdateCache() actually refreshed them (fixes first-bucket dangerSystemEnabled=false miss!).
+                if (fLastCache() == activeNow) activeMapCache.LastCacheBucket = activeCacheBucket;
+                if (fLastEnemy() == activeNow) activeMapCache.LastEnemyBucket = activeEnemyBucket;
+                activeMapCache.TendTargets = fTendTargets() ?? activeMapCache.TendTargets;
+                activeMapCache.RescueTargets = fRescueTargets() ?? activeMapCache.RescueTargets;
+                activeMapCache.Enemies = fEnemies() ?? activeMapCache.Enemies;
+                activeMapCache.MedicalBeds = fMedicalBeds() ?? activeMapCache.MedicalBeds;
+            }
+            activeMapCache = null;
+            ctxMap = null;
+        }
 
         public static Map CurMap() => ctxMap ?? Find.CurrentMap;
 
         private static IEnumerable<CodeInstruction> Transpile(IEnumerable<CodeInstruction> instructions)
         {
             var cur = AccessTools.PropertyGetter(typeof(Find), "CurrentMap");
+            var fcp = AccessTools.PropertyGetter(typeof(MapPawns), nameof(MapPawns.FreeColonistsAndPrisoners));
+            var fcpSpawned = AccessTools.PropertyGetter(typeof(MapPawns), nameof(MapPawns.FreeColonistsAndPrisonersSpawned));
             foreach (var ins in instructions)
             {
-                if (ins.Calls(cur)) { replacedCurrentMap++; yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(AlliesAreHelpfulFull1127), nameof(CurMap))) { labels = ins.labels, blocks = ins.blocks }; }
-                else yield return ins;
+                if (ins.Calls(cur))
+                {
+                    replacedCurrentMap++;
+                    yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(AlliesAreHelpfulFull1127), nameof(CurMap))) { labels = ins.labels, blocks = ins.blocks };
+                }
+                else if (fcp != null && fcpSpawned != null && ins.Calls(fcp))
+                {
+                    replacedSpawnedProps++;
+                    yield return new CodeInstruction(OpCodes.Callvirt, fcpSpawned) { labels = ins.labels, blocks = ins.blocks };
+                }
+                else
+                {
+                    yield return ins;
+                }
             }
         }
     }

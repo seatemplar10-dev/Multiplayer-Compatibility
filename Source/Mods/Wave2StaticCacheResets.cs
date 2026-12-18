@@ -126,7 +126,7 @@ namespace Multiplayer.Compat
         }
     }
 
-    // 6. ninagoblin.alliesarehelpful: PawnTendAndRescuePatch static target/bed/enemy caches + AlliesAreHelpfulFull1127 tracking fields.
+    // 6. ninagoblin.alliesarehelpful: PawnTendAndRescuePatch static target/bed/enemy caches + AlliesAreHelpfulFull1127 per-map caches.
     [MpCompatFor("ninagoblin.alliesarehelpful")]
     public class Wave2ResetAlliesAreHelpful
     {
@@ -134,17 +134,8 @@ namespace Multiplayer.Compat
         {
             int n = 0;
             if (Wave2ResetUtil.RegisterClearMethod("AlliesAreHelpful", "PawnTendAndRescuePatch", "ClearCache")) n++;
-            var lastMapF = AccessTools.DeclaredField(typeof(AlliesAreHelpfulFull1127), "lastMap");
-            var lastTickF = AccessTools.DeclaredField(typeof(AlliesAreHelpfulFull1127), "lastTick");
-            if (lastMapF != null && lastTickF != null)
-            {
-                Track2SMF.RegisterReset(() =>
-                {
-                    lastMapF.SetValue(null, null);
-                    lastTickF.SetValue(null, -1);
-                });
-                n++;
-            }
+            Track2SMF.RegisterReset(AlliesAreHelpfulFull1127.ResetPerMapCaches);
+            n++;
             Log.Message($"{Wave2ResetUtil.Tag}AlliesAreHelpful: registered {n}/2 static cache resets.");
         }
     }
