@@ -30,6 +30,12 @@ namespace Multiplayer.Compat
         private static FieldInfo fNextJobs;
         private static FieldInfo fCurrentJobs;
         private static bool drainingInTick;
+        private static bool drainCapWarned;
+        private const int MaxDrainPasses = 8;
+
+        private static MethodInfo mAsyncUpdateManagers;
+        private static FieldInfo fAsyncMap;
+        private static FieldInfo fExecutingCmdMap;
 
         private static Type mapCacheType;
         private static FieldInfo fLastCachedTick;
@@ -41,9 +47,13 @@ namespace Multiplayer.Compat
             {
                 int patched = 0;
 
-                // S4-07: FrameDelay (Seat 3 hardened: drain load-time jobs Rand-isolated at Game.FinalizeInit,
-                // drain map-enqueued sim jobs inside Map.MapPostTick under the map's AsyncTimeComp context,
-                // drain world/paused-sync-command jobs at GameComponentTick & TickPatch.RunCmds!).
+                // S4-07 (R1A-01 fix): drain ONLY inside deterministic contexts:
+                //   - AsyncTimeComp.UpdateManagers postfix (covers map ticks + all map commands in exact map/faction/time/Rand context)
+                //   - SyncUtil.HandleCmd postfix when executingCmdMap == null (covers world sync commands)
+                //   - GameComponentUtility.GameComponentTick postfix (world ticks)
+                //   - Game.FinalizeInit postfix (load-time DrainOne jobs, Rand-isolated)
+                // Removed out-of-context TickPatch.RunCmds postfix and CancelMapManagersTick-affected Map.MapPostTick postfix.
+                bool hookFinalize = false, hookUpdateMgrs = false, hookHandleCmd = false, hookGcTick = false;
                 frameDelayType = AccessTools.TypeByName("VehicleMapFramework.FrameDelay");
                 if (frameDelayType != null)
                 {
@@ -57,19 +67,34 @@ namespace Multiplayer.Compat
 
                         MethodInfo mFinalizeInit = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.FinalizeInit), Type.EmptyTypes);
                         if (mFinalizeInit != null)
+                        {
                             MpCompat.harmony.Patch(mFinalizeInit, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(PostFinalizeInitLoadDrain)));
+                            hookFinalize = true;
+                        }
 
-                        MethodInfo mMapPostTick = AccessTools.DeclaredMethod(typeof(Map), nameof(Map.MapPostTick), Type.EmptyTypes);
-                        if (mMapPostTick != null)
-                            MpCompat.harmony.Patch(mMapPostTick, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(DrainIfPending)));
+                        Type asyncTimeType = AccessTools.TypeByName("Multiplayer.Client.AsyncTimeComp");
+                        mAsyncUpdateManagers = asyncTimeType == null ? null : AccessTools.DeclaredMethod(asyncTimeType, "UpdateManagers", Type.EmptyTypes);
+                        fAsyncMap = asyncTimeType == null ? null : AccessTools.DeclaredField(asyncTimeType, "map");
+                        fExecutingCmdMap = asyncTimeType == null ? null : AccessTools.DeclaredField(asyncTimeType, "executingCmdMap");
+                        if (mAsyncUpdateManagers != null)
+                        {
+                            MpCompat.harmony.Patch(mAsyncUpdateManagers, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(PostAsyncTimeUpdateManagers)));
+                            hookUpdateMgrs = true;
+                        }
+
+                        MethodInfo mHandleCmd = AccessTools.DeclaredMethod("Multiplayer.Client.SyncUtil:HandleCmd");
+                        if (mHandleCmd != null && fExecutingCmdMap != null)
+                        {
+                            MpCompat.harmony.Patch(mHandleCmd, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(PostSyncUtilHandleCmd)));
+                            hookHandleCmd = true;
+                        }
 
                         MethodInfo mGcTick = AccessTools.DeclaredMethod(typeof(GameComponentUtility), nameof(GameComponentUtility.GameComponentTick), Type.EmptyTypes);
                         if (mGcTick != null)
-                            MpCompat.harmony.Patch(mGcTick, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(DrainIfPending)));
-
-                        MethodInfo mRunCmds = AccessTools.DeclaredMethod("Multiplayer.Client.TickPatch:RunCmds", Type.EmptyTypes);
-                        if (mRunCmds != null)
-                            MpCompat.harmony.Patch(mRunCmds, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(DrainIfPending)));
+                        {
+                            MpCompat.harmony.Patch(mGcTick, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(PostWorldDrain)));
+                            hookGcTick = true;
+                        }
 
                         Track2SMF.RegisterReset(ClearFrameDelayQueues);
                         patched++;
@@ -93,7 +118,7 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Log.Message($"[MPCompat - FIELD1w] VehicleMapFramework determinism active ({patched}/2: FrameDelay load/map/cmd-drain + VehiclePawnWithMapCache MapPreTick reset).");
+                Log.Message($"[MPCompat - FIELD1w] VehicleMapFramework determinism active ({patched}/2; hooks: FinalizeInit={hookFinalize}, UpdateManagers={hookUpdateMgrs}, HandleCmd={hookHandleCmd}, GameComponentTick={hookGcTick}; MapPreTick reset active={patched == 2}).");
             }
             catch (Exception ex)
             {
@@ -115,13 +140,32 @@ namespace Multiplayer.Compat
             // Drain client/host load-time DelayOne jobs (CompMapExpander, CompPowerPole, ResizeNow) immediately at end of load,
             // isolated from World Rand so mid-session joiners never leak load-time jobs into Tick 1!
             Rand.PushState(0x564D4601);
-            try { DrainIfPending(); }
+            try { DrainIfPending(null, allowInInterface: true); }
             finally { Rand.PopState(); }
         }
 
-        private static void DrainIfPending()
+        private static void PostAsyncTimeUpdateManagers(object __instance)
+        {
+            DrainIfPending(__instance, allowInInterface: false);
+        }
+
+        private static void PostSyncUtilHandleCmd()
+        {
+            if (fExecutingCmdMap != null && fExecutingCmdMap.GetValue(null) != null)
+                return; // map commands are drained inside AsyncTimeComp.UpdateManagers postfix
+            DrainIfPending(null, allowInInterface: false);
+        }
+
+        private static void PostWorldDrain()
+        {
+            DrainIfPending(null, allowInInterface: false);
+        }
+
+        private static void DrainIfPending(object mapAsyncTimeComp, bool allowInInterface)
         {
             if (!MP.IsInMultiplayer || drainingInTick || mFrameDelayUpdate == null || Current.Game == null)
+                return;
+            if (!allowInInterface && MP.InInterface)
                 return;
             if (fNextJobs != null && (fNextJobs.GetValue(null) as IList)?.Count == 0)
                 return;
@@ -132,7 +176,20 @@ namespace Multiplayer.Compat
             drainingInTick = true;
             try
             {
-                mFrameDelayUpdate.Invoke(comp, null);
+                Map ctxMap = mapAsyncTimeComp != null ? fAsyncMap?.GetValue(mapAsyncTimeComp) as Map : null;
+                for (int pass = 0; pass < MaxDrainPasses; pass++)
+                {
+                    if (fNextJobs != null && (fNextJobs.GetValue(null) as IList)?.Count == 0)
+                        break;
+                    mFrameDelayUpdate.Invoke(comp, null);
+                    if (mapAsyncTimeComp != null && mAsyncUpdateManagers != null && ctxMap != null && Find.Maps != null && Find.Maps.Contains(ctxMap))
+                        mAsyncUpdateManagers.Invoke(mapAsyncTimeComp, null);
+                }
+                if (!drainCapWarned && fNextJobs != null && (fNextJobs.GetValue(null) as IList)?.Count > 0)
+                {
+                    drainCapWarned = true;
+                    Log.Warning($"[MPCompat - FIELD1w] VehicleMapFramework FrameDelay hit {MaxDrainPasses}-pass drain cap with jobs still queued.");
+                }
             }
             catch (Exception ex)
             {
@@ -146,6 +203,7 @@ namespace Multiplayer.Compat
 
         private static void ClearFrameDelayQueues()
         {
+            drainCapWarned = false;
             try
             {
                 (fNextJobs?.GetValue(null) as IList)?.Clear();

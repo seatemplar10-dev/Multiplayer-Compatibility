@@ -49,8 +49,8 @@ namespace Multiplayer.Compat
             var ctor = AccessTools.Constructor(typeof(WorldComponent_LocationGenerator), new[] { typeof(World) });
             if (layerListField != null && ctor != null)
             {
+                // R1A-04 fix: ctor prefix alone clears stale LayerList on reload; Track2SMF.RegisterReset ran in InitNewGame prefix after WorldGenerator.GenerateWorld().
                 harmony.Patch(ctor, prefix: new HarmonyMethod(typeof(LocationGeneratorStableSchedule), nameof(ClearLayerList)));
-                Track2SMF.RegisterReset(ClearLayerList);
                 Log.Message(LogPrefix + "WorldComponent_LocationGenerator.LayerList reload-dedup guard active (S4-02).");
             }
             installed = true;

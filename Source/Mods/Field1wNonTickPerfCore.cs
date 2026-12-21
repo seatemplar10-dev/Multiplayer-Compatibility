@@ -641,8 +641,8 @@ namespace Multiplayer.Compat
                 }
             }
 
-            // Atomic GetOrAdd avoids first-frame double WalkState creation race across 29 workers.
-            WalkState state = walkStates.GetOrAdd(id, _ => new WalkState { Pawn = pawn, LastSeenFrame = curFrame });
+            // Atomic GetOrAdd with static lambda avoids closure allocation on fast path (R1B-04 fix).
+            WalkState state = walkStates.GetOrAdd(id, static (_, args) => new WalkState { Pawn = args.pawn, LastSeenFrame = args.curFrame }, (pawn, curFrame));
 
             lock (state)
             {
@@ -659,8 +659,8 @@ namespace Multiplayer.Compat
                 }
                 state.LastSeenFrame = curFrame;
 
-                // Seat 2 Blocker #1 fix: serialize GunRecoilSettings.IsPawnExcluded / WalkAnimationFor (lazy pawnRecoilMap dict)
-                // and cache per pawn for 60 frames (~1s) so 29 workers never race on pawnRecoilMap AND skip reflection on ineligible pawns!
+                // Serialize GunRecoilSettings.IsPawnExcluded / WalkAnimationFor (lazy pawnRecoilMap dict) inside walkSettingsLock
+                // and cache per pawn for 60 frames (~1s). Note: external callers of FindPawnRecoilTune remain unsynchronized (pre-existing).
                 if (state.EligibilityFrame < 0 || curFrame - state.EligibilityFrame >= 60)
                 {
                     bool elig;
@@ -888,6 +888,13 @@ namespace Multiplayer.Compat
                 if (mRecalc != null && throttledAlertTypes.Count > 0)
                 {
                     MpCompat.harmony.Patch(mRecalc, prefix: new HarmonyMethod(typeof(AuditVifConnectedAlertsPerf), nameof(PreAlertRecalculate)) { priority = Priority.First });
+                    MethodInfo mDrawInfo = AccessTools.DeclaredMethod(typeof(Alert), nameof(Alert.DrawInfoPane), Type.EmptyTypes);
+                    if (mDrawInfo != null)
+                    {
+                        MpCompat.harmony.Patch(mDrawInfo,
+                            prefix: new HarmonyMethod(typeof(AuditVifConnectedAlertsPerf), nameof(PreDrawInfoPane)) { priority = Priority.First },
+                            finalizer: new HarmonyMethod(typeof(AuditVifConnectedAlertsPerf), nameof(FinDrawInfoPane)) { priority = Priority.Last });
+                    }
                 }
 
                 Log.Message($"[MPCompat - FIELD1w TPS] VIF ConnectedAlerts: {SnapshotTtlTicks}-tick Snapshot TTL (DeSpawn-invalidated, Faction+pause aware) + {throttledAlertTypes.Count} heavy UI alert throttles active.");
@@ -964,8 +971,23 @@ namespace Multiplayer.Compat
             }
         }
 
+        private static bool inDrawInfoPane;
+
+        private static void PreDrawInfoPane()
+        {
+            inDrawInfoPane = true;
+        }
+
+        private static void FinDrawInfoPane()
+        {
+            inDrawInfoPane = false;
+        }
+
         private static bool PreAlertRecalculate(Alert __instance)
         {
+            // R1B-02 fix: always let hovered DrawInfoPane recalculate live so Alert_Boredom / Alert_NeedJoySources never NRE on stale cachedActive.
+            if (inDrawInfoPane)
+                return true;
             if (__instance == null || !throttledAlertTypes.Contains(__instance.GetType()))
                 return true;
             Game game = Current.Game;

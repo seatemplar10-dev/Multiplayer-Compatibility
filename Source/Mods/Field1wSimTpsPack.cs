@@ -36,12 +36,16 @@ namespace Multiplayer.Compat
         private static Func<bool> pinShowView;
         private static Action pinHideView;
 
+        private static Func<Map, object> vmfGetCachedVehicle;
+        private static FieldInfo vmfVehicleField;
+
         internal static void Install(Harmony harmony)
         {
             if (installed) return;
             installed = true;
 
             BindWorldCurrentMapPin();
+            BindVmfCachedVehicle();
 
             TryInstall("FastGetComp", () => Field1wFastGetComp.Install(harmony));
             TryInstall("HealthTickSnapshot", () => Field1wHealthTickSnapshot.Install(harmony));
@@ -80,6 +84,34 @@ namespace Multiplayer.Compat
             {
                 Log.Warning($"{Tag}WorldCurrentMapPin bind warning: {ex.Message}");
             }
+        }
+
+        private static void BindVmfCachedVehicle()
+        {
+            try
+            {
+                Type parentsType = AccessTools.TypeByName("VehicleMapFramework.VehicleMapParentsComponent");
+                MethodInfo mGet = parentsType == null ? null : AccessTools.DeclaredMethod(parentsType, "GetCachedVehicle", new[] { typeof(Map) });
+                if (mGet == null) return;
+                vmfVehicleField = AccessTools.Field(mGet.ReturnType, "vehicle");
+                if (vmfVehicleField == null) return;
+                vmfGetCachedVehicle = AccessTools.MethodDelegate<Func<Map, object>>(mGet);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"{Tag}VMF GetCachedVehicle bind warning: {ex.Message}");
+            }
+        }
+
+        // R1A-03 fix: allow flecks/footsteps on vehicle maps whose parent vehicle is spawned on the viewed base map.
+        // Uses VehicleMapParentsComponent.GetCachedVehicle (never IsNonFocusedVehicleMapOf, which reads CurrentMap).
+        internal static bool IsVehicleMapOnViewedBase(Map map, Map viewed)
+        {
+            if (map == null || viewed == null || vmfGetCachedVehicle == null || vmfVehicleField == null)
+                return false;
+            object mpv = vmfGetCachedVehicle(map);
+            if (mpv == null) return false;
+            return vmfVehicleField.GetValue(mpv) is Thing vehicle && vehicle.Spawned && vehicle.Map == viewed;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -574,7 +606,7 @@ namespace Multiplayer.Compat
 
             Map viewed = Field1wSimTpsPack.GetViewedMap();
             if (map != viewed)
-                return false;
+                return Field1wSimTpsPack.IsVehicleMapOnViewedBase(map, viewed);
 
             if (fleckData.def.landSound.NullOrUndefined())
             {
@@ -618,9 +650,10 @@ namespace Multiplayer.Compat
             return __0 != null && __0.Spawned && __0.def.size == IntVec2.One && __0.IsHashIntervalTick(60);
         }
 
-        private static void PostDoorSpawnSetup(Building_Door __instance)
+        private static void PostDoorSpawnSetup(Building_Door __instance, bool respawningAfterLoad)
         {
-            if (!MP.IsInMultiplayer || __instance == null || !__instance.Spawned || __instance.def.size != IntVec2.One || __instance.Map == null)
+            // R1A-05 fix: preserve loaded rotation on 1x1 doors while neighbouring walls may not have respawned yet.
+            if (respawningAfterLoad || !MP.IsInMultiplayer || __instance == null || !__instance.Spawned || __instance.def.size != IntVec2.One || __instance.Map == null)
                 return;
             Rot4 rot = DoorUtility.DoorRotationAt(__instance.Position, __instance.Map, __instance.def.building.preferConnectingToFences);
             if (__instance.Rotation != rot)

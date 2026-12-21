@@ -66,7 +66,7 @@ namespace Multiplayer.Compat
                 return false;
             Map viewed = Field1wSimTpsPack.GetViewedMap();
             if (map != viewed)
-                return false;
+                return Field1wSimTpsPack.IsVehicleMapOnViewedBase(map, viewed);
             CameraDriver cam = Find.CameraDriver;
             if (cam != null && !cam.CurrentViewRect.ExpandedBy(8).Contains(pawn.Position))
                 return false;

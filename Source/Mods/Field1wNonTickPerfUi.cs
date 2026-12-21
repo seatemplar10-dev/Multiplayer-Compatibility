@@ -774,7 +774,7 @@ namespace Multiplayer.Compat
     {
         private static Type compAutomatonType;
         private static HashSet<ThingDef> automatonDefs;
-        private static FastInvokeHandler baseDisabledHandler;
+        private static Func<MainButtonWorker, bool> baseDisabledCall;
 
         private static Map cachedMap;
         private static Faction cachedFaction;
@@ -796,7 +796,12 @@ namespace Multiplayer.Compat
                     ?? AccessTools.PropertyGetter(typeof(MainButtonWorker), "Disabled");
                 if (mDisabled == null || baseDisabledGetter == null) return;
 
-                baseDisabledHandler = MethodInvoker.GetHandler(baseDisabledGetter);
+                baseDisabledCall = BuildBaseDisabledCall(baseDisabledGetter);
+                if (baseDisabledCall == null)
+                {
+                    Log.Warning("[MPCompat - FIELD1w TPS] Asimov ToggleAutomatonTab patch skipped: could not emit non-virtual base.Disabled call.");
+                    return;
+                }
                 MpCompat.harmony.Patch(mDisabled, prefix: new HarmonyMethod(typeof(AuditAsimovTabPerf), nameof(PreDisabled)) { priority = Priority.First });
 
                 var mClearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
@@ -844,11 +849,27 @@ namespace Multiplayer.Compat
             return automatonDefs;
         }
 
+        private static Func<MainButtonWorker, bool> BuildBaseDisabledCall(MethodInfo baseGetter)
+        {
+            if (baseGetter == null || baseGetter.IsStatic || baseGetter.ReturnType != typeof(bool))
+                return null;
+            var dm = new DynamicMethod(
+                "Asimov_NonVirtual_BaseDisabled",
+                typeof(bool),
+                new[] { typeof(MainButtonWorker) },
+                typeof(MainButtonWorker),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, baseGetter);
+            il.Emit(OpCodes.Ret);
+            return (Func<MainButtonWorker, bool>)dm.CreateDelegate(typeof(Func<MainButtonWorker, bool>));
+        }
+
         private static bool PreDisabled(MainButtonWorker_ToggleTab __instance, ref bool __result)
         {
-            // Seat 2 Blocker #5 fix: delegate base.Disabled faithfully (preserves WorldRoutePlanner.FormingCaravan & TilePicker.AllowEscape)
-            // and key cache by Faction.OfPlayerSilentFail + Time.frameCount/60 so multifaction switches and pause actions update cleanly.
-            if (baseDisabledHandler != null && (bool)baseDisabledHandler(__instance))
+            // Non-virtual OpCodes.Call to MainButtonWorker.get_Disabled (R1B-01 fix: MethodInvoker.GetHandler emits Callvirt -> StackOverflow).
+            if (baseDisabledCall(__instance))
             {
                 __result = true;
                 return false;
@@ -1149,9 +1170,10 @@ namespace Multiplayer.Compat
             {
                 int active = 0;
 
-                // 6A. DataCache.UpdateCache 4-frame throttle
+                // 6A. Throttle periodic MoodyWindow.WindowUpdate (every 4th frame) + keep click-driven DataCache.UpdateCache unthrottled (R1B-03).
                 Type dcT = AccessTools.TypeByName("Moody.DataCache");
                 Type settingsT = AccessTools.TypeByName("Moody.Settings");
+                Type winT = AccessTools.TypeByName("Moody.MoodyWindow");
                 if (dcT != null && settingsT != null)
                 {
                     PropertyInfo pVis = AccessTools.Property(settingsT, "Visible");
@@ -1162,12 +1184,14 @@ namespace Multiplayer.Compat
                         MpCompat.harmony.Patch(mUpdate,
                             prefix: new HarmonyMethod(typeof(AuditMoodyPerf), nameof(PreUpdateCache)) { priority = Priority.First },
                             postfix: new HarmonyMethod(typeof(AuditMoodyPerf), nameof(PostUpdateCache)) { priority = Priority.Last });
+                        MethodInfo mWinUpdate = winT == null ? null : AccessTools.DeclaredMethod(winT, "WindowUpdate", Type.EmptyTypes);
+                        if (mWinUpdate != null)
+                            MpCompat.harmony.Patch(mWinUpdate, prefix: new HarmonyMethod(typeof(AuditMoodyPerf), nameof(PreWindowUpdate)) { priority = Priority.First });
                         active++;
                     }
                 }
 
                 // 6B. MoodyWindow.get_MinWidth constant cache
-                Type winT = AccessTools.TypeByName("Moody.MoodyWindow");
                 Type viewEnumT = settingsT == null ? null : AccessTools.Inner(settingsT, "ViewType");
                 MethodInfo mMinWidth = winT == null ? null : AccessTools.PropertyGetter(winT, "MinWidth");
                 if (mMinWidth != null && viewEnumT != null && viewEnumT.IsEnum)
@@ -1247,14 +1271,8 @@ namespace Multiplayer.Compat
             summaryLastSelectionHash = 0;
         }
 
-        private static bool PreUpdateCache(bool viewChanged)
+        private static bool PreWindowUpdate()
         {
-            if (viewChanged)
-            {
-                lastCacheFrame = Time.frameCount;
-                summaryDirty = true;
-                return true;
-            }
             if (moodyVisibleGetter != null)
             {
                 bool vis = moodyVisibleGetter();
@@ -1275,6 +1293,17 @@ namespace Multiplayer.Compat
                 return false;
 
             lastCacheFrame = frame;
+            return true;
+        }
+
+        private static bool PreUpdateCache(bool viewChanged)
+        {
+            if (viewChanged)
+            {
+                lastCacheFrame = Time.frameCount;
+                summaryDirty = true;
+            }
+            // Visibility gating & 4-frame throttle live in PreWindowUpdate only (R3-01 fix: avoid canceling reset on minimize).
             return true;
         }
 
