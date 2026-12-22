@@ -49,7 +49,8 @@ namespace Multiplayer.Compat
         private static int cachedUpdateListVersion = -1;
         private static WorldComponent[] cachedUpdateComps;
         private static Func<List<WorldComponent>, int> getListVersion;
-        private static readonly List<Action> clearCurrentSlots = new();
+        private static readonly CurrentCacheEntry[] currentSlots = new CurrentCacheEntry[32];
+        private static int currentSlotCount;
 
         private static readonly string[] PureCurrentComponents =
         {
@@ -226,27 +227,78 @@ namespace Multiplayer.Compat
             cachedUpdateCompCount = -1;
             cachedUpdateListVersion = -1;
             cachedUpdateComps = null;
-            for (int i = 0; i < clearCurrentSlots.Count; i++)
-                clearCurrentSlots[i]();
+            for (int i = 0; i < currentSlotCount; i++)
+            {
+                var entry = currentSlots[i];
+                if (entry != null)
+                    Volatile.Write(ref entry.Cached, null);
+            }
         }
 
-        #region Lock-free WorldServices.Get<T> Current cache (FIELD1v)
+        #region Lock-free WorldServices.Get<T> Current cache (FIELD1v; non-generic RLO-safe slots in FIELD1w_r2)
 
-        private sealed class CachedWorldComp<T>(World world, List<WorldComponent> components, int version, T value) where T : WorldComponent
+        private sealed class CachedWorldComp(World world, List<WorldComponent> components, int version, WorldComponent value)
         {
             internal readonly World World = world;
             internal readonly List<WorldComponent> Components = components;
             internal readonly int Version = version;
-            internal readonly T Value = value;
+            internal readonly WorldComponent Value = value;
         }
 
-        private static class CurrentSlot<T> where T : WorldComponent
+        private sealed class CurrentCacheEntry(Type targetType, bool requireGame)
         {
-            internal static CachedWorldComp<T> Cached;
+            internal readonly Type TargetType = targetType;
+            internal readonly bool RequireGame = requireGame;
+            internal CachedWorldComp Cached;
         }
 
-        private static void ClearCurrentSlot<T>() where T : WorldComponent
-            => Volatile.Write(ref CurrentSlot<T>.Cached, null);
+        // Non-generic prefix methods are mandatory: Harmony 3 PatchInfoSerialization (used by RimWorldLoadingOptimizer's
+        // HarmonyLazy on Boot #2+) strips closed generic type arguments when deserializing PatchInfo, turning PreCurrent<T>
+        // into open PreCurrent(ref T __result) and crashing all 25 WorldComponent getters with ArgumentException.
+        private static readonly string[] SlotPrefixNames =
+        {
+            nameof(PreSlot00), nameof(PreSlot01), nameof(PreSlot02), nameof(PreSlot03),
+            nameof(PreSlot04), nameof(PreSlot05), nameof(PreSlot06), nameof(PreSlot07),
+            nameof(PreSlot08), nameof(PreSlot09), nameof(PreSlot10), nameof(PreSlot11),
+            nameof(PreSlot12), nameof(PreSlot13), nameof(PreSlot14), nameof(PreSlot15),
+            nameof(PreSlot16), nameof(PreSlot17), nameof(PreSlot18), nameof(PreSlot19),
+            nameof(PreSlot20), nameof(PreSlot21), nameof(PreSlot22), nameof(PreSlot23),
+            nameof(PreSlot24), nameof(PreSlot25), nameof(PreSlot26), nameof(PreSlot27),
+            nameof(PreSlot28), nameof(PreSlot29), nameof(PreSlot30), nameof(PreSlot31),
+        };
+
+        private static bool PreSlot00(ref object __result) => PreCurrentSlot(0, ref __result);
+        private static bool PreSlot01(ref object __result) => PreCurrentSlot(1, ref __result);
+        private static bool PreSlot02(ref object __result) => PreCurrentSlot(2, ref __result);
+        private static bool PreSlot03(ref object __result) => PreCurrentSlot(3, ref __result);
+        private static bool PreSlot04(ref object __result) => PreCurrentSlot(4, ref __result);
+        private static bool PreSlot05(ref object __result) => PreCurrentSlot(5, ref __result);
+        private static bool PreSlot06(ref object __result) => PreCurrentSlot(6, ref __result);
+        private static bool PreSlot07(ref object __result) => PreCurrentSlot(7, ref __result);
+        private static bool PreSlot08(ref object __result) => PreCurrentSlot(8, ref __result);
+        private static bool PreSlot09(ref object __result) => PreCurrentSlot(9, ref __result);
+        private static bool PreSlot10(ref object __result) => PreCurrentSlot(10, ref __result);
+        private static bool PreSlot11(ref object __result) => PreCurrentSlot(11, ref __result);
+        private static bool PreSlot12(ref object __result) => PreCurrentSlot(12, ref __result);
+        private static bool PreSlot13(ref object __result) => PreCurrentSlot(13, ref __result);
+        private static bool PreSlot14(ref object __result) => PreCurrentSlot(14, ref __result);
+        private static bool PreSlot15(ref object __result) => PreCurrentSlot(15, ref __result);
+        private static bool PreSlot16(ref object __result) => PreCurrentSlot(16, ref __result);
+        private static bool PreSlot17(ref object __result) => PreCurrentSlot(17, ref __result);
+        private static bool PreSlot18(ref object __result) => PreCurrentSlot(18, ref __result);
+        private static bool PreSlot19(ref object __result) => PreCurrentSlot(19, ref __result);
+        private static bool PreSlot20(ref object __result) => PreCurrentSlot(20, ref __result);
+        private static bool PreSlot21(ref object __result) => PreCurrentSlot(21, ref __result);
+        private static bool PreSlot22(ref object __result) => PreCurrentSlot(22, ref __result);
+        private static bool PreSlot23(ref object __result) => PreCurrentSlot(23, ref __result);
+        private static bool PreSlot24(ref object __result) => PreCurrentSlot(24, ref __result);
+        private static bool PreSlot25(ref object __result) => PreCurrentSlot(25, ref __result);
+        private static bool PreSlot26(ref object __result) => PreCurrentSlot(26, ref __result);
+        private static bool PreSlot27(ref object __result) => PreCurrentSlot(27, ref __result);
+        private static bool PreSlot28(ref object __result) => PreCurrentSlot(28, ref __result);
+        private static bool PreSlot29(ref object __result) => PreCurrentSlot(29, ref __result);
+        private static bool PreSlot30(ref object __result) => PreCurrentSlot(30, ref __result);
+        private static bool PreSlot31(ref object __result) => PreCurrentSlot(31, ref __result);
 
         private static Func<List<WorldComponent>, int> MakeListVersionGetter()
         {
@@ -275,32 +327,33 @@ namespace Multiplayer.Compat
 
         private static void InstallCurrentCaches()
         {
-            var prePureOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(PreCurrent));
-            var preGameOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(PreCurrentRequireGame));
-            var clearOpen = AccessTools.DeclaredMethod(typeof(Hegemony), nameof(ClearCurrentSlot));
-            if (prePureOpen == null || preGameOpen == null || clearOpen == null)
-                return;
-
-            clearCurrentSlots.Clear();
+            Array.Clear(currentSlots, 0, currentSlots.Length);
+            currentSlotCount = 0;
             int patched = 0;
             int total = PureCurrentComponents.Length + GameGatedCurrentComponents.Length;
 
             foreach (var typeName in PureCurrentComponents)
             {
-                if (TryInstallCurrentCache(typeName, requireGame: false, prePureOpen, clearOpen))
+                if (TryInstallCurrentCache(typeName, requireGame: false))
                     patched++;
             }
             foreach (var typeName in GameGatedCurrentComponents)
             {
-                if (TryInstallCurrentCache(typeName, requireGame: true, preGameOpen, clearOpen))
+                if (TryInstallCurrentCache(typeName, requireGame: true))
                     patched++;
             }
 
-            Log.Message($"[MP Compat] Hegemony: lock-free Current cache active on {patched}/{total} WorldComponents (FIELD1v).");
+            Log.Message($"[MP Compat] Hegemony: lock-free Current cache active on {patched}/{total} WorldComponents (non-generic RLO-safe slots, FIELD1w_r2).");
         }
 
-        private static bool TryInstallCurrentCache(string typeName, bool requireGame, MethodInfo prefixOpen, MethodInfo clearOpen)
+        private static bool TryInstallCurrentCache(string typeName, bool requireGame)
         {
+            if (currentSlotCount >= SlotPrefixNames.Length)
+            {
+                Log.Warning($"[MP Compat] Hegemony: lock-free Current cache skipped for {typeName} (exceeded {SlotPrefixNames.Length} static slots).");
+                return false;
+            }
+
             var type = AccessTools.TypeByName(typeName);
             if (type == null || type.IsAbstract || type.ContainsGenericParameters || !typeof(WorldComponent).IsAssignableFrom(type))
             {
@@ -323,9 +376,14 @@ namespace Multiplayer.Compat
 
             try
             {
-                var prefix = new HarmonyMethod(prefixOpen.MakeGenericMethod(type)) { priority = Priority.First };
-                MpCompat.harmony.Patch(getter, prefix: prefix);
-                clearCurrentSlots.Add((Action)Delegate.CreateDelegate(typeof(Action), clearOpen.MakeGenericMethod(type)));
+                int slotIndex = currentSlotCount;
+                var prefixMethod = AccessTools.DeclaredMethod(typeof(Hegemony), SlotPrefixNames[slotIndex]);
+                if (prefixMethod == null)
+                    return false;
+
+                currentSlots[slotIndex] = new CurrentCacheEntry(type, requireGame);
+                currentSlotCount = slotIndex + 1;
+                MpCompat.harmony.Patch(getter, prefix: new HarmonyMethod(prefixMethod) { priority = Priority.First });
                 return true;
             }
             catch (Exception e)
@@ -435,8 +493,18 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static bool PreCurrent<T>(ref T __result) where T : WorldComponent
+        private static bool PreCurrentSlot(int slotIndex, ref object __result)
         {
+            var entry = currentSlots[slotIndex];
+            if (entry == null)
+                return true;
+
+            if (entry.RequireGame && Current.Game == null)
+            {
+                __result = null;
+                return false;
+            }
+
             var world = Find.World;
             if (world == null)
             {
@@ -451,7 +519,7 @@ namespace Multiplayer.Compat
             if (comps == null)
                 return true;
 
-            var slot = Volatile.Read(ref CurrentSlot<T>.Cached);
+            var slot = Volatile.Read(ref entry.Cached);
             int ver = getListVersion(comps);
             if (slot != null && ReferenceEquals(slot.World, world) && ReferenceEquals(slot.Components, comps) && slot.Version == ver)
             {
@@ -459,12 +527,14 @@ namespace Multiplayer.Compat
                 return false;
             }
 
-            T found = null;
+            WorldComponent found = null;
+            Type targetType = entry.TargetType;
             for (int i = 0; i < comps.Count; i++)
             {
-                if (comps[i] is T hit)
+                var comp = comps[i];
+                if (comp != null && targetType.IsInstanceOfType(comp))
                 {
-                    found = hit;
+                    found = comp;
                     break;
                 }
             }
@@ -472,20 +542,9 @@ namespace Multiplayer.Compat
             if (found == null || getListVersion(comps) != ver)
                 return true;
 
-            Volatile.Write(ref CurrentSlot<T>.Cached, new CachedWorldComp<T>(world, comps, ver, found));
+            Volatile.Write(ref entry.Cached, new CachedWorldComp(world, comps, ver, found));
             __result = found;
             return false;
-        }
-
-        private static bool PreCurrentRequireGame<T>(ref T __result) where T : WorldComponent
-        {
-            if (Current.Game == null)
-            {
-                __result = null;
-                return false;
-            }
-
-            return PreCurrent(ref __result);
         }
 
         #endregion

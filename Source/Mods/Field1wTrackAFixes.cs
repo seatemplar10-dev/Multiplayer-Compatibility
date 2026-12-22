@@ -53,7 +53,7 @@ namespace Multiplayer.Compat
                 //   - GameComponentUtility.GameComponentTick postfix (world ticks)
                 //   - Game.FinalizeInit postfix (load-time DrainOne jobs, Rand-isolated)
                 // Removed out-of-context TickPatch.RunCmds postfix and CancelMapManagersTick-affected Map.MapPostTick postfix.
-                bool hookFinalize = false, hookUpdateMgrs = false, hookHandleCmd = false, hookGcTick = false;
+                bool hookFinalize = false, hookUpdateMgrs = false, hookHandleCmd = false, hookDebugCmd = false, hookGcTick = false;
                 frameDelayType = AccessTools.TypeByName("VehicleMapFramework.FrameDelay");
                 if (frameDelayType != null)
                 {
@@ -89,6 +89,13 @@ namespace Multiplayer.Compat
                             hookHandleCmd = true;
                         }
 
+                        MethodInfo mDebugCmd = AccessTools.DeclaredMethod("Multiplayer.Client.DebugSync:HandleCmd");
+                        if (mDebugCmd != null && fExecutingCmdMap != null)
+                        {
+                            MpCompat.harmony.Patch(mDebugCmd, postfix: new HarmonyMethod(typeof(Field1wVmfDeterminism), nameof(PostSyncUtilHandleCmd)));
+                            hookDebugCmd = true;
+                        }
+
                         MethodInfo mGcTick = AccessTools.DeclaredMethod(typeof(GameComponentUtility), nameof(GameComponentUtility.GameComponentTick), Type.EmptyTypes);
                         if (mGcTick != null)
                         {
@@ -118,7 +125,7 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Log.Message($"[MPCompat - FIELD1w] VehicleMapFramework determinism active ({patched}/2; hooks: FinalizeInit={hookFinalize}, UpdateManagers={hookUpdateMgrs}, HandleCmd={hookHandleCmd}, GameComponentTick={hookGcTick}; MapPreTick reset active={patched == 2}).");
+                Log.Message($"[MPCompat - FIELD1w] VehicleMapFramework determinism active ({patched}/2; hooks: FinalizeInit={hookFinalize}, UpdateManagers={hookUpdateMgrs}, HandleCmd={hookHandleCmd}, DebugCmd={hookDebugCmd}, GameComponentTick={hookGcTick}; MapPreTick reset active={patched == 2}).");
             }
             catch (Exception ex)
             {
