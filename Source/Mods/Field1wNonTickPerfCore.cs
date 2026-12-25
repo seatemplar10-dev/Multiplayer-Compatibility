@@ -807,15 +807,15 @@ namespace Multiplayer.Compat
         {
             public Game Game;
             public Faction PlayerFaction;
-            public int Tick;
             public int Frame;
+            public float RealTime;
             public int Topology;
             public int MapsCount;
         }
 
         private const int SnapshotTtlTicks = 30;  // ~0.5s; also invalidated on Pawn.DeSpawn & pause frame window
-        private const int AlertTtlTicks = 90;     // ~1.5s for the 6 heavy UI alerts (OnClick still runs live)
-        private const int PauseRefreshFrames = 45;
+        private const float AlertTtlRealSeconds = 6.0f; // FIELD1x: ~6s real-time TTL while unpaused (OnClick still runs live)
+        private const int PauseRefreshFrames = 45;      // FIELD1x: frame gate applied ONLY while paused
         private static readonly ConditionalWeakTable<Alert, AlertRecalcStamp> alertStamps = new ConditionalWeakTable<Alert, AlertRecalcStamp>();
         private static readonly HashSet<Type> throttledAlertTypes = new HashSet<Type>();
 
@@ -994,27 +994,30 @@ namespace Multiplayer.Compat
             if (game == null || Find.TickManager == null)
                 return true;
 
-            int nowTick = Find.TickManager.TicksGame;
             int nowFrame = Time.frameCount;
+            float nowReal = Time.realtimeSinceStartup;
+            bool paused = Find.TickManager.Paused;
             int topo = getTopologyRevision != null ? getTopologyRevision() : 0;
             int mapsCount = Find.Maps?.Count ?? 0;
             Faction playerFac = Faction.OfPlayerSilentFail;
 
             var stamp = alertStamps.GetOrCreateValue(__instance);
+            bool ttlValid = paused
+                ? Math.Abs(nowFrame - stamp.Frame) < PauseRefreshFrames
+                : (nowReal >= stamp.RealTime && (nowReal - stamp.RealTime) < AlertTtlRealSeconds);
             if (ReferenceEquals(stamp.Game, game)
                 && ReferenceEquals(stamp.PlayerFaction, playerFac)
                 && stamp.Topology == topo
                 && stamp.MapsCount == mapsCount
-                && Math.Abs(nowTick - stamp.Tick) < AlertTtlTicks
-                && Math.Abs(nowFrame - stamp.Frame) < PauseRefreshFrames)
+                && ttlValid)
             {
                 return false;
             }
 
             stamp.Game = game;
             stamp.PlayerFaction = playerFac;
-            stamp.Tick = nowTick;
             stamp.Frame = nowFrame;
+            stamp.RealTime = nowReal;
             stamp.Topology = topo;
             stamp.MapsCount = mapsCount;
             return true;
