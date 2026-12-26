@@ -31,8 +31,9 @@ namespace Multiplayer.Compat
             // WasInInventory is set by drawing (see GetCheckerPrefix)
             MpCompat.harmony.Patch(getCheckerMethod, prefix: new HarmonyMethod(typeof(CommonSense), nameof(GetCheckerPrefix)));
 
-            // RNG Patch
-            PatchingUtilities.PatchUnityRand("CommonSense.JobGiver_Wander_TryGiveJob_CommonSensePatch:Postfix", false);
+            // RNG Patch (only on legacy versions where JobGiver_Wander_TryGiveJob_CommonSensePatch used UnityEngine.Random)
+            if (AccessTools.TypeByName("CommonSense.JobGiver_Wander_TryGiveJob_CommonSensePatch") != null)
+                PatchingUtilities.PatchUnityRand("CommonSense.JobGiver_Wander_TryGiveJob_CommonSensePatch:Postfix", false);
 
             // Gizmo patch
             MpCompat.RegisterLambdaMethod("CommonSense.DoCleanComp", "CompGetGizmosExtra", 1);
@@ -42,15 +43,23 @@ namespace Multiplayer.Compat
             // If the type doesn't exist (no RPG style inventory active), skip syncing and patching the relevant parts
             if (rpgStyleInventoryTabType != null)
             {
-                type = AccessTools.TypeByName("CommonSense.RPGStyleInventory_PopupMenu_CommonSensePatch");
-                var method = MpMethodUtil.GetLambda(type, "Postfix");
-                // Unload - skip the `object __instance` field, as we can't exactly sync it (without sync transformers, which aren't in API yet)
-                MP.RegisterSyncDelegate(type, method.DeclaringType!.Name, method.Name, new[] { "pawn", "thing", "c" })
-                    .SetContext(SyncContext.MapSelected);
-                // Can't really sync fields of type `object`, so init it before we run the method
-                MpCompat.harmony.Patch(method, prefix: new HarmonyMethod(typeof(CommonSense), nameof(RpgStyleCompatPrefix)));
-                // Cancel unload - only sync the CompUnloadCheker field, this method doesn't use anything else
-                MpCompat.RegisterLambdaDelegate("CommonSense.RPGStyleInventory_PopupMenu_CommonSensePatch", "Postfix", new[] { "c" }, 1);
+                type = AccessTools.TypeByName("CommonSense.Patches.RPGStyleInventory_PopupMenu_CommonSensePatch")
+                    ?? AccessTools.TypeByName("CommonSense.RPGStyleInventory_PopupMenu_CommonSensePatch");
+                if (type == null)
+                {
+                    Log.Error("[MPCompat - CommonSense] RPGStyleInventory_PopupMenu_CommonSensePatch not found; skipping RPG popup sync.");
+                }
+                else
+                {
+                    var method = MpMethodUtil.GetLambda(type, "Postfix");
+                    // Unload - skip the `object __instance` field, as we can't exactly sync it (without sync transformers, which aren't in API yet)
+                    MP.RegisterSyncDelegate(type, method.DeclaringType!.Name, method.Name, new[] { "pawn", "thing", "c" })
+                        .SetContext(SyncContext.MapSelected);
+                    // Can't really sync fields of type `object`, so init it before we run the method
+                    MpCompat.harmony.Patch(method, prefix: new HarmonyMethod(typeof(CommonSense), nameof(RpgStyleCompatPrefix)));
+                    // Cancel unload - only sync the CompUnloadCheker field, this method doesn't use anything else
+                    MpCompat.RegisterLambdaDelegate(type.FullName, "Postfix", new[] { "c" }, 1);
+                }
             }
 
             LongEventHandler.ExecuteWhenFinished(LatePatch);

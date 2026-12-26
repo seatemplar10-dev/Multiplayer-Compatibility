@@ -166,9 +166,14 @@ namespace Multiplayer.Compat
         public FullG1AsAbove(ModContentPack mod)
         {
             int n = 0;
-            if (FullG1.Patch("AsAboveSoBelow.ABPatchLifecycle:Tick", nameof(FullG1.AbLifecycle), "AsAbove")) n++;
-            if (FullG1.Patch("AsAboveSoBelow.ABBandSnowPatchLifetime:Tick", nameof(FullG1.AbBandSnow), "AsAbove")) n++;
-            Log.Message(FullG1.Tag + "asabovesobelow2: " + n + " of 2 patch-lifetime ticks gated on TicksGame % 250 registered");
+            bool hasLife = AccessTools.TypeByName("AsAboveSoBelow.ABPatchLifecycle") != null;
+            bool hasSnow = AccessTools.TypeByName("AsAboveSoBelow.ABBandSnowPatchLifetime") != null;
+            if (hasLife && FullG1.Patch("AsAboveSoBelow.ABPatchLifecycle:Tick", nameof(FullG1.AbLifecycle), "AsAbove")) n++;
+            if (hasSnow && FullG1.Patch("AsAboveSoBelow.ABBandSnowPatchLifetime:Tick", nameof(FullG1.AbBandSnow), "AsAbove")) n++;
+            if (!hasLife && !hasSnow)
+                Log.Message(FullG1.Tag + "asabovesobelow2: ABPatchLifecycle and ABBandSnowPatchLifetime retired upstream, skipped");
+            else
+                Log.Message(FullG1.Tag + "asabovesobelow2: " + n + " of 2 patch-lifetime ticks gated on TicksGame % 250 registered");
         }
     }
 

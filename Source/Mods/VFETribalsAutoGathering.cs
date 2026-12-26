@@ -23,9 +23,11 @@ namespace Multiplayer.Compat
 
         internal static bool Active;
 
-        private static Type compType, modType, settingsType;
+        private static Type compType, modType, settingsType, scheduleModeType;
         private static FieldInfo fScheduledRitual, fScheduledTarget, fScheduledLocalDayTick, fNextExecutionAbsTick;
-        private static MethodInfo mToggle, mIsTechEligible, mTargetValid, mTryExecute, mScheduleNext, mClearSchedule;
+        private static FieldInfo fScheduleMode, fScheduledLocalDayTickB, fObservedCooldownTicks, fObservedAgainstDefCooldownTicks;
+        private static MethodInfo mToggle, mSetSchedule, mDisable, mTryGetSchedule, mIsTechEligible, mTargetValid, mTryExecute, mScheduleNext, mScheduleNextNew, mClearSchedule;
+        private static bool isNewApi;
         private static FieldInfo fExcludeForced, fExcludeMed, fExcludeSlaves;
 
         private static bool localBackupCaptured;
@@ -50,12 +52,34 @@ namespace Multiplayer.Compat
             fScheduledLocalDayTick = AccessTools.Field(compType, "scheduledLocalDayTick");
             fNextExecutionAbsTick = AccessTools.Field(compType, "nextExecutionAbsTick");
 
+            fScheduleMode = AccessTools.Field(compType, "scheduleMode");
+            scheduleModeType = fScheduleMode?.FieldType;
+            fScheduledLocalDayTickB = AccessTools.Field(compType, "scheduledLocalDayTickB");
+            fObservedCooldownTicks = AccessTools.Field(compType, "observedCooldownTicks");
+            fObservedAgainstDefCooldownTicks = AccessTools.Field(compType, "observedAgainstDefCooldownTicks");
+
             mToggle = AccessTools.DeclaredMethod(compType, "Toggle");
+            mSetSchedule = AccessTools.DeclaredMethod(compType, "SetSchedule");
+            mDisable = AccessTools.DeclaredMethod(compType, "Disable");
+            mTryGetSchedule = AccessTools.DeclaredMethod(compType, "TryGetSchedule");
             mIsTechEligible = AccessTools.DeclaredMethod(compType, "IsScheduledRitualTechLevelEligible");
             mTargetValid = AccessTools.DeclaredMethod(compType, "ScheduledTargetIsValid");
             mTryExecute = AccessTools.DeclaredMethod(compType, "TryExecuteScheduledGathering");
             mScheduleNext = AccessTools.DeclaredMethod(compType, "ScheduleNextExecutionAfter");
+            mScheduleNextNew = AccessTools.DeclaredMethod(compType, "ScheduleNextExecution", new[] { typeof(bool) });
             mClearSchedule = AccessTools.DeclaredMethod(compType, "ClearSchedule");
+
+            isNewApi = mToggle == null && mSetSchedule != null;
+            if (mToggle == null && mSetSchedule == null)
+            {
+                Log.Error(LogPrefix + "neither Toggle nor SetSchedule found on AutoTribalGatheringGameComponent, compat inactive");
+                return;
+            }
+            if (isNewApi && (scheduleModeType == null || mDisable == null || mScheduleNextNew == null))
+            {
+                Log.Error(LogPrefix + $"new SetSchedule API incomplete (scheduleMode={scheduleModeType != null} Disable={mDisable != null} ScheduleNextExecution={mScheduleNextNew != null}), compat inactive");
+                return;
+            }
 
             fExcludeForced = AccessTools.Field(settingsType, "ExcludePawnsWithPlayerForcedJobs");
             fExcludeMed = AccessTools.Field(settingsType, "ExcludePawnsNeedingMedicalRest");
@@ -64,10 +88,16 @@ namespace Multiplayer.Compat
             var h = MpCompat.harmony;
 
             MP.RegisterSyncMethod(typeof(VFETribalsAutoGatheringCompat), nameof(SyncToggle));
+            MP.RegisterSyncMethod(typeof(VFETribalsAutoGatheringCompat), nameof(SyncSetSchedule));
+            MP.RegisterSyncMethod(typeof(VFETribalsAutoGatheringCompat), nameof(SyncDisable));
             MP.RegisterSyncMethod(typeof(VFETribalsAutoGatheringCompat), nameof(SyncSettings));
 
             if (mToggle != null)
                 h.Patch(mToggle, prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreToggle)));
+            if (mSetSchedule != null)
+                h.Patch(mSetSchedule, prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreSetSchedule)));
+            if (mDisable != null)
+                h.Patch(mDisable, prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreDisable)));
 
             var tick = AccessTools.DeclaredMethod(compType, "GameComponentTick");
             if (tick != null)
@@ -84,6 +114,18 @@ namespace Multiplayer.Compat
             var tryHour = AccessTools.DeclaredMethod(compType, "TryGetScheduledHour");
             if (tryHour != null)
                 h.Patch(tryHour, prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreTryGetScheduledHour)));
+            if (mTryGetSchedule != null)
+                h.Patch(mTryGetSchedule, prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreTryGetSchedule)));
+
+            // Tooltip patch (new API reads DescribeSchedule() and NextExecutionAbsTick directly from Instance).
+            var descPatchType = AccessTools.TypeByName("VFE_Tribals_Auto_Gathering.Command_Ritual_DescPostfix_Patch");
+            var descPost = descPatchType == null ? null : AccessTools.DeclaredMethod(descPatchType, "Postfix");
+            if (descPost != null)
+            {
+                h.Patch(descPost,
+                    prefix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PreDescPostfix)),
+                    finalizer: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(FinalizerDescPostfix)));
+            }
 
             if (modType != null)
             {
@@ -102,7 +144,7 @@ namespace Multiplayer.Compat
                 h.Patch(clearAll, postfix: new HarmonyMethod(typeof(VFETribalsAutoGatheringCompat), nameof(PostClearAllMapsAndWorld)));
 
             Active = true;
-            Log.Message(LogPrefix + "Per-faction schedule store, synced Toggle, Spectator-safe tick, and host-synced settings installed.");
+            Log.Message(LogPrefix + $"Per-faction schedule store ({(isNewApi ? "SetSchedule/Disable" : "Toggle")} API), Spectator-safe tick, and host-synced settings installed.");
         }
 
         private static bool IsRealPlayer(Faction f)
@@ -117,19 +159,29 @@ namespace Multiplayer.Compat
             fScheduledTarget?.SetValue(comp, rec != null ? rec.scheduledTarget : TargetInfo.Invalid);
             fScheduledLocalDayTick?.SetValue(comp, rec != null ? rec.scheduledLocalDayTick : -1);
             fNextExecutionAbsTick?.SetValue(comp, rec != null ? rec.nextExecutionAbsTick : -1L);
+            if (fScheduleMode != null && scheduleModeType != null)
+                fScheduleMode.SetValue(comp, Enum.ToObject(scheduleModeType, rec != null ? rec.scheduleMode : 0));
+            fScheduledLocalDayTickB?.SetValue(comp, rec != null ? rec.scheduledLocalDayTickB : -1);
+            fObservedCooldownTicks?.SetValue(comp, rec != null ? rec.observedCooldownTicks : -1);
+            fObservedAgainstDefCooldownTicks?.SetValue(comp, rec != null ? rec.observedAgainstDefCooldownTicks : -1);
         }
 
         private static AutoGatheringScheduleEntry SnapshotFromComp(object comp)
         {
             if (comp == null) return null;
             var ritual = fScheduledRitual?.GetValue(comp) as Precept_Ritual;
-            if (ritual == null) return null;
+            int mode = fScheduleMode != null ? Convert.ToInt32(fScheduleMode.GetValue(comp)) : (ritual != null ? 1 : 0);
+            if (ritual == null || (fScheduleMode != null && mode == 0)) return null;
             return new AutoGatheringScheduleEntry
             {
                 scheduledRitual = ritual,
                 scheduledTarget = fScheduledTarget != null ? (TargetInfo)fScheduledTarget.GetValue(comp) : TargetInfo.Invalid,
+                scheduleMode = mode,
                 scheduledLocalDayTick = fScheduledLocalDayTick != null ? (int)fScheduledLocalDayTick.GetValue(comp) : -1,
+                scheduledLocalDayTickB = fScheduledLocalDayTickB != null ? (int)fScheduledLocalDayTickB.GetValue(comp) : -1,
                 nextExecutionAbsTick = fNextExecutionAbsTick != null ? (long)fNextExecutionAbsTick.GetValue(comp) : -1L,
+                observedCooldownTicks = fObservedCooldownTicks != null ? (int)fObservedCooldownTicks.GetValue(comp) : -1,
+                observedAgainstDefCooldownTicks = fObservedAgainstDefCooldownTicks != null ? (int)fObservedAgainstDefCooldownTicks.GetValue(comp) : -1,
             };
         }
 
@@ -137,6 +189,20 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
             SyncToggle(ritual, target.HasThing ? target.Thing : null, target.Cell, target.Map);
+            return false;
+        }
+
+        private static bool PreSetSchedule(object __instance, Precept_Ritual ritual, TargetInfo target, object mode, int dayTickA, int dayTickB)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            SyncSetSchedule(ritual, target.HasThing ? target.Thing : null, target.Cell, target.Map, Convert.ToInt32(mode), dayTickA, dayTickB);
+            return false;
+        }
+
+        private static bool PreDisable(object __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            SyncDisable();
             return false;
         }
 
@@ -169,12 +235,68 @@ namespace Multiplayer.Compat
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncSetSchedule(Precept_Ritual ritual, Thing targetThing, IntVec3 targetCell, Map targetMap, int mode, int dayTickA, int dayTickB)
+        {
+            var mpComp = GameComponent_AutoGatheringMp.Instance;
+            var modComp = GetModComp();
+            var faction = Faction.OfPlayerSilentFail;
+            if (mpComp == null || modComp == null || scheduleModeType == null || !IsRealPlayer(faction)) return;
+
+            TargetInfo target = targetThing != null
+                ? new TargetInfo(targetThing)
+                : (targetMap != null ? new TargetInfo(targetCell, targetMap) : TargetInfo.Invalid);
+
+            mpComp.schedules.TryGetValue(faction.loadID, out var existing);
+            LoadIntoComp(modComp, existing);
+            try
+            {
+                object enumMode = Enum.ToObject(scheduleModeType, mode);
+                mSetSchedule?.Invoke(modComp, new object[] { ritual, target, enumMode, dayTickA, dayTickB });
+                var updated = SnapshotFromComp(modComp);
+                if (updated != null)
+                    mpComp.schedules[faction.loadID] = updated;
+                else
+                    mpComp.schedules.Remove(faction.loadID);
+            }
+            finally
+            {
+                LoadIntoComp(modComp, null);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncDisable()
+        {
+            var mpComp = GameComponent_AutoGatheringMp.Instance;
+            var modComp = GetModComp();
+            var faction = Faction.OfPlayerSilentFail;
+            if (mpComp == null || modComp == null || !IsRealPlayer(faction)) return;
+
+            mpComp.schedules.TryGetValue(faction.loadID, out var existing);
+            LoadIntoComp(modComp, existing);
+            try
+            {
+                mDisable?.Invoke(modComp, null);
+                mpComp.schedules.Remove(faction.loadID);
+            }
+            finally
+            {
+                LoadIntoComp(modComp, null);
+            }
+        }
+
         private static bool PreIsScheduledFor(Precept_Ritual ritual, TargetInfo target, ref bool __result)
         {
             if (!MP.IsInMultiplayer || inTick) return true;
             var mpComp = GameComponent_AutoGatheringMp.Instance;
             var faction = Faction.OfPlayerSilentFail;
             if (mpComp == null || !IsRealPlayer(faction) || !mpComp.schedules.TryGetValue(faction.loadID, out var rec) || rec == null)
+            {
+                __result = false;
+                return false;
+            }
+            if (isNewApi && rec.scheduleMode == 0)
             {
                 __result = false;
                 return false;
@@ -198,6 +320,48 @@ namespace Multiplayer.Compat
             }
             __result = false;
             return false;
+        }
+
+        private static bool PreTryGetSchedule(Precept_Ritual ritual, TargetInfo target, object[] __args, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer || inTick) return true;
+            var mpComp = GameComponent_AutoGatheringMp.Instance;
+            var faction = Faction.OfPlayerSilentFail;
+            if (mpComp != null && scheduleModeType != null && IsRealPlayer(faction)
+                && mpComp.schedules.TryGetValue(faction.loadID, out var rec) && rec != null
+                && rec.scheduleMode != 0 && rec.scheduledRitual == ritual && rec.scheduledTarget == target)
+            {
+                __args[2] = Enum.ToObject(scheduleModeType, rec.scheduleMode);
+                __args[3] = rec.scheduledLocalDayTick;
+                __args[4] = rec.scheduledLocalDayTickB;
+                __result = true;
+                return false;
+            }
+            if (scheduleModeType != null) __args[2] = Enum.ToObject(scheduleModeType, 0);
+            __args[3] = -1;
+            __args[4] = -1;
+            __result = false;
+            return false;
+        }
+
+        private static void PreDescPostfix(out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || inTick) return;
+            var modComp = GetModComp();
+            var mpComp = GameComponent_AutoGatheringMp.Instance;
+            var faction = Faction.OfPlayerSilentFail;
+            if (modComp == null || mpComp == null || !IsRealPlayer(faction)) return;
+            mpComp.schedules.TryGetValue(faction.loadID, out var rec);
+            LoadIntoComp(modComp, rec);
+            __state = true;
+        }
+
+        private static Exception FinalizerDescPostfix(bool __state, Exception __exception)
+        {
+            if (__state)
+                LoadIntoComp(GetModComp(), null);
+            return __exception;
         }
 
         private static bool PreLoadedGame()
@@ -253,6 +417,11 @@ namespace Multiplayer.Compat
                         {
                             mClearSchedule?.Invoke(__instance, null);
                             Messages.Message("VFETribalsAutoGathering.ScheduleCancelled".Translate(), MessageTypeDefOf.NeutralEvent, false);
+                        }
+                        else if (isNewApi)
+                        {
+                            mTryExecute?.Invoke(__instance, null);
+                            mScheduleNextNew?.Invoke(__instance, new object[] { true });
                         }
                         else
                         {
@@ -374,15 +543,25 @@ namespace Multiplayer.Compat
     {
         public Precept_Ritual scheduledRitual;
         public TargetInfo scheduledTarget = TargetInfo.Invalid;
+        public int scheduleMode;
         public int scheduledLocalDayTick = -1;
+        public int scheduledLocalDayTickB = -1;
         public long nextExecutionAbsTick = -1L;
+        public int observedCooldownTicks = -1;
+        public int observedAgainstDefCooldownTicks = -1;
 
         public void ExposeData()
         {
             Scribe_References.Look(ref scheduledRitual, "scheduledRitual");
             Scribe_TargetInfo.Look(ref scheduledTarget, "scheduledTarget");
+            Scribe_Values.Look(ref scheduleMode, "scheduleMode", 0);
             Scribe_Values.Look(ref scheduledLocalDayTick, "scheduledLocalDayTick", -1);
+            Scribe_Values.Look(ref scheduledLocalDayTickB, "scheduledLocalDayTickB", -1);
             Scribe_Values.Look(ref nextExecutionAbsTick, "nextExecutionAbsTick", -1L);
+            Scribe_Values.Look(ref observedCooldownTicks, "observedCooldownTicks", -1);
+            Scribe_Values.Look(ref observedAgainstDefCooldownTicks, "observedAgainstDefCooldownTicks", -1);
+            if (Scribe.mode == LoadSaveMode.PostLoadInit && scheduleMode == 0 && scheduledLocalDayTick >= 0)
+                scheduleMode = 1; // migrate legacy DailyAtHour save entries
         }
     }
 
@@ -482,7 +661,8 @@ namespace Multiplayer.Compat
                         kv.Value == null
                         || kv.Value.scheduledRitual == null
                         || !kv.Value.scheduledTarget.IsValid
-                        || kv.Value.scheduledLocalDayTick < 0
+                        || kv.Value.scheduleMode == 0
+                        || (kv.Value.scheduleMode != 3 && kv.Value.scheduledLocalDayTick < 0)
                         || TribalsEraStore.IsSpectatorId(kv.Key, spec))
                     .Select(kv => kv.Key).ToList();
                 for (int i = 0; i < toDrop.Count; i++) schedules.Remove(toDrop[i]);

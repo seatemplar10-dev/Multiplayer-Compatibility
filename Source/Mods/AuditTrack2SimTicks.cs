@@ -412,6 +412,11 @@ namespace Multiplayer.Compat
                 var type = AccessTools.TypeByName("AllowDeadAnimals.AllowDeadAnimalsMapComponent");
                 var tick = type == null ? null : AccessTools.DeclaredMethod(type, "MapComponentTick");
                 var allowFresh = type == null ? null : AccessTools.DeclaredMethod(type, "AllowFreshAnimalCorpses");
+                if (type != null && allowFresh == null && AccessTools.DeclaredField(type, "_pending") != null)
+                {
+                    Log.Message($"{Track2SimHelpers.Tag} AllowDeadAnimals: fixed upstream (synchronous _pending queue), shim retired");
+                    return;
+                }
                 if (type == null || tick == null || allowFresh == null)
                 {
                     Log.Warning($"{Track2SimHelpers.Tag} AllowDeadAnimals: AllowDeadAnimalsMapComponent methods not found");
@@ -453,20 +458,22 @@ namespace Multiplayer.Compat
         {
             Track2SimHelpers.TryPatch("TheseAreOurLands", () =>
             {
-                var type = AccessTools.TypeByName("TheseAreOurLands.Territory");
+                var type = AccessTools.TypeByName("TheseAreOurLands.LayerTerritory");
+                if (type == null || AccessTools.DeclaredMethod(type, "Start") == null)
+                    type = AccessTools.TypeByName("TheseAreOurLands.Territory");
                 var start = type == null ? null : AccessTools.DeclaredMethod(type, "Start");
                 var collect = type == null ? null : AccessTools.DeclaredMethod(type, "Collect");
                 jobField = type == null ? null : AccessTools.DeclaredField(type, "job");
                 if (start == null || collect == null || jobField == null)
                 {
-                    Log.Warning($"{Track2SimHelpers.Tag} TheseAreOurLands: Territory.Start/Collect/job not found");
+                    Log.Error($"{Track2SimHelpers.Tag} TheseAreOurLands: LayerTerritory/Territory Start/Collect/job not found");
                     return;
                 }
                 collectInvoke = MethodInvoker.GetHandler(collect);
                 MpCompat.harmony.Patch(start,
                     transpiler: new HarmonyMethod(typeof(Track2TheseAreOurLands), nameof(StartTranspiler)),
                     postfix: new HarmonyMethod(typeof(Track2TheseAreOurLands), nameof(PostStart)));
-                Log.Message($"{Track2SimHelpers.Tag} TheseAreOurLands: Territory.Start patched to build & collect synchronously in MP");
+                Log.Message($"{Track2SimHelpers.Tag} TheseAreOurLands: {type.Name}.Start patched to build & collect synchronously in MP");
             });
         }
 

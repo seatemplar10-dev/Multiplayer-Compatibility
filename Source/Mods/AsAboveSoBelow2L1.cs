@@ -177,8 +177,10 @@ namespace Multiplayer.Compat
                 return;
             }
 
-            fLoopPawn = AccessTools.DeclaredField(combatPosType, "loopPawn");
-            fLoopTarget = AccessTools.DeclaredField(combatPosType, "loopTarget");
+            fLoopPawn = AccessTools.DeclaredField(combatPosType, "loopPawn")
+                        ?? AccessTools.DeclaredField(combatPosType, "loopPawnId");
+            fLoopTarget = AccessTools.DeclaredField(combatPosType, "loopTarget")
+                          ?? AccessTools.DeclaredField(combatPosType, "loopTargetId");
             fLoopFrame = AccessTools.DeclaredField(combatPosType, "loopFrame");
             fLoopTick = AccessTools.DeclaredField(combatPosType, "loopTick");
             fLoopCount = AccessTools.DeclaredField(combatPosType, "loopCount");
@@ -238,7 +240,12 @@ namespace Multiplayer.Compat
         private static void InstallLeaverExitFix()
         {
             var leaverType = AccessTools.TypeByName("AsAboveSoBelow.ABBandLeaverExit");
-            var mTryExit = leaverType == null ? null : AccessTools.DeclaredMethod(leaverType, "TryExit");
+            if (leaverType == null)
+            {
+                Log.Message("[MPCompat - FIELD1p] AsAboveSoBelow2: ABBandLeaverExit retired upstream, skipped");
+                return;
+            }
+            var mTryExit = AccessTools.DeclaredMethod(leaverType, "TryExit");
             if (mTryExit == null)
             {
                 Log.Warning("[MPCompat - FIELD1p] AsAboveSoBelow2: ABBandLeaverExit.TryExit not found");
@@ -260,8 +267,13 @@ namespace Multiplayer.Compat
         private static void InstallBandArrivalsFix()
         {
             var arrivalsType = AccessTools.TypeByName("AsAboveSoBelow.ABBandArrivals");
+            if (arrivalsType == null)
+            {
+                Log.Message("[MPCompat - FIELD1p] AsAboveSoBelow2: ABBandArrivals retired upstream, skipped");
+                return;
+            }
             var categoryType = AccessTools.TypeByName("AsAboveSoBelow.ABBandArrivals+Category");
-            var mClassify = arrivalsType == null ? null : AccessTools.DeclaredMethod(arrivalsType, "ClassifyFaction", new[] { typeof(Faction) });
+            var mClassify = AccessTools.DeclaredMethod(arrivalsType, "ClassifyFaction", new[] { typeof(Faction) });
             if (mClassify == null || categoryType == null)
             {
                 Log.Warning("[MPCompat - FIELD1p] AsAboveSoBelow2: ABBandArrivals.ClassifyFaction or Category not found");
@@ -318,8 +330,10 @@ namespace Multiplayer.Compat
         private static void PostClearAllMapsAndWorld()
         {
             bandStores = new ConditionalWeakTable<Map, MapBandStore>();
-            fLoopPawn?.SetValue(null, null);
-            fLoopTarget?.SetValue(null, null);
+            if (fLoopPawn != null)
+                fLoopPawn.SetValue(null, fLoopPawn.FieldType == typeof(int) ? (object)0 : null);
+            if (fLoopTarget != null)
+                fLoopTarget.SetValue(null, fLoopTarget.FieldType == typeof(int) ? (object)0 : null);
             fLoopFrame?.SetValue(null, -1);
             fLoopTick?.SetValue(null, -1);
             fLoopCount?.SetValue(null, 0);

@@ -64,6 +64,9 @@ namespace Multiplayer.Compat
             "AbilityGained", "ThoughtInitialized", "TitleSet", "SettlementDefeatedEvent", "RecordEvent", "SingleLongTickTracker",
         ];
 
+        // Optional 1.7 hooks added upstream (gated when present; never fail init if absent on older AE builds).
+        private static readonly string[] OptionalHarmonyHooks = ["GravshipLanded", "GravshipTakeoff", "MapEntered", "AbandonMap", "RecordAddToEvent"];
+
         // AchievementsExpanded.UtilityMethods: the calls AE's transpilers inject (mental break, skill level-up, record time);
         // ItemCraftedTrigger has no caller in this AE build, gated in case a later build calls it.
         private static readonly string[] UtilityHooks = ["MentalBreakTrigger", "LevelUpTrigger", "RecordTimeEvent", "ItemCraftedTrigger"];
@@ -89,8 +92,16 @@ namespace Multiplayer.Compat
                 var hooks = HarmonyHooks.Select(n => GetStaticVoid(harmonyType, n))
                     .Concat(UtilityHooks.Select(n => GetStaticVoid(utilityType, n)))
                     .ToList();
+                foreach (var optName in OptionalHarmonyHooks)
+                {
+                    var opt = AccessTools.DeclaredMethod(harmonyType, optName);
+                    if (opt != null && opt.IsStatic && opt.ReturnType == typeof(void))
+                        hooks.Add(opt);
+                }
+
                 var unlockCard = AccessTools.DeclaredMethod(cardType, "UnlockCard", [typeof(bool)])
-                                 ?? throw new MissingMethodException(cardType.FullName, "UnlockCard(bool)");
+                                 ?? AccessTools.DeclaredMethod(cardType, "UnlockCard", [typeof(bool), typeof(Map)])
+                                 ?? throw new MissingMethodException(cardType.FullName, "UnlockCard(bool[, Map])");
 
                 var tickingGetter = AccessTools.PropertyGetter(mpType, "Ticking")
                                     ?? throw new MissingMemberException(mpType.FullName, "Ticking");
@@ -103,8 +114,10 @@ namespace Multiplayer.Compat
 
                 findCurrentMapGetter = AccessTools.PropertyGetter(typeof(Find), nameof(Find.CurrentMap))
                                        ?? throw new MissingMemberException(typeof(Find).FullName, "CurrentMap");
-                if (CountCurrentMapCalls(unlockCard) != 1)
-                    throw new InvalidOperationException($"{LogPrefix}UnlockCard does not read Find.CurrentMap exactly once (mod changed)");
+                int expectedCurrentMapCalls = unlockCard.GetParameters().Length == 2 ? 2 : 1;
+                int actualCurrentMapCalls = CountCurrentMapCalls(unlockCard);
+                if (actualCurrentMapCalls != expectedCurrentMapCalls)
+                    throw new InvalidOperationException($"{LogPrefix}UnlockCard reads Find.CurrentMap {actualCurrentMapCalls}x, expected {expectedCurrentMapCalls}x (mod changed)");
 
                 // Every member exists: only now patch.
                 var gate = new HarmonyMethod(typeof(VanillaAchievementsSimGate), nameof(GatePrefix));

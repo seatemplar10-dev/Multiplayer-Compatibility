@@ -1882,12 +1882,59 @@ namespace Multiplayer.Compat
                     typeof(AuditGeneRipperGene), prefix: nameof(PrePostClose),
                     label: "GeneRipperGene PostClose");
 
-                AuditTrack2UiColUtil.Ok("GeneRipperGene", "synced Window_SelectGene selection and cancel into SelectedGeneDefByPawn");
+                // Owner-only window gate: open Window_SelectGene only on the owning player's PC (MP.RealPlayerFaction == pawn.Faction).
+                var jobDriverType = AccessTools.TypeByName("GeneRipToEndogenes.JobDriver_GeneRipToEndogenes");
+                if (jobDriverType != null)
+                {
+                    MethodInfo openMethod = AccessTools.Method(jobDriverType, "<MakeNewToils>b__3_3", Type.EmptyTypes);
+                    if (openMethod == null)
+                    {
+                        foreach (var m in jobDriverType.GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                        {
+                            if (m.ReturnType != typeof(void) || m.GetParameters().Length != 0)
+                                continue;
+                            try
+                            {
+                                var ins = PatchProcessor.GetCurrentInstructions(m);
+                                for (int i = 0; i < ins.Count; i++)
+                                {
+                                    if (ins[i].opcode == System.Reflection.Emit.OpCodes.Newobj
+                                        && ins[i].operand is ConstructorInfo ctor
+                                        && ctor.DeclaringType == winType)
+                                    {
+                                        openMethod = m;
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                            if (openMethod != null) break;
+                        }
+                    }
+                    if (openMethod != null)
+                    {
+                        AuditTrack2UiColUtil.Patch(openMethod, typeof(AuditGeneRipperGene),
+                            prefix: nameof(PreOpenSelectWindow), label: "GeneRipperGene OpenSelectWindow owner gate");
+                    }
+                    else
+                    {
+                        AuditTrack2UiColUtil.Warn("GeneRipperGene", "JobDriver_GeneRipToEndogenes Window_SelectGene opener not found");
+                    }
+                }
+
+                AuditTrack2UiColUtil.Ok("GeneRipperGene", "synced Window_SelectGene selection/cancel + owner-only open gate");
             }
             catch (Exception e)
             {
                 AuditTrack2UiColUtil.Fail("GeneRipperGene", "init", e);
             }
+        }
+
+        private static bool PreOpenSelectWindow(Verse.AI.JobDriver __instance)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            return __instance?.pawn != null && __instance.pawn.Faction == MP.RealPlayerFaction;
         }
 
         private static Dictionary<Pawn, GeneDef> GetDict()

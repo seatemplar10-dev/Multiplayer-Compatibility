@@ -42,6 +42,7 @@ namespace Multiplayer.Compat
             }
 
             Wave1PlatformDeterminism.InstallMpEngineHooks(harmony);
+            FieldV2FortifiedEarlyGuard.InstallEarly(harmony);
             Field1wSimTpsPack.Install(harmony);
             Field1xTpsPack.Install(harmony);
             MpCompatLoader.Load(content);

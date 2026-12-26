@@ -111,8 +111,13 @@ namespace Multiplayer.Compat
             // The mod's Harmony patches on Building_TurretGun call comp.Reset()
             // on the UI side. Cancel them in interface - they'll run via sync.
             {
-                PatchingUtilities.PatchCancelInInterface(
-                    "VFESecurity.Building_TurretGun_OrderAttack_Patch:Prefix");
+                var orderAttack = AccessTools.DeclaredMethod("VFESecurity.Building_TurretGun_OrderAttack_Patch:Prefix")
+                                  ?? AccessTools.DeclaredMethod("VFESecurity.Building_TurretGun_OrderAttack_Patch:Postfix");
+                if (orderAttack != null)
+                    PatchingUtilities.PatchCancelInInterface(orderAttack);
+                else
+                    Log.Error("[MPCompat] VFESecurity Building_TurretGun_OrderAttack_Patch Prefix/Postfix not found.");
+
                 PatchingUtilities.PatchCancelInInterface(
                     "VFESecurity.Building_TurretGun_ResetForcedTarget_Patch:Prefix");
             }

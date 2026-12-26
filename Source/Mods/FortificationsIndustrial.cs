@@ -11,6 +11,14 @@ public class FortificationsIndustrial
 {
     public FortificationsIndustrial(ModContentPack mod)
     {
+        if (AccessTools.TypeByName("AOBAUtilities.CompFlecker") == null
+            && AccessTools.TypeByName("Fortification.CompCastFlecker") == null
+            && AccessTools.TypeByName("Fortification.Building_TurretCapacity") == null)
+        {
+            Log.Message("[MPCompat] Fortifications - Industrial: no assemblies on this version, code moved to AOBA.Framework");
+            return;
+        }
+
         LongEventHandler.ExecuteWhenFinished(LatePatch);
 
         #region AOBAUtilities
@@ -19,14 +27,12 @@ public class FortificationsIndustrial
         // if that ever happens - this should be extracted into a separate patch (with additional check to apply once).
 
         // RNG
-        {
+        if (AccessTools.TypeByName("AOBAUtilities.CompFlecker") != null)
             PatchingUtilities.PatchPushPopRand("AOBAUtilities.CompFlecker:CompTick");
-        }
 
         // Dev gizmos
-        {
+        if (AccessTools.TypeByName("AOBAUtilities.CompFueledSpawner") != null)
             MpCompat.RegisterLambdaMethod("AOBAUtilities.CompFueledSpawner", nameof(ThingComp.CompGetGizmosExtra), 0).SetDebugOnly();
-        }
 
         #endregion
     }
@@ -36,6 +42,7 @@ public class FortificationsIndustrial
         #region Fortifications - Industrial
 
         // RNG
+        if (AccessTools.TypeByName("Fortification.CompCastFlecker") != null)
         {
             PatchingUtilities.PatchPushPopRand("Fortification.CompCastFlecker:BurstFleck");
             PatchingUtilities.PatchUnityRand("Fortification.CompCastFlecker:DrawPos");
@@ -44,11 +51,16 @@ public class FortificationsIndustrial
         // Gizmos
         {
             // Make all pawns leave a building (bunker)
-            MP.RegisterSyncMethod(AccessTools.DeclaredMethod("Fortification.Building_TurretCapacity:GetOut"));
+            var getOut = AccessTools.DeclaredMethod("Fortification.Building_TurretCapacity:GetOut");
+            if (getOut != null)
+                MP.RegisterSyncMethod(getOut);
             // (Dev) trigger countdown
-            MpCompat.RegisterLambdaMethod("Fortification.CompExplosiveWithComposite", nameof(ThingComp.CompGetGizmosExtra), 0).SetDebugOnly();
+            if (AccessTools.TypeByName("Fortification.CompExplosiveWithComposite") != null)
+                MpCompat.RegisterLambdaMethod("Fortification.CompExplosiveWithComposite", nameof(ThingComp.CompGetGizmosExtra), 0).SetDebugOnly();
             // Deploy minified thing, called from a 2 places
-            MP.RegisterSyncMethod(AccessTools.DeclaredMethod("Fortification.MinifiedThingDeployable:Deploy"));
+            var deploy = AccessTools.DeclaredMethod("Fortification.MinifiedThingDeployable:Deploy");
+            if (deploy != null)
+                MP.RegisterSyncMethod(deploy);
         }
 
         #endregion

@@ -1773,13 +1773,23 @@ namespace Multiplayer.Compat
             var maps = Find.Maps;
             if (maps == null || maps.Count == 0) return null;
 
+            // Note: Map.IsPlayerHome compares ParentFaction == Faction.OfPlayer, which is false for every real player
+            // during world tick (where Faction.OfPlayer == spectatorFaction). Use Parent.def.canBePlayerHome instead.
             Map best = null;
             if (pawn?.Faction != null && pawn.Faction.IsPlayer && !FullCust3.IsSpectator(pawn.Faction))
             {
                 for (int i = 0; i < maps.Count; i++)
                 {
                     var m = maps[i];
-                    if (m != null && m.IsPlayerHome && m.ParentFaction == pawn.Faction && (best == null || m.uniqueID < best.uniqueID))
+                    if (m != null && m.ParentFaction == pawn.Faction && m.Parent?.def?.canBePlayerHome == true && (best == null || m.uniqueID < best.uniqueID))
+                        best = m;
+                }
+                if (best != null) return best;
+
+                for (int i = 0; i < maps.Count; i++)
+                {
+                    var m = maps[i];
+                    if (m != null && m.ParentFaction == pawn.Faction && (best == null || m.uniqueID < best.uniqueID))
                         best = m;
                 }
                 if (best != null) return best;
@@ -1788,7 +1798,15 @@ namespace Multiplayer.Compat
             for (int i = 0; i < maps.Count; i++)
             {
                 var m = maps[i];
-                if (m != null && m.IsPlayerHome && !FullCust3.IsSpectator(m.ParentFaction) && (best == null || m.uniqueID < best.uniqueID))
+                if (m != null && m.ParentFaction != null && m.ParentFaction.IsPlayer && !FullCust3.IsSpectator(m.ParentFaction) && m.Parent?.def?.canBePlayerHome == true && (best == null || m.uniqueID < best.uniqueID))
+                    best = m;
+            }
+            if (best != null) return best;
+
+            for (int i = 0; i < maps.Count; i++)
+            {
+                var m = maps[i];
+                if (m != null && m.ParentFaction != null && m.ParentFaction.IsPlayer && !FullCust3.IsSpectator(m.ParentFaction) && (best == null || m.uniqueID < best.uniqueID))
                     best = m;
             }
             if (best != null) return best;

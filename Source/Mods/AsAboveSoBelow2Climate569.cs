@@ -38,19 +38,37 @@ namespace Multiplayer.Compat
                 compOf = bands == null ? null : AccessTools.Method(bands, "CompOf", new[] { typeof(Map) });
                 defaultWind = env == null ? null : AccessTools.Field(env, "DefaultSkyWindFactors")?.GetValue(null) as float[];
 
-                if (tOff == null || any == null || wind == null || demand == null || fSky == null || fDeep == null || fWind == null
-                    || pBanded == null || compOf == null || defaultWind == null)
+                var h = MpCompat.harmony;
+
+                // Group 1 (Wind): always patch independently so temperature-retirement upstream does not disable wind sync.
+                bool windOk = wind != null && fWind != null && defaultWind != null;
+                if (windOk)
                 {
-                    Log.Error($"[MPCompat - FULL1127 569F] AsAboveSoBelow2 climate: target missing (TempOffsetForLevel={tOff != null} AnyOffsetConfigured={any != null} WindFactorForLevel={wind != null} DemandExists={demand != null} fields={fSky != null}/{fDeep != null}/{fWind != null} Banded={pBanded != null} CompOf={compOf != null} defaultWind={defaultWind != null})");
-                    return;
+                    h.Patch(wind, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreWind)));
+                    Log.Message("[MPCompat - FULL1127 569F] AsAboveSoBelow2: band wind factor reads map snapshot in multiplayer");
+                }
+                else
+                {
+                    Log.Error($"[MPCompat - FULL1127 569F] AsAboveSoBelow2 wind climate: target missing (WindFactorForLevel={wind != null} climateWind={fWind != null} defaultWind={defaultWind != null})");
                 }
 
-                var h = MpCompat.harmony;
-                h.Patch(tOff, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreTemp)));
-                h.Patch(any, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreAny)));
-                h.Patch(wind, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreWind)));
-                h.Patch(demand, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreDemand)));
-                Log.Message("[MPCompat - FULL1127 569F] AsAboveSoBelow2: band climate reads map snapshot in multiplayer");
+                // Group 2 (Temperature): retired upstream in History 1.7 (all 5 temp/lifecycle members deleted).
+                bool allTempRetired = tOff == null && any == null && demand == null && fSky == null && fDeep == null;
+                if (allTempRetired)
+                {
+                    Log.Message("[MPCompat - FULL1127 569F] AsAboveSoBelow2: band temperature offset retired upstream, skipping temperature patches");
+                }
+                else if (tOff != null && any != null && demand != null && fSky != null && fDeep != null && pBanded != null && compOf != null)
+                {
+                    h.Patch(tOff, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreTemp)));
+                    h.Patch(any, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreAny)));
+                    h.Patch(demand, prefix: new HarmonyMethod(typeof(AsAboveSoBelow2Climate569), nameof(PreDemand)));
+                    Log.Message("[MPCompat - FULL1127 569F] AsAboveSoBelow2: band temperature climate reads map snapshot in multiplayer");
+                }
+                else
+                {
+                    Log.Error($"[MPCompat - FULL1127 569F] AsAboveSoBelow2 temperature climate: partial target mismatch (TempOffsetForLevel={tOff != null} AnyOffsetConfigured={any != null} DemandExists={demand != null} climateSky={fSky != null} climateDeep={fDeep != null} Banded={pBanded != null} CompOf={compOf != null})");
+                }
             }
             catch (Exception e)
             {

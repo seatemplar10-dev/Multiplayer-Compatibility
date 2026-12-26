@@ -57,20 +57,57 @@ namespace Multiplayer.Compat
         private static MethodInfo modInstanceGetter;
         private static MethodInfo placementHandlerGetter;
         private static MethodInfo setDirty;
+        private static bool setDirtyTakesBool;
 
-        // Dialog_RenameZoneWithColor: the method we redirect, the mod's own ApplyChanges (single player), and the fields the hook reads
+        // Dialog_RenameZoneWithColor (legacy)
         private static MethodInfo applyChanges;
         private static MethodInfo applyZoneChangesHook;
         private static FastInvokeHandler applyChangesInvoker;
         private static AccessTools.FieldRef<object, Zone> dialogZoneField;
         private static AccessTools.FieldRef<object, string> dialogNameField;
         private static AccessTools.FieldRef<object, Color?> dialogColorField;
-        // CustomZoneLabelManagerComponent (world component) .GetOrCreateCustomData(Zone), and CustomZoneData.Label / .CustomColor
+
+        // Dialog_RenameAreaUnified (History 1.7)
+        private static Type unifiedDialogType;
+        private static Type zoneAdapterType;
+        private static Type roomAdapterType;
+        private static Type labelOrientationType;
+        private static FieldInfo unifiedCustomDataField;
+        private static FieldInfo unifiedCurNameField;
+        private static FieldInfo unifiedSelectedColorField;
+        private static FieldInfo unifiedShowLabelField;
+        private static FieldInfo unifiedPositionOffsetField;
+        private static FieldInfo unifiedOrientationField;
+        private static MethodInfo unifiedCustomLabelFromName;
+        private static MethodInfo unifiedOrigPreview, unifiedOrigApply, unifiedOrigRevert, unifiedOrigReset;
+        private static MethodInfo adapterGetAreaType;
+        private static MethodInfo adapterGetDefaultName;
+        private static FieldInfo adapterZoneField;
+        private static FieldInfo adapterRoomDataField;
+
+        // CustomZoneLabelManagerComponent & CustomZoneData (world component)
         private static Type zoneLabelManagerType;
+        private static Type customZoneDataType;
+        private static ConstructorInfo customZoneDataCtor;
+        private static MethodInfo getCustomZoneDataFor;
         private static FastInvokeHandler getOrCreateCustomData;
         private static AccessTools.FieldRef<object, string> customDataLabelField;
         private static AccessTools.FieldRef<object, Color?> customDataColorField;
-        // The two rename windows, kept off the PCs that did not issue the rename command
+        private static FieldInfo customDataShowLabelField;
+        private static FieldInfo customDataPositionOffsetField;
+        private static FieldInfo customDataOrientationField;
+        private static FieldInfo customDataVanillaLabelField;
+
+        // CustomRoomLabelManagerComponent & CustomRoomData (world component)
+        private static Type roomLabelManagerType;
+        private static Type customRoomDataType;
+        private static ConstructorInfo customRoomDataCtor;
+        private static MethodInfo getCustomRoomDataFor;
+        private static FieldInfo roomLabelsListField;
+        private static FieldInfo roomDataLabelField, roomDataColorField, roomDataShowLabelField, roomDataPosField, roomDataOrientField;
+        private static FieldInfo roomDataMapField, roomDataKeyCellField, roomDataRoomObjectField;
+
+        // The rename windows, kept off the PCs that did not issue the rename command
         private static Type zoneDialogType;
         private static Type roomDialogType;
         // LabelsOnFloorMod.Instance (static getter) and the private setter of .LabelPlacementHandler, for the reset after a load
@@ -79,77 +116,27 @@ namespace Multiplayer.Compat
 
         public LabelsOnFloor(ModContentPack mod)
         {
-            MethodInfo doWindowContents;
+            // Install world-component reset & row 435 FIRST, independent of dialog version so a future dialog rename never breaks them.
+            InstallWorldComponentReset();
+            InstallZoneCleanupFix();
+            InitFloorLabelRefresh();
 
-            // 1. look every member up first and check the IL we rewrite: patch and register nothing when one is missing
-            try
-            {
-                zoneDialogType = AccessTools.TypeByName("LabelsOnFloor.Dialog_RenameZoneWithColor")
-                                 ?? throw new TypeLoadException("type LabelsOnFloor.Dialog_RenameZoneWithColor not found");
-                roomDialogType = AccessTools.TypeByName("LabelsOnFloor.Dialog_RenameRoomWithColor");
-                doWindowContents = AccessTools.DeclaredMethod(zoneDialogType, nameof(Window.DoWindowContents), [typeof(Rect)])
-                                   ?? throw new MissingMethodException(zoneDialogType.FullName, nameof(Window.DoWindowContents));
-                applyChanges = AccessTools.DeclaredMethod(zoneDialogType, "ApplyChanges", Type.EmptyTypes)
-                               ?? throw new MissingMethodException(zoneDialogType.FullName, "ApplyChanges");
-                applyChangesInvoker = MethodInvoker.GetHandler(applyChanges);
-                applyZoneChangesHook = AccessTools.DeclaredMethod(typeof(LabelsOnFloor), nameof(ApplyZoneChangesHook), [typeof(Window)])
-                                       ?? throw new MissingMethodException(typeof(LabelsOnFloor).FullName, nameof(ApplyZoneChangesHook));
-                dialogZoneField = AccessTools.FieldRefAccess<Zone>(zoneDialogType, "_zone");
-                dialogNameField = AccessTools.FieldRefAccess<string>(zoneDialogType, "curName");
-                dialogColorField = AccessTools.FieldRefAccess<Color?>(zoneDialogType, "selectedColor");
+            zoneDialogType = AccessTools.TypeByName("LabelsOnFloor.Dialog_RenameZoneWithColor");
+            roomDialogType = AccessTools.TypeByName("LabelsOnFloor.Dialog_RenameRoomWithColor");
+            unifiedDialogType = AccessTools.TypeByName("LabelsOnFloor.Dialog_RenameAreaUnified");
 
-                zoneLabelManagerType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneLabelManagerComponent")
-                                       ?? throw new TypeLoadException("type LabelsOnFloor.CustomZoneLabelManagerComponent not found");
-                getOrCreateCustomData = MethodInvoker.GetHandler(
-                    AccessTools.DeclaredMethod(zoneLabelManagerType, "GetOrCreateCustomData", [typeof(Zone)])
-                    ?? throw new MissingMethodException(zoneLabelManagerType.FullName, "GetOrCreateCustomData"));
-                var customDataType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneData")
-                                     ?? throw new TypeLoadException("type LabelsOnFloor.CustomZoneData not found");
-                customDataLabelField = AccessTools.FieldRefAccess<string>(customDataType, "Label");
-                customDataColorField = AccessTools.FieldRefAccess<Color?>(customDataType, "CustomColor");
-
-                RewriteApplyCall(PatchProcessor.GetOriginalInstructions(doWindowContents), out var calls);
-                if (calls != 1)
-                    throw new InvalidOperationException($"{zoneDialogType.FullName}.DoWindowContents: expected 1 call of ApplyChanges, found {calls}");
-            }
-            catch (Exception e)
+            if (zoneDialogType != null)
             {
-                Log.Error($"{LogPrefix}this Labels on Floor build does not have what the module syncs, nothing patched or registered, the zone rename stays local: {e}");
-                throw new InvalidOperationException($"{LogPrefix}unsupported Labels on Floor build", e);
+                InstallLegacyZoneDialog();
             }
-
-            // The floor label cache refresh is optional.
-            try
+            else if (unifiedDialogType != null)
             {
-                var modType = AccessTools.TypeByName("LabelsOnFloor.LabelsOnFloorMod");
-                var handlerType = AccessTools.TypeByName("LabelsOnFloor.LabelPlacementHandler");
-                modInstanceGetter = AccessTools.DeclaredPropertyGetter(modType, "Instance");
-                placementHandlerGetter = AccessTools.DeclaredPropertyGetter(modType, "LabelPlacementHandler");
-                setDirty = AccessTools.DeclaredMethod(handlerType, "SetDirty", Type.EmptyTypes);
-                if (modInstanceGetter == null || placementHandlerGetter == null || setDirty == null)
-                    throw new MissingMemberException("LabelsOnFloorMod.Instance, LabelsOnFloorMod.LabelPlacementHandler or LabelPlacementHandler.SetDirty not found");
+                InstallUnifiedAreaDialog();
             }
-            catch (Exception e)
+            else
             {
-                modInstanceGetter = placementHandlerGetter = setDirty = null;
-                Log.Warning($"{LogPrefix}cannot refresh the floor labels after a synced rename, other PCs show the new zone name after their next label refresh: {e.Message}");
-            }
-
-            // 2. register, then patch; when the patch fails it is taken off again and the rename behaves as without the module
-            var patched = false;
-            try
-            {
-                MP.RegisterSyncMethod(typeof(LabelsOnFloor), nameof(SyncApplyZoneChanges)).CancelIfAnyArgNull();
-                // set before the call: a Patch that throws half way must be taken off too; a register that throws must not touch the method
-                patched = true;
-                MpCompat.harmony.Patch(doWindowContents, transpiler: new HarmonyMethod(typeof(LabelsOnFloor), nameof(TranspileDoWindowContents)));
-            }
-            catch (Exception e)
-            {
-                if (patched)
-                    MpCompat.harmony.Unpatch(doWindowContents, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
-                Log.Error($"{LogPrefix}patching or registering failed, the patch was removed again, the zone rename stays local: {e}");
-                throw new InvalidOperationException($"{LogPrefix}patch failed", e);
+                Log.Error($"{LogPrefix}neither Dialog_RenameZoneWithColor nor Dialog_RenameAreaUnified found; zone rename stays local.");
+                return;
             }
 
             // The window gate is separate: without it the rename is still synced, only every PC gets the window
@@ -162,9 +149,38 @@ namespace Multiplayer.Compat
             {
                 Log.Warning($"{LogPrefix}cannot keep the rename window to the issuing PC, every PC opens it: {e.Message}");
             }
+        }
 
-            // The reset of the mod's cached world components is separate too: without it the rename is still synced, only the floor labels
-            // keep reading the components of a world from before a load. Single player and multiplayer alike.
+        private static void InitFloorLabelRefresh()
+        {
+            try
+            {
+                var modType = AccessTools.TypeByName("LabelsOnFloor.LabelsOnFloorMod");
+                var handlerType = AccessTools.TypeByName("LabelsOnFloor.LabelPlacementHandler");
+                modInstanceGetter = AccessTools.DeclaredPropertyGetter(modType, "Instance");
+                placementHandlerGetter = AccessTools.DeclaredPropertyGetter(modType, "LabelPlacementHandler");
+                setDirty = AccessTools.DeclaredMethod(handlerType, "SetDirty", Type.EmptyTypes);
+                if (setDirty != null)
+                {
+                    setDirtyTakesBool = false;
+                }
+                else
+                {
+                    setDirty = AccessTools.DeclaredMethod(handlerType, "SetDirty", [typeof(bool)]);
+                    setDirtyTakesBool = setDirty != null;
+                }
+                if (modInstanceGetter == null || placementHandlerGetter == null || setDirty == null)
+                    throw new MissingMemberException("LabelsOnFloorMod.Instance, LabelsOnFloorMod.LabelPlacementHandler or LabelPlacementHandler.SetDirty not found");
+            }
+            catch (Exception e)
+            {
+                modInstanceGetter = placementHandlerGetter = setDirty = null;
+                Log.Warning($"{LogPrefix}cannot refresh the floor labels after a synced rename, other PCs show the new zone name after their next label refresh: {e.Message}");
+            }
+        }
+
+        private static void InstallWorldComponentReset()
+        {
             try
             {
                 var modType = AccessTools.TypeByName("LabelsOnFloor.LabelsOnFloorMod")
@@ -182,8 +198,10 @@ namespace Multiplayer.Compat
                 resetInstanceGetter = placementHandlerSetter = null;
                 Log.Warning($"{LogPrefix}cannot reset the floor label state after a game load, the floor labels can keep reading the world components of an earlier load: {e.Message}");
             }
+        }
 
-            // Zone cleanup (FIXES row 435): separate too, the rename sync does not depend on it.
+        private static void InstallZoneCleanupFix()
+        {
             try
             {
                 var dataType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneData")
@@ -198,8 +216,479 @@ namespace Multiplayer.Compat
             {
                 Log.Warning($"{LogPrefix}cannot keep the floor label zone data in multifaction, it can be deleted every 300 ticks: {e.Message}");
             }
+        }
 
-            Log.Message($"{LogPrefix}installed: the zone rename OK button sets the zone label and its colour through a sync method.");
+        private static void InitCustomZoneDataAccessors()
+        {
+            zoneLabelManagerType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneLabelManagerComponent")
+                                   ?? throw new TypeLoadException("type LabelsOnFloor.CustomZoneLabelManagerComponent not found");
+            getOrCreateCustomData = MethodInvoker.GetHandler(
+                AccessTools.DeclaredMethod(zoneLabelManagerType, "GetOrCreateCustomData", [typeof(Zone)])
+                ?? throw new MissingMethodException(zoneLabelManagerType.FullName, "GetOrCreateCustomData"));
+            var customDataType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneData")
+                                 ?? throw new TypeLoadException("type LabelsOnFloor.CustomZoneData not found");
+            customDataLabelField = AccessTools.FieldRefAccess<string>(customDataType, "Label");
+            customDataColorField = AccessTools.FieldRefAccess<Color?>(customDataType, "CustomColor");
+            customDataShowLabelField = AccessTools.Field(customDataType, "ShowLabel");
+            customDataPositionOffsetField = AccessTools.Field(customDataType, "PositionOffset");
+            customDataOrientationField = AccessTools.Field(customDataType, "Orientation");
+            customDataVanillaLabelField = AccessTools.Field(customDataType, "VanillaLabel");
+            labelOrientationType = customDataOrientationField?.FieldType ?? AccessTools.TypeByName("LabelsOnFloor.LabelOrientation");
+        }
+
+        private static void InstallLegacyZoneDialog()
+        {
+            MethodInfo doWindowContents;
+            try
+            {
+                doWindowContents = AccessTools.DeclaredMethod(zoneDialogType, nameof(Window.DoWindowContents), [typeof(Rect)])
+                                   ?? throw new MissingMethodException(zoneDialogType.FullName, nameof(Window.DoWindowContents));
+                applyChanges = AccessTools.DeclaredMethod(zoneDialogType, "ApplyChanges", Type.EmptyTypes)
+                               ?? throw new MissingMethodException(zoneDialogType.FullName, "ApplyChanges");
+                applyChangesInvoker = MethodInvoker.GetHandler(applyChanges);
+                applyZoneChangesHook = AccessTools.DeclaredMethod(typeof(LabelsOnFloor), nameof(ApplyZoneChangesHook), [typeof(Window)])
+                                       ?? throw new MissingMethodException(typeof(LabelsOnFloor).FullName, nameof(ApplyZoneChangesHook));
+                dialogZoneField = AccessTools.FieldRefAccess<Zone>(zoneDialogType, "_zone");
+                dialogNameField = AccessTools.FieldRefAccess<string>(zoneDialogType, "curName");
+                dialogColorField = AccessTools.FieldRefAccess<Color?>(zoneDialogType, "selectedColor");
+
+                InitCustomZoneDataAccessors();
+
+                RewriteApplyCall(PatchProcessor.GetOriginalInstructions(doWindowContents), out var calls);
+                if (calls != 1)
+                    throw new InvalidOperationException($"{zoneDialogType.FullName}.DoWindowContents: expected 1 call of ApplyChanges, found {calls}");
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}legacy Dialog_RenameZoneWithColor lookup failed, zone rename stays local: {e}");
+                return;
+            }
+
+            var patched = false;
+            try
+            {
+                MP.RegisterSyncMethod(typeof(LabelsOnFloor), nameof(SyncApplyZoneChanges)).CancelIfAnyArgNull();
+                patched = true;
+                MpCompat.harmony.Patch(doWindowContents, transpiler: new HarmonyMethod(typeof(LabelsOnFloor), nameof(TranspileDoWindowContents)));
+                Log.Message($"{LogPrefix}installed (legacy Dialog_RenameZoneWithColor): zone rename OK button synced.");
+            }
+            catch (Exception e)
+            {
+                if (patched)
+                    MpCompat.harmony.Unpatch(doWindowContents, HarmonyPatchType.Transpiler, MpCompat.harmony.Id);
+                Log.Error($"{LogPrefix}patching legacy Dialog_RenameZoneWithColor failed: {e}");
+            }
+        }
+
+        private static void InstallUnifiedAreaDialog()
+        {
+            try
+            {
+                InitCustomZoneDataAccessors();
+                var ifaceType = AccessTools.TypeByName("LabelsOnFloor.ICustomAreaData")
+                                ?? throw new TypeLoadException("type LabelsOnFloor.ICustomAreaData not found");
+                zoneAdapterType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneDataAdapter")
+                                  ?? throw new TypeLoadException("type LabelsOnFloor.CustomZoneDataAdapter not found");
+                adapterGetAreaType = AccessTools.DeclaredMethod(ifaceType, "GetAreaType", Type.EmptyTypes)
+                                     ?? throw new MissingMethodException(ifaceType.FullName, "GetAreaType");
+                adapterGetDefaultName = AccessTools.DeclaredMethod(ifaceType, "GetDefaultName", Type.EmptyTypes);
+                adapterZoneField = AccessTools.Field(zoneAdapterType, "_zone")
+                                   ?? throw new MissingFieldException(zoneAdapterType.FullName, "_zone");
+
+                unifiedCustomDataField = AccessTools.Field(unifiedDialogType, "_customData")
+                                         ?? throw new MissingFieldException(unifiedDialogType.FullName, "_customData");
+                unifiedCurNameField = AccessTools.Field(unifiedDialogType, "curName")
+                                      ?? throw new MissingFieldException(unifiedDialogType.FullName, "curName");
+                unifiedSelectedColorField = AccessTools.Field(unifiedDialogType, "selectedColor")
+                                            ?? throw new MissingFieldException(unifiedDialogType.FullName, "selectedColor");
+                unifiedShowLabelField = AccessTools.Field(unifiedDialogType, "showLabel")
+                                        ?? throw new MissingFieldException(unifiedDialogType.FullName, "showLabel");
+                unifiedPositionOffsetField = AccessTools.Field(unifiedDialogType, "positionOffset")
+                                             ?? throw new MissingFieldException(unifiedDialogType.FullName, "positionOffset");
+                unifiedOrientationField = AccessTools.Field(unifiedDialogType, "orientation")
+                                          ?? throw new MissingFieldException(unifiedDialogType.FullName, "orientation");
+                unifiedCustomLabelFromName = AccessTools.DeclaredMethod(unifiedDialogType, "CustomLabelFromName", Type.EmptyTypes);
+
+                roomAdapterType = AccessTools.TypeByName("LabelsOnFloor.CustomRoomDataAdapter");
+                adapterRoomDataField = roomAdapterType == null ? null : AccessTools.Field(roomAdapterType, "_roomData");
+
+                // CustomZoneData read-only lookup & scratch ctor (prevents hotkey/open mutation of saved _zoneLabels)
+                customZoneDataType = AccessTools.TypeByName("LabelsOnFloor.CustomZoneData");
+                customZoneDataCtor = customZoneDataType == null ? null : AccessTools.Constructor(customZoneDataType, [typeof(Zone), typeof(Map), typeof(string)]);
+                getCustomZoneDataFor = AccessTools.DeclaredMethod(zoneLabelManagerType, "GetCustomDataFor", [typeof(Zone)]);
+                var mGetOrCreateZone = AccessTools.DeclaredMethod(zoneLabelManagerType, "GetOrCreateCustomData", [typeof(Zone)]);
+
+                // CustomRoomLabelManagerComponent & CustomRoomData accessors (syncs room labels & prevents hotkey/open mutation)
+                roomLabelManagerType = AccessTools.TypeByName("LabelsOnFloor.CustomRoomLabelManagerComponent");
+                customRoomDataType = AccessTools.TypeByName("LabelsOnFloor.CustomRoomData");
+                if (roomLabelManagerType != null && customRoomDataType != null)
+                {
+                    customRoomDataCtor = AccessTools.Constructor(customRoomDataType, [typeof(Room), typeof(Map), typeof(string), typeof(IntVec3)]);
+                    getCustomRoomDataFor = AccessTools.DeclaredMethod(roomLabelManagerType, "GetCustomDataFor", [typeof(Room)]);
+                    roomLabelsListField = AccessTools.Field(roomLabelManagerType, "_roomLabels");
+                    roomDataLabelField = AccessTools.Field(customRoomDataType, "Label");
+                    roomDataColorField = AccessTools.Field(customRoomDataType, "CustomColor");
+                    roomDataShowLabelField = AccessTools.Field(customRoomDataType, "ShowLabel");
+                    roomDataPosField = AccessTools.Field(customRoomDataType, "PositionOffset");
+                    roomDataOrientField = AccessTools.Field(customRoomDataType, "Orientation");
+                    roomDataMapField = AccessTools.Field(customRoomDataType, "_map");
+                    roomDataKeyCellField = AccessTools.Field(customRoomDataType, "_keyCell");
+                    roomDataRoomObjectField = AccessTools.Field(customRoomDataType, "RoomObject");
+                }
+                var mGetOrCreateRoom = roomLabelManagerType == null ? null : AccessTools.DeclaredMethod(roomLabelManagerType, "GetOrCreateCustomRoomDataFor", [typeof(Room), typeof(IntVec3)]);
+
+                unifiedOrigPreview = AccessTools.DeclaredMethod(unifiedDialogType, "UpdateDataWithPreview", [typeof(Action)])
+                                     ?? throw new MissingMethodException(unifiedDialogType.FullName, "UpdateDataWithPreview");
+                unifiedOrigApply = AccessTools.DeclaredMethod(unifiedDialogType, "ApplyChanges", Type.EmptyTypes)
+                                   ?? throw new MissingMethodException(unifiedDialogType.FullName, "ApplyChanges");
+                unifiedOrigRevert = AccessTools.DeclaredMethod(unifiedDialogType, "RevertChanges", Type.EmptyTypes)
+                                    ?? throw new MissingMethodException(unifiedDialogType.FullName, "RevertChanges");
+                unifiedOrigReset = AccessTools.DeclaredMethod(unifiedDialogType, "ResetToDefaults", Type.EmptyTypes)
+                                   ?? throw new MissingMethodException(unifiedDialogType.FullName, "ResetToDefaults");
+
+                MP.RegisterSyncMethod(typeof(LabelsOnFloor), nameof(SyncApplyZoneUnified)).CancelIfAnyArgNull();
+                MP.RegisterSyncMethod(typeof(LabelsOnFloor), nameof(SyncApplyRoomUnified)).CancelIfAnyArgNull();
+
+                var h = MpCompat.harmony;
+
+                // Detached scratch-copy prefixes on UI open: opening via hotkey/gizmo never mutates saved _zoneLabels/_roomLabels
+                if (mGetOrCreateZone != null && getCustomZoneDataFor != null && customZoneDataCtor != null)
+                    h.Patch(mGetOrCreateZone, prefix: new HarmonyMethod(typeof(LabelsOnFloor), nameof(PreGetOrCreateZoneUiDetached)));
+                if (mGetOrCreateRoom != null && getCustomRoomDataFor != null && customRoomDataCtor != null)
+                    h.Patch(mGetOrCreateRoom, prefix: new HarmonyMethod(typeof(LabelsOnFloor), nameof(PreGetOrCreateRoomUiDetached)));
+
+                // Callsite transpiler over Dialog_RenameAreaUnified + nested lambdas (avoids JIT inlining of small private helpers)
+                var transpiler = new HarmonyMethod(typeof(LabelsOnFloor), nameof(TranspileUnifiedDialogCallers));
+                var candidates = new List<MethodInfo>(AccessTools.GetDeclaredMethods(unifiedDialogType));
+                foreach (var nt in unifiedDialogType.GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public))
+                    candidates.AddRange(AccessTools.GetDeclaredMethods(nt));
+                int transpiledCallers = 0;
+                foreach (var m in candidates)
+                {
+                    if (m.IsAbstract || m.ContainsGenericParameters) continue;
+                    if (m == unifiedOrigPreview || m == unifiedOrigApply || m == unifiedOrigRevert || m == unifiedOrigReset) continue;
+                    try
+                    {
+                        var ins = PatchProcessor.GetCurrentInstructions(m);
+                        bool callsTarget = false;
+                        for (int i = 0; i < ins.Count; i++)
+                        {
+                            if (ins[i].operand is MethodInfo mi && (mi == unifiedOrigPreview || mi == unifiedOrigApply || mi == unifiedOrigRevert || mi == unifiedOrigReset))
+                            {
+                                callsTarget = true;
+                                break;
+                            }
+                        }
+                        if (callsTarget)
+                        {
+                            h.Patch(m, transpiler: transpiler);
+                            transpiledCallers++;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (transpiledCallers == 0)
+                    Log.Error($"{LogPrefix}Dialog_RenameAreaUnified: no callers found for ApplyChanges/UpdateDataWithPreview/RevertChanges/ResetToDefaults!");
+                else
+                    Log.Message($"{LogPrefix}installed (Dialog_RenameAreaUnified): {transpiledCallers} caller methods transpiled; zone + room edits synced and UI-open mutation isolated.");
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}Dialog_RenameAreaUnified setup failed, zone rename stays local: {e}");
+            }
+        }
+
+        private static bool PreGetOrCreateZoneUiDetached(object __instance, Zone zone, ref object __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || LabOff.Row(371) || zone == null)
+                return true;
+            var existing = getCustomZoneDataFor.Invoke(__instance, [zone]);
+            var copy = customZoneDataCtor.Invoke([zone, zone.Map, existing == null ? null : customDataLabelField(existing)]);
+            if (existing != null)
+            {
+                customDataColorField(copy) = customDataColorField(existing);
+                customDataShowLabelField?.SetValue(copy, customDataShowLabelField.GetValue(existing));
+                customDataPositionOffsetField?.SetValue(copy, customDataPositionOffsetField.GetValue(existing));
+                customDataOrientationField?.SetValue(copy, customDataOrientationField.GetValue(existing));
+                customDataVanillaLabelField?.SetValue(copy, customDataVanillaLabelField.GetValue(existing));
+            }
+            __result = copy;
+            return false;
+        }
+
+        private static bool PreGetOrCreateRoomUiDetached(object __instance, Room room, IntVec3 loc, ref object __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || LabOff.Row(371) || room?.Map == null)
+                return true;
+            var existing = getCustomRoomDataFor.Invoke(__instance, [room]);
+            var existingMap = existing != null && roomDataMapField != null ? (roomDataMapField.GetValue(existing) as Map ?? room.Map) : room.Map;
+            var existingCell = existing != null && roomDataKeyCellField != null ? (IntVec3)roomDataKeyCellField.GetValue(existing) : loc;
+            string existingLabel = existing != null && roomDataLabelField != null ? (roomDataLabelField.GetValue(existing) as string ?? "") : "";
+            var copy = customRoomDataCtor.Invoke([room, existingMap, existingLabel, existingCell]);
+            if (existing != null)
+            {
+                roomDataColorField?.SetValue(copy, roomDataColorField.GetValue(existing));
+                roomDataShowLabelField?.SetValue(copy, roomDataShowLabelField.GetValue(existing));
+                roomDataPosField?.SetValue(copy, roomDataPosField.GetValue(existing));
+                roomDataOrientField?.SetValue(copy, roomDataOrientField.GetValue(existing));
+            }
+            __result = copy;
+            return false;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileUnifiedDialogCallers(IEnumerable<CodeInstruction> instructions)
+        {
+            var hookPreview = AccessTools.Method(typeof(LabelsOnFloor), nameof(HookUnifiedPreview));
+            var hookApply = AccessTools.Method(typeof(LabelsOnFloor), nameof(HookUnifiedApply));
+            var hookRevert = AccessTools.Method(typeof(LabelsOnFloor), nameof(HookUnifiedRevert));
+            var hookReset = AccessTools.Method(typeof(LabelsOnFloor), nameof(HookUnifiedReset));
+            foreach (var ins in instructions)
+            {
+                if (ins.operand is MethodInfo mi)
+                {
+                    if (mi == unifiedOrigPreview)
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, hookPreview).WithLabels(ins.labels).WithBlocks(ins.blocks);
+                        continue;
+                    }
+                    if (mi == unifiedOrigApply)
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, hookApply).WithLabels(ins.labels).WithBlocks(ins.blocks);
+                        continue;
+                    }
+                    if (mi == unifiedOrigRevert)
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, hookRevert).WithLabels(ins.labels).WithBlocks(ins.blocks);
+                        continue;
+                    }
+                    if (mi == unifiedOrigReset)
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, hookReset).WithLabels(ins.labels).WithBlocks(ins.blocks);
+                        continue;
+                    }
+                }
+                yield return ins;
+            }
+        }
+
+        private static bool IsUnifiedZoneDialog(object dialog, out Zone zone)
+        {
+            zone = null;
+            if (dialog == null || unifiedCustomDataField == null || adapterGetAreaType == null)
+                return false;
+            var data = unifiedCustomDataField.GetValue(dialog);
+            if (data == null) return false;
+            if (!string.Equals(adapterGetAreaType.Invoke(data, null) as string, "Zone", StringComparison.Ordinal))
+                return false;
+            if (!zoneAdapterType.IsInstanceOfType(data))
+                return false;
+            zone = adapterZoneField.GetValue(data) as Zone;
+            return zone != null;
+        }
+
+        private static bool IsUnifiedRoomDialog(object dialog, out Map map, out IntVec3 keyCell)
+        {
+            map = null;
+            keyCell = IntVec3.Invalid;
+            if (dialog == null || unifiedCustomDataField == null || adapterGetAreaType == null || roomAdapterType == null || adapterRoomDataField == null)
+                return false;
+            var adapter = unifiedCustomDataField.GetValue(dialog);
+            if (adapter == null || !roomAdapterType.IsInstanceOfType(adapter))
+                return false;
+            if (!string.Equals(adapterGetAreaType.Invoke(adapter, null) as string, "Room", StringComparison.Ordinal))
+                return false;
+            var roomData = adapterRoomDataField.GetValue(adapter);
+            if (roomData == null) return false;
+            map = roomDataMapField?.GetValue(roomData) as Map;
+            if (roomDataKeyCellField != null)
+                keyCell = (IntVec3)roomDataKeyCellField.GetValue(roomData);
+            if (map == null && roomDataRoomObjectField?.GetValue(roomData) is Room r)
+            {
+                map = r.Map;
+                if (!keyCell.IsValid && r.Cells != null)
+                {
+                    foreach (var c in r.Cells) { keyCell = c; break; }
+                }
+            }
+            return map != null && keyCell.IsValid && keyCell.InBounds(map);
+        }
+
+        private static void HookUnifiedPreview(object dialog, Action updateAction)
+        {
+            if (MP.IsInMultiplayer && !LabOff.Row(371) && (IsUnifiedZoneDialog(dialog, out _) || IsUnifiedRoomDialog(dialog, out _, out _)))
+                return;
+            unifiedOrigPreview.Invoke(dialog, [updateAction]);
+        }
+
+        private static void HookUnifiedRevert(object dialog)
+        {
+            if (MP.IsInMultiplayer && !LabOff.Row(371) && (IsUnifiedZoneDialog(dialog, out _) || IsUnifiedRoomDialog(dialog, out _, out _)))
+                return;
+            unifiedOrigRevert.Invoke(dialog, null);
+        }
+
+        private static void HookUnifiedApply(object dialog)
+        {
+            if (!MP.IsInMultiplayer || LabOff.Row(371))
+            {
+                unifiedOrigApply.Invoke(dialog, null);
+                return;
+            }
+
+            string label = unifiedCustomLabelFromName != null
+                ? unifiedCustomLabelFromName.Invoke(dialog, null) as string
+                : (unifiedCurNameField.GetValue(dialog) as string)?.Trim().ToUpper();
+            var color = (Color?)unifiedSelectedColorField.GetValue(dialog);
+            var show = (bool?)unifiedShowLabelField.GetValue(dialog);
+            var pos = (Vector2?)unifiedPositionOffsetField.GetValue(dialog);
+            int orient = Convert.ToInt32(unifiedOrientationField.GetValue(dialog));
+
+            if (IsUnifiedZoneDialog(dialog, out var zone))
+            {
+                SyncApplyZoneUnified(
+                    zone,
+                    label != null, label ?? "",
+                    color.HasValue, color ?? default,
+                    show.HasValue, show ?? false,
+                    pos.HasValue, pos ?? default,
+                    orient);
+                return;
+            }
+            if (IsUnifiedRoomDialog(dialog, out var map, out var keyCell))
+            {
+                SyncApplyRoomUnified(
+                    map, keyCell,
+                    label != null, label ?? "",
+                    color.HasValue, color ?? default,
+                    show.HasValue, show ?? false,
+                    pos.HasValue, pos ?? default,
+                    orient);
+                return;
+            }
+            unifiedOrigApply.Invoke(dialog, null);
+        }
+
+        private static void HookUnifiedReset(object dialog)
+        {
+            if (!MP.IsInMultiplayer || LabOff.Row(371))
+            {
+                unifiedOrigReset.Invoke(dialog, null);
+                return;
+            }
+
+            bool isZone = IsUnifiedZoneDialog(dialog, out var zone);
+            Map map = null;
+            IntVec3 keyCell = IntVec3.Invalid;
+            bool isRoom = !isZone && IsUnifiedRoomDialog(dialog, out map, out keyCell);
+            if (!isZone && !isRoom)
+            {
+                unifiedOrigReset.Invoke(dialog, null);
+                return;
+            }
+
+            var data = unifiedCustomDataField.GetValue(dialog);
+            string defName = (data != null && adapterGetDefaultName != null ? adapterGetDefaultName.Invoke(data, null) as string : null)
+                             ?? (isZone ? (zone.label ?? "Zone") : "Room");
+            unifiedCurNameField.SetValue(dialog, defName.ToUpper());
+            unifiedSelectedColorField.SetValue(dialog, null);
+            unifiedShowLabelField.SetValue(dialog, null);
+            unifiedPositionOffsetField.SetValue(dialog, null);
+            if (labelOrientationType != null)
+                unifiedOrientationField.SetValue(dialog, Enum.ToObject(labelOrientationType, 0));
+
+            if (isZone)
+                SyncApplyZoneUnified(zone, false, "", false, default, false, false, false, default, 0);
+            else
+                SyncApplyRoomUnified(map, keyCell, false, "", false, default, false, false, false, default, 0);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void SyncApplyZoneUnified(
+            Zone zone,
+            bool hasLabel, string label,
+            bool hasColor, Color color,
+            bool hasShowLabel, bool showLabel,
+            bool hasPositionOffset, Vector2 positionOffset,
+            int orientation)
+        {
+            if (zone == null)
+                return;
+
+            string normalizedLabel = hasLabel && !string.IsNullOrWhiteSpace(label) ? label : null;
+            var manager = Find.World?.GetComponent(zoneLabelManagerType);
+            var data = manager == null ? null : getOrCreateCustomData(manager, zone);
+            string vanillaLabel = null;
+            if (data != null)
+            {
+                if (customDataVanillaLabelField != null)
+                {
+                    vanillaLabel = customDataVanillaLabelField.GetValue(data) as string;
+                    if (string.IsNullOrEmpty(vanillaLabel) && string.IsNullOrEmpty(customDataLabelField(data)))
+                    {
+                        vanillaLabel = zone.label;
+                        customDataVanillaLabelField.SetValue(data, vanillaLabel);
+                    }
+                }
+                customDataLabelField(data) = normalizedLabel;
+                customDataColorField(data) = hasColor ? color : null;
+                customDataShowLabelField?.SetValue(data, hasShowLabel ? (bool?)showLabel : null);
+                customDataPositionOffsetField?.SetValue(data, hasPositionOffset ? (Vector2?)positionOffset : null);
+                if (customDataOrientationField != null && labelOrientationType != null)
+                    customDataOrientationField.SetValue(data, Enum.ToObject(labelOrientationType, orientation));
+            }
+
+            if (normalizedLabel != null)
+            {
+                zone.label = normalizedLabel;
+            }
+            else if (!string.IsNullOrEmpty(vanillaLabel))
+            {
+                zone.label = vanillaLabel;
+            }
+            else if (zone is RimWorld.Zone_Growing zg && zg.GetPlantDefToGrow() != null)
+            {
+                zone.label = zg.GetPlantDefToGrow().label;
+            }
+
+            RefreshFloorLabels();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void SyncApplyRoomUnified(
+            Map map, IntVec3 keyCell,
+            bool hasLabel, string label,
+            bool hasColor, Color color,
+            bool hasShowLabel, bool showLabel,
+            bool hasPositionOffset, Vector2 positionOffset,
+            int orientation)
+        {
+            if (map == null || !keyCell.InBounds(map) || roomLabelManagerType == null || customRoomDataCtor == null)
+                return;
+            var room = keyCell.GetRoom(map);
+            if (room == null) return;
+            var manager = Find.World?.GetComponent(roomLabelManagerType);
+            if (manager == null) return;
+
+            var data = getCustomRoomDataFor?.Invoke(manager, [room]);
+            if (data == null && roomLabelsListField?.GetValue(manager) is System.Collections.IList list)
+            {
+                // Construct directly with `map` (never Find.CurrentMap, which differs per client in MP)
+                data = customRoomDataCtor.Invoke([room, map, "", keyCell]);
+                list.Add(data);
+            }
+            if (data == null) return;
+
+            string normalizedLabel = hasLabel && !string.IsNullOrWhiteSpace(label) ? label : null;
+            roomDataRoomObjectField?.SetValue(data, room);
+            roomDataLabelField?.SetValue(data, normalizedLabel);
+            roomDataColorField?.SetValue(data, hasColor ? (Color?)color : null);
+            roomDataShowLabelField?.SetValue(data, hasShowLabel ? (bool?)showLabel : null);
+            roomDataPosField?.SetValue(data, hasPositionOffset ? (Vector2?)positionOffset : null);
+            if (roomDataOrientField != null && labelOrientationType != null)
+                roomDataOrientField.SetValue(data, Enum.ToObject(labelOrientationType, orientation));
+
+            RefreshFloorLabels();
         }
 
         // ---- zone data cleanup (FIXES row 435) ----------------------------------------------------------------------------------------
@@ -361,7 +850,9 @@ namespace Multiplayer.Compat
         // Designator_Rename.DesignateSingleCell runs as a synced command on every PC and opens the rename window there.
         private static bool PreWindowStackAdd(Window window)
             => window == null || !MP.IsInMultiplayer || !MP.IsExecutingSyncCommand || MP.IsExecutingSyncCommandIssuedBySelf
-               || !(zoneDialogType.IsInstanceOfType(window) || (roomDialogType != null && roomDialogType.IsInstanceOfType(window)))
+               || !((zoneDialogType != null && zoneDialogType.IsInstanceOfType(window))
+                    || (roomDialogType != null && roomDialogType.IsInstanceOfType(window))
+                    || (unifiedDialogType != null && unifiedDialogType.IsInstanceOfType(window)))
                || LabOff.Row(371); // lab switch row 371 (package G, 17 Nov): off = old behaviour (window opens on every PC)
 
         // ---- the rename OK button -----------------------------------------------------------------------------------------------------
@@ -480,7 +971,7 @@ namespace Multiplayer.Compat
                 var mod = modInstanceGetter.Invoke(null, null);
                 var handler = mod == null ? null : placementHandlerGetter.Invoke(mod, null);
                 if (handler != null)
-                    setDirty.Invoke(handler, null);
+                    setDirty.Invoke(handler, setDirtyTakesBool ? new object[] { true } : null);
             }
             catch (Exception e)
             {

@@ -63,7 +63,13 @@ namespace Multiplayer.Compat
                 Log.Message(LogPrefix + "row 464 switched off by the lab, Wulfen roll still uses System.Random");
                 return;
             }
-            var method = AccessTools.Method("MIM40kFactions.Utility_WolfenMutation:DoMutationConsideration") ?? AccessTools.Method("Utility_WolfenMutation:DoMutationConsideration");
+            var wolfenType = AccessTools.TypeByName("MIM40kFactions.Utility_WolfenMutation") ?? AccessTools.TypeByName("Utility_WolfenMutation");
+            if (wolfenType == null)
+            {
+                Log.Message(LogPrefix + "row 464: Utility_WolfenMutation retired upstream (replaced by RaceConversion), skipped");
+                return;
+            }
+            var method = AccessTools.Method(wolfenType, "DoMutationConsideration");
             if (method == null || wolfenRand == null || wolfenRand.FieldType != typeof(Random))
             {
                 Log.Error(LogPrefix + "row 464: Utility_WolfenMutation.DoMutationConsideration or its rand field not found, the Wulfen roll can desync");
@@ -153,6 +159,20 @@ namespace Multiplayer.Compat
             foreach (var t in new MethodBase[] { body, head, hair })
                 h.Patch(t, prefix: pre, finalizer: fin);
 
+            // History 1.7+: EMWH_PawnBodySnatcher.TrySetupGraphPrefix writes pawn.story.headType during PawnRenderTree.TrySetupGraphIfNeeded.
+            bool graphGuarded = false;
+            if (AccessTools.DeclaredMethod(snatcher, "TrySetupGraphPrefix") != null)
+            {
+                var trySetupGraph = AccessTools.DeclaredMethod(typeof(PawnRenderTree), "TrySetupGraphIfNeeded");
+                if (trySetupGraph != null)
+                {
+                    h.Patch(trySetupGraph,
+                        prefix: new HarmonyMethod(me, nameof(PreRenderTreeHeadSnapshot)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(me, nameof(FinRenderTreeHeadRestore)) { priority = Priority.Last });
+                    graphGuarded = true;
+                }
+            }
+
             h.Patch(spawn, postfix: new HarmonyMethod(me, nameof(SpawnPostfix)));
             var apparelPost = new HarmonyMethod(me, nameof(ApparelPostfix));
             h.Patch(worn, postfix: apparelPost);
@@ -161,7 +181,7 @@ namespace Multiplayer.Compat
             h.Patch(tick, postfix: new HarmonyMethod(me, nameof(TickPostfix)));
 
             simActive = true;
-            Log.Message(LogPrefix + "row 390 active (3 draw snapshot/restore + 5 sim apply hooks, every " + NetInterval + " ticks safety net).");
+            Log.Message(LogPrefix + "row 390 active (" + (graphGuarded ? "4" : "3") + " draw snapshot/restore + 5 sim apply hooks, every " + NetInterval + " ticks safety net).");
         }
 
         private static MethodInfo FindApplyMethod(Type snatcher, string name)
@@ -233,6 +253,20 @@ namespace Multiplayer.Compat
             if (!__state.ok || !MP.IsInMultiplayer || LabOff.Row(390)) return;
             try { Give(pawn, __state); }
             catch (Exception e) { Fail("restore", e); }
+        }
+
+        private static void PreRenderTreeHeadSnapshot(PawnRenderTree __instance, out (bool ok, HeadTypeDef head) __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || LabOff.Row(390) || __instance?.pawn?.story == null) return;
+            __state = (true, __instance.pawn.story.headType);
+        }
+
+        private static void FinRenderTreeHeadRestore(PawnRenderTree __instance, (bool ok, HeadTypeDef head) __state)
+        {
+            if (!__state.ok || !MP.IsInMultiplayer || LabOff.Row(390) || __instance?.pawn?.story == null) return;
+            if (__instance.pawn.story.headType != __state.head)
+                __instance.pawn.story.headType = __state.head;
         }
 
         private static bool ApplyFor(Pawn pawn)

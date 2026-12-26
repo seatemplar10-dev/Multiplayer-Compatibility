@@ -37,6 +37,20 @@ namespace Multiplayer.Compat
                     return;
                 }
 
+                // AlphaSkills 1.7+ fixed the AmbiguousMatchException upstream by passing explicit parameter types.
+                // Test TargetMethods() directly before installing the override so we don't alter upstream's 3-arg selection unnecessarily.
+                try
+                {
+                    if (targetMethods.Invoke(null, null) is IEnumerable<MethodBase> probe)
+                    {
+                        foreach (var _ in probe) { }
+                        Log.Message(Tag + "TargetMethods resolved cleanly upstream (fixed in this AlphaSkills build), shim skipped.");
+                        return;
+                    }
+                }
+                catch (AmbiguousMatchException) { }
+                catch (TargetInvocationException tie) when (tie.InnerException is AmbiguousMatchException) { }
+
                 MpCompat.harmony.Patch(
                     targetMethods,
                     prefix: new HarmonyMethod(typeof(AlphaSkillsApplyTargets), nameof(PreTargetMethods)) { priority = Priority.First });

@@ -831,16 +831,38 @@ namespace Multiplayer.Compat
     public class AuditT2_ImperialKnights
     {
         private static Type hangarType, orderType, winCfgType, classDefType, paintType, paintChoiceType;
+        private static Type moduleDefType, stickerType;
         private static Type dropDlgType, orbitalDropType, orbitMoveType, compHeadType;
         private static Type groundAttackType, meltdownMcType, rocketPatchType, seekGcType, weaponModeType;
 
         private static MethodInfo cancelOrderM, dockKnightM, orderDockM, releaseM, orderRefitM, paintApplyM;
+        private static int orderRefitParamCount;
         private static MethodInfo pilotSeatM, boardM, choseTileM, launchGroupM;
         private static MethodInfo groundSetM, startOverloadM, cancelOverloadM, startClimbM, rocketToggleM, seekSetM, weaponSwapM;
 
         private static FieldInfo pilotStaysAboardF, hangarOrderF, winCfgHangarF;
-        private static FieldInfo ordClsF, ordSkinF, ordHeadIdxF, ordLsF, ordVsF, ordTurretKeysF, ordPaintF, ordPaint1F, ordPaint2F, ordPaint3F;
-        private static FieldInfo pcOneF, pcTwoF, pcThreeF;
+        private static FieldInfo ordClsF, ordSkinF, ordHeadIdxF, ordLsF, ordVsF, ordTurretKeysF, ordPaintF, ordPaint1F, ordPaint2F, ordPaint3F, ordModulesF;
+        private static FieldInfo pcOneF, pcTwoF, pcThreeF, pcStickersF;
+
+        public sealed class KnightOrderExposableBox : IExposable
+        {
+            public IExposable order;
+            public void ExposeData()
+            {
+                Scribe_Deep.Look(ref order, "order");
+            }
+        }
+
+        public sealed class KnightStickerListBox : IExposable
+        {
+            public List<IExposable> stickers = new List<IExposable>();
+            public void ExposeData()
+            {
+                Scribe_Collections.Look(ref stickers, "stickers", LookMode.Deep);
+                if (Scribe.mode == LoadSaveMode.PostLoadInit && stickers == null)
+                    stickers = new List<IExposable>();
+            }
+        }
         private static FieldInfo dropGroupF, omPendingConsoleF, omPendingSurfaceF, omPendingConfirmedF;
         private static FieldInfo protectHomeF, ionModeF;
 
@@ -855,6 +877,8 @@ namespace Multiplayer.Compat
                 orderType = AccessTools.TypeByName("LIK.HangarOrder");
                 winCfgType = AccessTools.TypeByName("LIK.Window_ConfigureKnight");
                 classDefType = AccessTools.TypeByName("LIK.KnightClassDef");
+                moduleDefType = AccessTools.TypeByName("LIK.KnightModuleDef");
+                stickerType = AccessTools.TypeByName("LIK.KnightSticker");
                 paintType = AccessTools.TypeByName("LIK.KnightPaint");
                 paintChoiceType = AccessTools.TypeByName("LIK.PaintChoice");
                 dropDlgType = AccessTools.TypeByName("LIK.Dialog_KnightDrop");
@@ -904,6 +928,7 @@ namespace Multiplayer.Compat
                     }
                     if (orderRefitM != null && classDefType != null)
                     {
+                        orderRefitParamCount = orderRefitM.GetParameters().Length;
                         MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncOrderRefit));
                         h.Patch(orderRefitM, prefix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PreOrderRefit)));
                         patched++;
@@ -931,10 +956,12 @@ namespace Multiplayer.Compat
                     ordPaint1F = AccessTools.Field(orderType, "paintOne");
                     ordPaint2F = AccessTools.Field(orderType, "paintTwo");
                     ordPaint3F = AccessTools.Field(orderType, "paintThree");
+                    ordModulesF = AccessTools.Field(orderType, "modules");
                     var doWin = AccessTools.DeclaredMethod(winCfgType, "DoWindowContents", new[] { typeof(Rect) });
                     if (doWin != null && winCfgHangarF != null && ordClsF != null && ordTurretKeysF != null)
                     {
                         MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncSetAssemblyOrder));
+                        MP.RegisterSyncMethod(AccessTools.Method(typeof(AuditT2_ImperialKnights), nameof(SyncSetAssemblyOrderExposable))).ExposeParameter(1);
                         h.Patch(doWin,
                             prefix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PreCfgWindow)),
                             finalizer: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(FinalCfgWindow)));
@@ -949,9 +976,10 @@ namespace Multiplayer.Compat
                     pcOneF = AccessTools.Field(paintChoiceType, "one");
                     pcTwoF = AccessTools.Field(paintChoiceType, "two");
                     pcThreeF = AccessTools.Field(paintChoiceType, "three");
+                    pcStickersF = AccessTools.Field(paintChoiceType, "stickers");
                     if (paintApplyM != null && pcOneF != null && pcTwoF != null && pcThreeF != null)
                     {
-                        MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncApplyPaint));
+                        MP.RegisterSyncMethod(AccessTools.Method(typeof(AuditT2_ImperialKnights), nameof(SyncApplyPaint))).ExposeParameter(10);
                         h.Patch(paintApplyM, prefix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PreApplyPaint)));
                         patched++;
                     }
@@ -1135,19 +1163,58 @@ namespace Multiplayer.Compat
                 releaseM.Invoke(hangar, new object[] { forced });
         }
 
-        private static bool PreOrderRefit(Thing __instance, Pawn v, Def cls, IList<string> keys, int headIdx, bool ls, bool vs, ref bool __result)
+        private static bool PreOrderRefit(Thing __instance, object[] __args, ref bool __result)
         {
-            if (!Track2UiLog.ShouldSyncUi() || __instance == null || v == null || cls == null) return true;
-            SyncOrderRefit(__instance, v, cls.defName, keys != null ? new List<string>(keys) : new List<string>(), headIdx, ls, vs);
+            if (!Track2UiLog.ShouldSyncUi() || __instance == null || __args == null || __args.Length < 6) return true;
+            var v = __args[0] as Pawn;
+            var cls = __args[1] as Def;
+            if (v == null || cls == null) return true;
+            var keys = __args[2] as IList<string>;
+            int headIdx = (int)__args[3];
+            bool ls = (bool)__args[4];
+            bool vs = (bool)__args[5];
+
+            bool hasMods = false;
+            var modNames = new List<string>();
+            if (__args.Length >= 7 && __args[6] is IList modsList)
+            {
+                hasMods = true;
+                for (int i = 0; i < modsList.Count; i++)
+                    if (modsList[i] is Def d && !string.IsNullOrEmpty(d.defName))
+                        modNames.Add(d.defName);
+            }
+
+            SyncOrderRefit(__instance, v, cls.defName, keys != null ? new List<string>(keys) : new List<string>(), headIdx, ls, vs, hasMods, modNames);
             __result = true;
             return false;
         }
-        private static void SyncOrderRefit(Thing hangar, Pawn knight, string clsDefName, List<string> keys, int headIdx, bool ls, bool vs)
+        private static void SyncOrderRefit(Thing hangar, Pawn knight, string clsDefName, List<string> keys, int headIdx, bool ls, bool vs, bool hasMods, List<string> modDefNames)
         {
             if (hangar == null || knight == null || !hangarType.IsInstanceOfType(hangar)) return;
             var cls = GenDefDatabase.GetDefSilentFail(classDefType, clsDefName, false);
             if (cls == null) return;
-            orderRefitM.Invoke(hangar, new object[] { knight, cls, keys ?? new List<string>(), headIdx, ls, vs });
+            if (orderRefitParamCount >= 7)
+            {
+                object modsArg = null;
+                if (hasMods && moduleDefType != null)
+                {
+                    var typedList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(moduleDefType));
+                    if (modDefNames != null)
+                    {
+                        for (int i = 0; i < modDefNames.Count; i++)
+                        {
+                            var md = GenDefDatabase.GetDefSilentFail(moduleDefType, modDefNames[i], false);
+                            if (md != null) typedList.Add(md);
+                        }
+                    }
+                    modsArg = typedList;
+                }
+                orderRefitM.Invoke(hangar, new object[] { knight, cls, keys ?? new List<string>(), headIdx, ls, vs, modsArg });
+            }
+            else
+            {
+                orderRefitM.Invoke(hangar, new object[] { knight, cls, keys ?? new List<string>(), headIdx, ls, vs });
+            }
         }
 
         private static IEnumerable<Gizmo> PostDropGizmos(IEnumerable<Gizmo> __result, Thing __instance)
@@ -1189,6 +1256,11 @@ namespace Multiplayer.Compat
             var after = hangarOrderF.GetValue(__state.hangar);
             if (after == null || ReferenceEquals(after, __state.beforeOrder)) return;
             hangarOrderF.SetValue(__state.hangar, __state.beforeOrder);
+            if (ordModulesF != null && after is IExposable expOrder)
+            {
+                SyncSetAssemblyOrderExposable(__state.hangar, new KnightOrderExposableBox { order = expOrder });
+                return;
+            }
             var cls = ordClsF.GetValue(after) as Def;
             if (cls == null) return;
             var skin = ordSkinF?.GetValue(after) as Def;
@@ -1202,6 +1274,13 @@ namespace Multiplayer.Compat
             Color c3 = ordPaint3F != null ? (Color)ordPaint3F.GetValue(after) : Color.white;
             SyncSetAssemblyOrder(__state.hangar, cls.defName, skin?.defName ?? "", headIdx, ls, vs, new List<string>(keys), paint,
                 c1.r, c1.g, c1.b, c2.r, c2.g, c2.b, c3.r, c3.g, c3.b);
+        }
+
+        private static void SyncSetAssemblyOrderExposable(Thing hangar, KnightOrderExposableBox box)
+        {
+            if (hangar == null || !hangarType.IsInstanceOfType(hangar) || box?.order == null || !orderType.IsInstanceOfType(box.order))
+                return;
+            hangarOrderF.SetValue(hangar, box.order);
         }
 
         private static void SyncSetAssemblyOrder(Thing hangar, string clsDefName, string skinDefName, int headIdx, bool ls, bool vs,
@@ -1235,16 +1314,34 @@ namespace Multiplayer.Compat
             var c1 = (Color)pcOneF.GetValue(p);
             var c2 = (Color)pcTwoF.GetValue(p);
             var c3 = (Color)pcThreeF.GetValue(p);
-            SyncApplyPaint(v, c1.r, c1.g, c1.b, c2.r, c2.g, c2.b, c3.r, c3.g, c3.b);
+            var box = new KnightStickerListBox();
+            if (pcStickersF?.GetValue(p) is IList stList)
+            {
+                for (int i = 0; i < stList.Count; i++)
+                    if (stList[i] is IExposable exp)
+                        box.stickers.Add(exp);
+            }
+            SyncApplyPaint(v, c1.r, c1.g, c1.b, c2.r, c2.g, c2.b, c3.r, c3.g, c3.b, box);
             return false;
         }
-        private static void SyncApplyPaint(Pawn knight, float r1, float g1, float b1, float r2, float g2, float b2, float r3, float g3, float b3)
+        private static void SyncApplyPaint(Pawn knight, float r1, float g1, float b1, float r2, float g2, float b2, float r3, float g3, float b3, KnightStickerListBox stickerBox)
         {
             if (knight == null || knight.Destroyed) return;
             var choice = Activator.CreateInstance(paintChoiceType);
             pcOneF.SetValue(choice, new Color(r1, g1, b1));
             pcTwoF.SetValue(choice, new Color(r2, g2, b2));
             pcThreeF.SetValue(choice, new Color(r3, g3, b3));
+            if (pcStickersF != null && stickerType != null)
+            {
+                var typedStickers = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(stickerType));
+                if (stickerBox?.stickers != null)
+                {
+                    for (int i = 0; i < stickerBox.stickers.Count; i++)
+                        if (stickerType.IsInstanceOfType(stickerBox.stickers[i]))
+                            typedStickers.Add(stickerBox.stickers[i]);
+                }
+                pcStickersF.SetValue(choice, typedStickers);
+            }
             paintApplyM.Invoke(null, new object[] { knight, choice });
         }
 
@@ -4244,7 +4341,8 @@ namespace Multiplayer.Compat
                     Track2UiLog.Warn("MIM WH40k Weapons", "CompMagazinePouch not found, skipping");
                     return;
                 }
-                selectAmmoM = AccessTools.DeclaredMethod(pouchType, "SelectAmmoType");
+                selectAmmoM = AccessTools.DeclaredMethod(pouchType, "SelectAmmoType")
+                              ?? AccessTools.DeclaredMethod(pouchType, "Select");
                 propsProp = AccessTools.Property(pouchType, "Props");
                 changeableProjF = propsProp == null ? null : AccessTools.Field(propsProp.PropertyType, "changeableProjectiles");
                 if (selectAmmoM == null || propsProp == null || changeableProjF == null)

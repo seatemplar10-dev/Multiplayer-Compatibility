@@ -1963,12 +1963,21 @@ namespace Multiplayer.Compat
                 if (gwT != null)
                     Track2SMF.Patch(AccessTools.DeclaredMethod(gwT, "TickDay"), me, prefix: nameof(GoodwillTickDayPre), label: "VFED VisibilityEffect_Goodwill.TickDay");
 
-                var aeroT = AccessTools.TypeByName("VFED.VisibilityEffect_AerodroneBombardment");
-                if (aeroT != null)
+                var aeroNewT = AccessTools.TypeByName("VFED.AerodroneBombardment");
+                var aeroNewTrigger = aeroNewT == null ? null : AccessTools.DeclaredMethod(aeroNewT, "Trigger");
+                if (aeroNewTrigger != null)
                 {
-                    fAeroActive = AccessTools.Field(aeroT, "active");
-                    mAeroSchedule = AccessTools.DeclaredMethod(aeroT, "Schedule");
-                    Track2SMF.Patch(AccessTools.DeclaredMethod(aeroT, "Trigger"), me, prefix: nameof(AeroTriggerPre), label: "VFED VisibilityEffect_AerodroneBombardment.Trigger");
+                    Track2SMF.Patch(aeroNewTrigger, me, prefix: nameof(AeroBombardmentTriggerPre), label: "VFED AerodroneBombardment.Trigger");
+                }
+                else
+                {
+                    var aeroT = AccessTools.TypeByName("VFED.VisibilityEffect_AerodroneBombardment");
+                    if (aeroT != null)
+                    {
+                        fAeroActive = AccessTools.Field(aeroT, "active");
+                        mAeroSchedule = AccessTools.DeclaredMethod(aeroT, "Schedule");
+                        Track2SMF.Patch(AccessTools.DeclaredMethod(aeroT, "Trigger"), me, prefix: nameof(AeroTriggerPre), label: "VFED VisibilityEffect_AerodroneBombardment.Trigger");
+                    }
                 }
 
                 Log.Message(Track2SMF.Tag + "oskarpotocki.vfe.deserters: per-faction deserter persistence/migration, IsEnemyBecauseDeserter, JoinDeserters, StripTitles, Goodwill.TickDay, AerodroneBombardment fixes active");
@@ -2225,49 +2234,61 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        // B6: Scope AerodroneBombardment.Trigger strictly to maps owned by a deserter faction.
+        // B6: Shared per-deserter-map strike loop (used by both VFED 1.7 AerodroneBombardment.Trigger and legacy VisibilityEffect_AerodroneBombardment.Trigger).
+        private static void StrikeDeserterMaps()
+        {
+            if (Find.Maps == null || mDoAerodroneStrike == null) return;
+            for (int mi = 0; mi < Find.Maps.Count; mi++)
+            {
+                var map = Find.Maps[mi];
+                if (map == null || !IsDeserterFaction(map.ParentFaction)) continue;
+                if (!(map.Parent is Settlement)) continue;
+
+                FullCust3.Push(map, map.ParentFaction);
+                try
+                {
+                    var targets = new List<Thing>();
+                    targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.BuildingArtificial).OfType<Building_Turret>().Where(t => t.Faction.IsPlayerSafe()));
+                    targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.BuildingArtificial).OfType<Building_Battery>().Where(t => t.Faction.IsPlayerSafe()));
+                    targets.AddRange(map.mapPawns.FreeColonists);
+                    targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.PowerTrader).Where(t => t.Faction.IsPlayerSafe()));
+
+                    var wealthItems = new List<Thing>();
+                    ThingOwnerUtility.GetAllThingsRecursively(map, ThingRequest.ForGroup(ThingRequestGroup.HaulableEver), wealthItems, false, WealthWatcher.WealthItemsFilter, true);
+                    if (wealthItems.Where(t => t.SpawnedOrAnyParentSpawned && !t.PositionHeld.Fogged(map) && (t.IsInAnyStorage() || map.areaManager.Home[t.PositionHeld]))
+                        .TryMaxBy(t => t.MarketValue * t.stackCount, out var topItem))
+                    {
+                        targets.Add(topItem);
+                    }
+
+                    for (int n = 0; n < 5; n++)
+                    {
+                        if (targets.TryRandomElement(out var chosen))
+                        {
+                            targets.Remove(chosen);
+                            mDoAerodroneStrike.Invoke(null, new object[] { chosen.Position, map });
+                        }
+                    }
+                }
+                finally { FullCust3.Pop(map); }
+            }
+        }
+
+        // VFED 1.7+: AerodroneBombardment.Tick() manages Start()/rescheduling itself; Trigger() only executes the strike.
+        private static bool AeroBombardmentTriggerPre()
+        {
+            if (!Track2SMF.IsMultifactionMp() || mDoAerodroneStrike == null) return true;
+            StrikeDeserterMaps();
+            return false;
+        }
+
+        // Legacy VFED (<1.7): VisibilityEffect_AerodroneBombardment.Trigger checks static active and reschedules itself.
         private static bool AeroTriggerPre()
         {
             if (!Track2SMF.IsMultifactionMp() || fAeroActive == null || mDoAerodroneStrike == null) return true;
             if (!(bool)fAeroActive.GetValue(null)) return false;
 
-            if (Find.Maps != null)
-            {
-                for (int mi = 0; mi < Find.Maps.Count; mi++)
-                {
-                    var map = Find.Maps[mi];
-                    if (map == null || !IsDeserterFaction(map.ParentFaction)) continue;
-                    if (!(map.Parent is Settlement)) continue;
-
-                    FullCust3.Push(map, map.ParentFaction);
-                    try
-                    {
-                        var targets = new List<Thing>();
-                        targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.BuildingArtificial).OfType<Building_Turret>().Where(t => t.Faction.IsPlayerSafe()));
-                        targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.BuildingArtificial).OfType<Building_Battery>().Where(t => t.Faction.IsPlayerSafe()));
-                        targets.AddRange(map.mapPawns.FreeColonists);
-                        targets.AddRange(map.listerThings.ThingsInGroup(ThingRequestGroup.PowerTrader).Where(t => t.Faction.IsPlayerSafe()));
-
-                        var wealthItems = new List<Thing>();
-                        ThingOwnerUtility.GetAllThingsRecursively(map, ThingRequest.ForGroup(ThingRequestGroup.HaulableEver), wealthItems, false, WealthWatcher.WealthItemsFilter, true);
-                        if (wealthItems.Where(t => t.SpawnedOrAnyParentSpawned && !t.PositionHeld.Fogged(map) && (t.IsInAnyStorage() || map.areaManager.Home[t.PositionHeld]))
-                            .TryMaxBy(t => t.MarketValue * t.stackCount, out var topItem))
-                        {
-                            targets.Add(topItem);
-                        }
-
-                        for (int n = 0; n < 5; n++)
-                        {
-                            if (targets.TryRandomElement(out var chosen))
-                            {
-                                targets.Remove(chosen);
-                                mDoAerodroneStrike.Invoke(null, new object[] { chosen.Position, map });
-                            }
-                        }
-                    }
-                    finally { FullCust3.Pop(map); }
-                }
-            }
+            StrikeDeserterMaps();
 
             if (mSchedule != null && mAeroSchedule != null)
             {
