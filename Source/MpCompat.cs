@@ -55,6 +55,9 @@ namespace Multiplayer.Compat
             // FIXES row 262 root cause: races that get a training tracker but have no trainability (RaceTrainabilityFix.cs)
             // lab switch row 262 (wave 2, 17 Nov): off = old behaviour
             if (!LabOff.Row(262)) LongEventHandler.ExecuteWhenFinished(RaceTrainabilityFix.Run);
+            // Deterministically hash late-created defs (nested ExecuteWhenFinished runs after StaticConstructorOnStartup
+            // and before MultiplayerStatic's DoubleLongEvent CollectDefInfos).
+            LongEventHandler.ExecuteWhenFinished(() => LongEventHandler.ExecuteWhenFinished(ZeroShortHashRepair.Run));
             // FIXES row 262: NullReferenceException in Pawn_TrainingTracker.CanAssignToTrain during every reload (TrainingTrackerLoadGuard.cs)
             try
             {
@@ -75,6 +78,8 @@ namespace Multiplayer.Compat
             {
                 Log.Warning("[MPCompat] row 106: letter archive guard not installed: " + e.Message);
             }
+            // Field v2: route world-tick spectator letters to owning real player (or clone plain letters to all real players)
+            FieldV2WorldTickLetters.Install(harmony);
             // FIXES row 373: the vanilla Manage Areas Copy button is one synced action, not an empty new area (VanillaAreaCopy.cs)
             try
             {

@@ -41,6 +41,9 @@ namespace Multiplayer.Compat
             typeof(StandardLetter), typeof(DeathLetter), typeof(NewQuestLetter),
         };
 
+        internal static bool IsPlainLetter(Letter letter)
+            => letter != null && PlainTypes.Contains(letter.GetType());
+
         private static readonly List<Letter> openRansomLetters = new List<Letter>();
 
         internal static void Install(Harmony harmony)

@@ -243,11 +243,13 @@ namespace Multiplayer.Compat
         public static T GetThingDefPropsFast<T>(ThingDef def) where T : CompProperties
         {
             if (def == null || def.comps == null || def.comps.Count == 0) return null;
-            if (ThingDefPropsCache<T>.Table.TryGetValue(def.shortHash, out var cached)) return cached;
+            ushort hash = def.shortHash;
+            if (hash != 0 && ThingDefPropsCache<T>.Table.TryGetValue(hash, out var cached)) return cached;
             T found = null;
             for (int i = 0; i < def.comps.Count; i++)
                 if (def.comps[i] is T m) { found = m; break; }
-            ThingDefPropsCache<T>.Table[def.shortHash] = found;
+            if (hash != 0)
+                ThingDefPropsCache<T>.Table[hash] = found;
             return found;
         }
 
@@ -261,11 +263,13 @@ namespace Multiplayer.Compat
         public static T GetHediffDefPropsFast<T>(HediffDef def) where T : HediffCompProperties
         {
             if (def == null || def.comps == null || def.comps.Count == 0) return null;
-            if (HediffDefPropsCache<T>.Table.TryGetValue(def.shortHash, out var cached)) return cached;
+            ushort hash = def.shortHash;
+            if (hash != 0 && HediffDefPropsCache<T>.Table.TryGetValue(hash, out var cached)) return cached;
             T found = null;
             for (int i = 0; i < def.comps.Count; i++)
                 if (def.comps[i] is T m) { found = m; break; }
-            HediffDefPropsCache<T>.Table[def.shortHash] = found;
+            if (hash != 0)
+                HediffDefPropsCache<T>.Table[hash] = found;
             return found;
         }
     }

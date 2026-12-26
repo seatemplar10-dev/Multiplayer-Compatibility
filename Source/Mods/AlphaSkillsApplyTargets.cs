@@ -53,24 +53,33 @@ namespace Multiplayer.Compat
             try
             {
                 var list = new List<MethodBase>();
-                var baseApply = AccessTools.DeclaredMethod(typeof(RitualOutcomeEffectWorker_FromQuality), "Apply", Apply3Args)
-                    ?? AccessTools.DeclaredMethod(typeof(RitualOutcomeEffectWorker_FromQuality), "Apply");
-                if (baseApply != null)
-                    list.Add(baseApply);
+                var workers = new List<Type> { typeof(RitualOutcomeEffectWorker_FromQuality) };
+                workers.AddRange(typeof(RitualOutcomeEffectWorker_FromQuality).AllSubclasses());
 
-                foreach (var subclass in typeof(RitualOutcomeEffectWorker_FromQuality).AllSubclasses())
+                foreach (var worker in workers)
                 {
-                    MethodInfo method = null;
-                    try
+                    // Pick the highest-arity matching Apply overload per worker type so wrappers like
+                    // VFE Empire's 3-arg Apply -> 4-arg Apply do not trigger AlphaSkills twice.
+                    MethodInfo best = null;
+                    int bestArity = -1;
+                    foreach (var method in AccessTools.GetDeclaredMethods(worker))
                     {
-                        method = AccessTools.DeclaredMethod(subclass, "Apply", Apply3Args);
+                        if (method.Name != "Apply" || method.IsAbstract || method.ContainsGenericParameters)
+                            continue;
+                        var ps = method.GetParameters();
+                        if (ps.Length >= Apply3Args.Length
+                            && ps[0].ParameterType == Apply3Args[0]
+                            && ps[1].ParameterType == Apply3Args[1]
+                            && ps[2].ParameterType == Apply3Args[2]
+                            && ps[1].Name == "totalPresence"
+                            && ps.Length > bestArity)
+                        {
+                            best = method;
+                            bestArity = ps.Length;
+                        }
                     }
-                    catch
-                    {
-                        method = null;
-                    }
-                    if (method != null && !method.IsAbstract)
-                        list.Add(method);
+                    if (best != null)
+                        list.Add(best);
                 }
 
                 __result = list;

@@ -217,8 +217,9 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreMinifyPredicate)) { priority = Priority.First });
             harmony.Patch(
                 addMinifiedFor,
-                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreAddMinifiedFor)) { priority = Priority.First });
-            Log.Message($"{Tag}MinifyEverything: skipping non-buildable non-minifiable buildings before Blueprint_Install generation");
+                prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreAddMinifiedFor)) { priority = Priority.First },
+                postfix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PostAddMinifiedFor)));
+            Log.Message($"{Tag}MinifyEverything: skipping non-buildable non-minifiable buildings and resolving Blueprint_Install defNameHash");
         }
 
         private static bool PreMinifyPredicate(ThingDef __0, ref bool __result)
@@ -234,6 +235,13 @@ namespace Multiplayer.Compat
         private static bool PreAddMinifiedFor(ThingDef __0)
         {
             return __0 != null && (__0.BuildableByPlayer || __0.Minifiable);
+        }
+
+        private static void PostAddMinifiedFor(ThingDef __0)
+        {
+            ThingDef bp = __0?.installBlueprintDef;
+            if (bp != null && !string.IsNullOrEmpty(bp.defName))
+                bp.ResolveDefNameHash();
         }
 
         #endregion

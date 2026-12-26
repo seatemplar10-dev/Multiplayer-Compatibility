@@ -59,7 +59,6 @@ namespace Multiplayer.Compat
         private static FieldInfo fGestSelectedCustomChapterId;
         private static FieldInfo fGestSelectedMatrix;
         private static FieldInfo fGestContainedMatrix;
-        private static FieldInfo fGestSelectedDisciplines;
         private static FieldInfo fGestDoWork;
         private static FieldInfo fGestStartIcon;
         private static FieldInfo fGestEjectIcon;
@@ -84,17 +83,6 @@ namespace Multiplayer.Compat
         private static FieldInfo fChapterId;
         private static FieldInfo fChapterName;
         private static PropertyInfo pChapterKind;
-
-        // Dialog_CustodesCustomization (Gestator mode Accept)
-        private static Type custodesDlgType;
-        private static Type custodesDiscDefType;
-        private static Type custodesDiscLevelType;
-        private static ConstructorInfo cCustodesDiscLevel;
-        private static FieldInfo fCustDlgGestator;
-        private static MethodInfo mCustDlgValidateLevels;
-        private static PropertyInfo pCustDlgCurrentLevels;
-        private static FieldInfo fDiscLevelDef;
-        private static FieldInfo fDiscLevelValue;
 
         // Building_DecorativeFlag (P1 cosmetic)
         private static Type decoFlagType;
@@ -188,7 +176,6 @@ namespace Multiplayer.Compat
                     fGestSelectedCustomChapterId = AccessTools.DeclaredField(gestatorType, "selectedCustomChapterId");
                     fGestSelectedMatrix = AccessTools.DeclaredField(gestatorType, "selectedMatrix");
                     fGestContainedMatrix = AccessTools.DeclaredField(gestatorType, "containedMatrix");
-                    fGestSelectedDisciplines = AccessTools.DeclaredField(gestatorType, "selectedDisciplines");
                     fGestDoWork = AccessTools.DeclaredField(gestatorType, "doWork");
                     fGestStartIcon = AccessTools.DeclaredField(gestatorType, "StartIcon");
                     fGestEjectIcon = AccessTools.DeclaredField(gestatorType, "EjectIcon");
@@ -244,33 +231,7 @@ namespace Multiplayer.Compat
                         MpCompat.harmony.Patch(mGizmos, postfix: new HarmonyMethod(typeof(Field1xMankindsFinestSync), nameof(PostGestatorGizmos)));
                         installed++;
                     }
-
-                    // Also sync Dialog_CustodesCustomization.AcceptForGestator() (Custodes discipline pattern on GeneGestator)
-                    custodesDlgType = AccessTools.TypeByName("Genes40k.Dialog_CustodesCustomization");
-                    custodesDiscDefType = AccessTools.TypeByName("Genes40k.CustodesDisciplineDef");
-                    custodesDiscLevelType = AccessTools.TypeByName("Genes40k.CustodesDisciplineLevel");
-                    if (custodesDlgType != null && custodesDiscDefType != null && custodesDiscLevelType != null && fGestSelectedDisciplines != null)
-                    {
-                        fCustDlgGestator = AccessTools.DeclaredField(custodesDlgType, "gestator");
-                        mCustDlgValidateLevels = AccessTools.DeclaredMethod(custodesDlgType, "ValidateLevels", Type.EmptyTypes);
-                        pCustDlgCurrentLevels = AccessTools.Property(custodesDlgType, "CurrentLevels");
-                        fDiscLevelDef = AccessTools.Field(custodesDiscLevelType, "def");
-                        fDiscLevelValue = AccessTools.Field(custodesDiscLevelType, "level");
-                        cCustodesDiscLevel = AccessTools.Constructor(custodesDiscLevelType, new[] { custodesDiscDefType, typeof(int) });
-                        MethodInfo mAcceptGest = AccessTools.DeclaredMethod(custodesDlgType, "AcceptForGestator", Type.EmptyTypes);
-                        if (fCustDlgGestator != null && mCustDlgValidateLevels != null && pCustDlgCurrentLevels != null
-                            && fDiscLevelDef != null && fDiscLevelValue != null && cCustodesDiscLevel != null && mAcceptGest != null)
-                        {
-                            MP.RegisterSyncMethod(typeof(Field1xMankindsFinestSync), nameof(SyncedGestatorSetDisciplines));
-                            MpCompat.harmony.Patch(mAcceptGest, prefix: new HarmonyMethod(typeof(Field1xMankindsFinestSync), nameof(PreCustodesAcceptForGestator)) { priority = Priority.First });
-                        }
-                        MethodInfo mSaveAsPreset = AccessTools.DeclaredMethod(custodesDlgType, "SaveAsPreset", Type.EmptyTypes);
-                        if (mSaveAsPreset != null)
-                            MpCompat.harmony.Patch(mSaveAsPreset, prefix: new HarmonyMethod(typeof(Field1xMankindsFinestSync), nameof(PreCustodesBlockPresetSave)) { priority = Priority.First });
-                        MethodInfo mSavePreset = AccessTools.DeclaredMethod(custodesDlgType, "SavePreset", Type.EmptyTypes);
-                        if (mSavePreset != null)
-                            MpCompat.harmony.Patch(mSavePreset, prefix: new HarmonyMethod(typeof(Field1xMankindsFinestSync), nameof(PreCustodesBlockPresetSave)) { priority = Priority.First });
-                    }
+                    // Dialog_CustodesCustomization (SavePreset, SaveAsPreset, AcceptForGestator) is already synced by RimDark40kChapterGenes.cs.
                 }
 
                 // P1 Cosmetic: Building_DecorativeFlag (Dialog_ChangeFlagColour accept + Escape cancel + currentlySelectedPreset)
@@ -704,61 +665,6 @@ namespace Multiplayer.Compat
         {
             if (gestator == null || gestator.Destroyed) return;
             fGestSelectedMatrix.SetValue(gestator, null);
-        }
-
-        private static bool PreCustodesAcceptForGestator(Window __instance)
-        {
-            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || __instance == null)
-                return true;
-            if (!(bool)mCustDlgValidateLevels.Invoke(__instance, null))
-                return false;
-            Building gestator = fCustDlgGestator.GetValue(__instance) as Building;
-            if (gestator == null || gestator.Destroyed)
-                return false;
-
-            var current = pCustDlgCurrentLevels.GetValue(__instance) as IList;
-            int count = current?.Count ?? 0;
-            string[] defNames = new string[count];
-            int[] levels = new int[count];
-            for (int i = 0; i < count; i++)
-            {
-                object entry = current[i];
-                Def d = entry == null ? null : fDiscLevelDef.GetValue(entry) as Def;
-                defNames[i] = d?.defName ?? "";
-                levels[i] = entry == null ? 0 : (int)fDiscLevelValue.GetValue(entry);
-            }
-            SyncedGestatorSetDisciplines(gestator, defNames, levels);
-            __instance.Close();
-            return false;
-        }
-
-        private static void SyncedGestatorSetDisciplines(Building gestator, string[] defNames, int[] levels)
-        {
-            if (gestator == null || gestator.Destroyed || defNames == null || levels == null || defNames.Length != levels.Length)
-                return;
-            if ((bool)fGestDoWork.GetValue(gestator))
-                return;
-            if (fGestSelectedDisciplines.GetValue(gestator) is IList targetList)
-            {
-                targetList.Clear();
-                for (int i = 0; i < defNames.Length; i++)
-                {
-                    if (string.IsNullOrEmpty(defNames[i]) || levels[i] <= 0) continue;
-                    Def d = GenDefDatabase.GetDefSilentFail(custodesDiscDefType, defNames[i], false);
-                    if (d != null)
-                        targetList.Add(cCustodesDiscLevel.Invoke(new object[] { d, levels[i] }));
-                }
-            }
-            fGestSelectedMaterial.SetValue(gestator, null);
-            fGestSelectedCustomChapterId.SetValue(gestator, -1);
-        }
-
-        private static bool PreCustodesBlockPresetSave()
-        {
-            if (!MP.IsInMultiplayer)
-                return true;
-            Messages.Message("Saving Custodes custom chapter presets is disabled in Multiplayer; apply the discipline pattern directly to the gestator instead.", MessageTypeDefOf.RejectInput, historical: false);
-            return false;
         }
 
         // --- Building_DecorativeFlag (P1) ---

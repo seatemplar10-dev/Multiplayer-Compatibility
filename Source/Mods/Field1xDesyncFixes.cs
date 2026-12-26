@@ -26,7 +26,7 @@ namespace Multiplayer.Compat
     //      Building_GravshipWheel (P0 #11-12 + P1)
     //   6. LocalImperialKnights MapComponent_StowedKnights AutoDock on first map tick (P1)
     //   7. PipeSystem ProcessStack.FirstCanDo read-only in UI (P1)
-    //   8. VFE Classical senator window + double-bribe guard (P1, compatible with Compat_MP17)
+    //   8. VFE Classical senator window + double-bribe guard (P1)
     //   9. Tyranidmod GameComponent_TyranidGift Accept/Decline sync (Conditional P0)
     // =========================================================================
 
@@ -955,7 +955,7 @@ namespace Multiplayer.Compat
 
     // -------------------------------------------------------------------------
     // 8. VFE Classical Senator Window & Double-Bribe Guard (OskarPotocki.VFE.Classical) — P1
-    //    Mirrors Compat_MP17/Classical.cs cleanly from Source/Mods; skips if AresMP17.Classical is present.
+    //    Owned solely in MPCompat17 (Compat_MP17 retired for Field v2).
     // -------------------------------------------------------------------------
     [MpCompatFor("OskarPotocki.VFE.Classical")]
     public class Field1xVfeClassicalSenatorGuard
@@ -975,17 +975,15 @@ namespace Multiplayer.Compat
         {
             try
             {
-                if (AccessTools.TypeByName("AresMP17.Classical") != null)
-                {
-                    Log.Message(Tag + "AresMP17.Classical present; deferring to Compat_MP17.");
-                    return;
-                }
-
                 dialogType = AccessTools.TypeByName("VFEC.Senators.Dialog_SenatorInfo");
                 senatorsCompType = AccessTools.TypeByName("VFEC.Senators.WorldComponent_Senators");
                 Type infoType = AccessTools.TypeByName("VFEC.Senators.SenatorInfo");
                 Type compatType = AccessTools.TypeByName("Multiplayer.Compat.VanillaFactionsClassical");
-                if (dialogType == null || senatorsCompType == null || infoType == null || compatType == null) return;
+                if (dialogType == null || senatorsCompType == null || infoType == null || compatType == null)
+                {
+                    Log.Warning($"{Tag}target types missing (dialog={dialogType != null}, comp={senatorsCompType != null}, info={infoType != null}, compat={compatType != null}); guard skipped.");
+                    return;
+                }
 
                 fCaravan = AccessTools.Field(dialogType, "Caravan");
                 fFaction = AccessTools.Field(dialogType, "Faction");

@@ -89,7 +89,7 @@ namespace Multiplayer.Compat
             GenTypes.ClearCache();
 
             // As we're adding the new assembly, the classes added by it aren't included by the MP GenTypes AllSubclasses/AllSubclassesNonAbstract optimization
-            // GenTypes.ClearCache() on its own won't work, as MP isn't doing anything when it's called.
+            // GenTypes.ClearCache() on its own won't work on older MP builds, as MP isn't doing anything when it's called.
             var mpType = AccessTools.TypeByName("Multiplayer.Client.Util.TypeCache") ?? AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
             ((IDictionary)AccessTools.Field(mpType, "subClasses").GetValue(null)).Clear();
             ((IDictionary)AccessTools.Field(mpType, "subClassesOrdered").GetValue(null)).Clear();
@@ -97,6 +97,17 @@ namespace Multiplayer.Compat
             ((IDictionary)AccessTools.Field(mpType, "interfaceImplementations").GetValue(null)).Clear();
             ((IDictionary)AccessTools.Field(mpType, "interfaceImplementationsOrdered").GetValue(null)).Clear();
             AccessTools.Method(mpType, "CacheTypeHierarchy").Invoke(null, []);
+
+            // Also refresh TypeCache's name lookup maps so AccessTools.TypeByName sees types from late-loaded assemblies.
+            var byNameField = AccessTools.Field(mpType, "typeByName");
+            var byFullNameField = AccessTools.Field(mpType, "typeByFullName");
+            var cacheByNameMethod = AccessTools.Method(mpType, "CacheTypeByName");
+            if (byNameField != null && byFullNameField != null && cacheByNameMethod != null)
+            {
+                ((IDictionary)byNameField.GetValue(null)).Clear();
+                ((IDictionary)byFullNameField.GetValue(null)).Clear();
+                cacheByNameMethod.Invoke(null, []);
+            }
 
             // Clear/re-init the list of ISyncSimple implementations and Session subclasses.
             AccessTools.Method("Multiplayer.Client.ApiSerialization:Init").Invoke(null, []);
