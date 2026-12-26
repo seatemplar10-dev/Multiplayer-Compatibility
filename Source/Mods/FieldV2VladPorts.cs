@@ -942,6 +942,8 @@ namespace Multiplayer.Compat
         private static FieldInfo assignedField;
         private static FieldInfo pendingField;
         private static FieldInfo currentField;
+        private static FieldInfo spawnedHangarsField;
+        private static FieldInfo haulCachedTickField, haulCachedPawnField, haulCachedHangarField, haulCachedIngredientField;
         private static MethodInfo startM, boardM, unboardM, unassignM, ejectM, cancelWeaponM, cancelProjectM, cancelBoardingM, cancelUnboardingM, storeWeaponM;
 
         public FieldV2WarcasketRework(ModContentPack mod)
@@ -1023,7 +1025,28 @@ namespace Multiplayer.Compat
                 MpCompat.harmony.Patch(storeWeaponM, prefix: new HarmonyMethod(typeof(FieldV2WarcasketRework), nameof(ClickStoreWeapon)));
                 MpCompat.harmony.Patch(dropM, prefix: new HarmonyMethod(typeof(FieldV2WarcasketRework), nameof(ClickDrop)));
 
-                Log.Message(Tag + "Installed 11 WarcasketHangar synced orders.");
+                spawnedHangarsField = AccessTools.Field(compType, "SpawnedHangarsByMapId");
+                Type haulType = AccessTools.TypeByName("WarcasketHangar.WorkGiver_HaulToHangar");
+                if (haulType != null)
+                {
+                    haulCachedTickField = AccessTools.Field(haulType, "cachedTick");
+                    haulCachedPawnField = AccessTools.Field(haulType, "cachedPawn");
+                    haulCachedHangarField = AccessTools.Field(haulType, "cachedHangar");
+                    haulCachedIngredientField = AccessTools.Field(haulType, "cachedIngredient");
+                }
+                if (spawnedHangarsField != null || haulType != null)
+                {
+                    Track2SMF.RegisterReset(() =>
+                    {
+                        Track2SMF.ClearFieldCollection(spawnedHangarsField);
+                        try { haulCachedTickField?.SetValue(null, -1); } catch { }
+                        try { haulCachedPawnField?.SetValue(null, null); } catch { }
+                        try { haulCachedHangarField?.SetValue(null, null); } catch { }
+                        try { haulCachedIngredientField?.SetValue(null, null); } catch { }
+                    });
+                }
+
+                Log.Message(Tag + $"Installed 11 WarcasketHangar synced orders (SpawnedHangarsByMapId reset={spawnedHangarsField != null}, haulCache reset={haulType != null}).");
             }
             catch (Exception ex)
             {

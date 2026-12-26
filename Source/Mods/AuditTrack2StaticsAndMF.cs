@@ -74,7 +74,7 @@ namespace Multiplayer.Compat
 
         private static void PushRandPre(out bool __state)
         {
-            if (!MP.IsInMultiplayer)
+            if (!MP.IsInMultiplayer || !UnityData.IsInMainThread)
             {
                 __state = false;
                 return;
