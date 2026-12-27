@@ -562,6 +562,7 @@ namespace Multiplayer.Compat
         #region 8. DesignatorShapes <-> UIRethemed.Architect two-way bridge & drag bounds guard
 
         private static bool preferVanillaDrawStyle = true;
+        internal static bool PreferVanillaDrawStyle => preferVanillaDrawStyle;
         private static int inDesignatorSelectDepth;
         private static int inDsAutoSelectDepth;
         private static FieldInfo draggerLastUpdateFrameField;
