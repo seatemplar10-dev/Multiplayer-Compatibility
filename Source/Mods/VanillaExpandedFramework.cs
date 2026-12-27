@@ -52,6 +52,7 @@ namespace Multiplayer.Compat
                 (PatchMapObjectGeneration, "Thing spawning on map generation (ObjectSpawnsDef)", false),
                 (PatchQuestChainsDevMode, "Quest chain dev mode window", false),
                 (PatchMovingBases, "Moving bases", true),
+                (PatchWave2AVefFixes, "Wave 2A VEF determinism & sync fixes", false),
             ];
 
             foreach (var (patchMethod, componentName, latePatch) in patches)
@@ -2248,7 +2249,7 @@ namespace Multiplayer.Compat
             {
                 var pawn = sync.Read<Pawn>();
                 if (pawn != null)
-                    getDraftedActionDataMethod(null, pawn);
+                    draftedActionData = getDraftedActionDataMethod(null, pawn);
             }
         }
 
@@ -2276,6 +2277,484 @@ namespace Multiplayer.Compat
         {
             if (MP.IsInMultiplayer)
                 Rand.PopState();
+        }
+
+        #endregion
+
+        #region Wave 2A VEF Determinism & Sync Fixes (VEF-1..VEF-12)
+
+        internal static bool AutoDoorLockableRegistered;
+        private static ConstructorInfo vefAutoDoorValueCtor;
+        private static FieldInfo vefAutoDoorValueKeyField;
+
+        private static AccessTools.FieldRef<UniqueIDsManager, int> nextThingIdRef;
+        private static FieldInfo mpUseLocalIdsOverrideField;
+        [ThreadStatic] private static bool inVefGenePostLoad;
+        private static FieldInfo undergroundDispMapField;
+        private static FieldInfo questGiverManagerDefField;
+        private static FieldInfo questGiverDefOnlySpecifiedField;
+        private static FieldInfo shieldBubbleFirstTimeField;
+        private static FieldInfo shieldFieldByMapsField;
+        private static FieldInfo caravansToFollowField;
+        private static FieldInfo specialTerrainIndexField;
+        private static FieldInfo specialTerrainCyclesField;
+        private static FieldInfo specialTerrainDirtyField;
+        private static FieldInfo specialTerrainDictField;
+        private static FieldInfo specialTerrainArrayField;
+        private static Type specialTerrainInstanceType;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MapComponent, System.Runtime.CompilerServices.StrongBox<int>> loadedSpecialTerrainIndex = new();
+
+        private static void PatchWave2AVefFixes()
+        {
+            var self = typeof(VanillaExpandedFramework);
+            int patched = 0;
+
+            // VEF-1: CompGlowerExtended.UpdateGlower ID-neutral DummyGlower creation with deterministic negative thingIDNumber
+            var glowerExtT = AccessTools.TypeByName("VEF.Buildings.CompGlowerExtended");
+            var nextThingIdF = AccessTools.DeclaredField(typeof(UniqueIDsManager), "nextThingID");
+            if (glowerExtT != null && nextThingIdF != null)
+            {
+                nextThingIdRef = AccessTools.FieldRefAccess<UniqueIDsManager, int>(nextThingIdF);
+                var mpUniqueIdsT = AccessTools.TypeByName("Multiplayer.Client.Patches.UniqueIdsPatch");
+                mpUseLocalIdsOverrideField = mpUniqueIdsT == null ? null : AccessTools.Field(mpUniqueIdsT, "useLocalIdsOverride");
+
+                var updateGlowerM = AccessTools.DeclaredMethod(glowerExtT, "UpdateGlower", new[] { typeof(int), typeof(bool) });
+                if (Track2SMF.Patch(updateGlowerM, self, transpiler: nameof(TranspileGlowerUpdateDummyMake),
+                    label: "VEF CompGlowerExtended.UpdateGlower"))
+                    patched++;
+            }
+
+            // VEF-2: Guard VanillaExpandedFramework_Gene_ExposeData_Patch.Postfix during PostLoadInit so AddHediff/GainAbility do not mutate while caches rebuild
+            var geneExposePost = AccessTools.DeclaredMethod("VEF.Genes.VanillaExpandedFramework_Gene_ExposeData_Patch:Postfix", new[] { typeof(Gene) });
+            if (geneExposePost != null)
+            {
+                if (Track2SMF.Patch(geneExposePost, self, prefix: nameof(PreVefGeneExposePost), finalizer: nameof(FinVefGeneExposePost),
+                    prefixPriority: Priority.First, label: "VEF Gene_ExposeData_Patch.Postfix"))
+                    patched++;
+
+                var addHediffM = AccessTools.DeclaredMethod(typeof(Pawn_HealthTracker), nameof(Pawn_HealthTracker.AddHediff),
+                    new[] { typeof(HediffDef), typeof(BodyPartRecord), typeof(DamageInfo?), typeof(DamageWorker.DamageResult) });
+                if (Track2SMF.Patch(addHediffM, self, prefix: nameof(PreSkipHediffInVefGeneLoad), prefixPriority: Priority.First,
+                    label: "VEF Pawn_HealthTracker.AddHediff gene PostLoad guard"))
+                    patched++;
+
+                var gainAbilityM = AccessTools.DeclaredMethod(typeof(Pawn_AbilityTracker), nameof(Pawn_AbilityTracker.GainAbility),
+                    new[] { typeof(AbilityDef) });
+                if (Track2SMF.Patch(gainAbilityM, self, prefix: nameof(PreSkipAbilityInVefGeneLoad), prefixPriority: Priority.First,
+                    label: "VEF Pawn_AbilityTracker.GainAbility gene PostLoad guard"))
+                    patched++;
+            }
+
+            // VEF-3: GaussProjectile.TickInterval isolated Rand.Range
+            var gaussTickM = AccessTools.DeclaredMethod("VEF.Weapons.GaussProjectile:TickInterval", new[] { typeof(int) });
+            if (Track2SMF.Patch(gaussTickM, typeof(Wave1PlatformDeterminism),
+                transpiler: nameof(Wave1PlatformDeterminism.TranspileRandRangeToIsolated),
+                label: "VEF GaussProjectile.TickInterval"))
+                patched++;
+
+            // VEF-4: MonsterAttributeUtility.PostPawnSpawn Find.CurrentMap -> pawn.Map
+            var monsterPostSpawnM = AccessTools.DeclaredMethod("VEF.Monsters.MonsterAttributeUtility:PostPawnSpawn", new[] { typeof(Pawn) });
+            if (Track2SMF.Patch(monsterPostSpawnM, self, transpiler: nameof(TranspileMonsterPostPawnSpawn),
+                label: "VEF MonsterAttributeUtility.PostPawnSpawn"))
+                patched++;
+
+            // VEF-5: Plant_Blooming (0,1 debug; 2,3,4,5) & MinifiedFlower (0,1,2 debug) gizmos
+            var bloomingT = AccessTools.TypeByName("VEF.Plants.Plant_Blooming");
+            if (bloomingT != null)
+            {
+                MpCompat.RegisterLambdaMethod(bloomingT, "GetGizmos", 0, 1).SetDebugOnly();
+                MpCompat.RegisterLambdaMethod(bloomingT, "GetGizmos", 2, 3, 4, 5);
+                patched++;
+            }
+            var minifiedFlowerT = AccessTools.TypeByName("VEF.Plants.MinifiedFlower");
+            if (minifiedFlowerT != null)
+            {
+                MpCompat.RegisterLambdaMethod(minifiedFlowerT, "GetGizmos", 0, 1, 2).SetDebugOnly();
+                patched++;
+            }
+
+            // VEF-7: Register VEF.Buildings.Building_AutoDoorLockable unconditionally (guarded against double-registration with RimEffectCore)
+            if (RegisterVefAutoDoorLockable())
+                patched++;
+
+            // VEF-8: KCSG.UndergroundRoom.UndergroundManager.Enter ExecuteWhenFinished lambda deterministic Rand seed
+            var ugMgrT = AccessTools.TypeByName("KCSG.UndergroundRoom.UndergroundManager");
+            if (ugMgrT != null)
+            {
+                MethodInfo enterLambda = null;
+                try { enterLambda = MpMethodUtil.GetLambda(ugMgrT, "Enter", lambdaOrdinal: 2); }
+                catch { }
+                if (enterLambda != null)
+                {
+                    undergroundDispMapField = AccessTools.Field(enterLambda.DeclaringType, "map");
+                    if (undergroundDispMapField != null && Track2SMF.Patch(enterLambda, self,
+                        prefix: nameof(PreUndergroundEnterLambda), finalizer: nameof(FinUndergroundEnterLambda),
+                        prefixPriority: Priority.First, label: "KCSG UndergroundManager.<Enter>b__2"))
+                        patched++;
+                }
+            }
+
+            // VEF-9: VEF.Storyteller.QuestWorker.GenerateQuests copy onlySpecifiedQuests before mutating
+            var qwT = AccessTools.TypeByName("VEF.Storyteller.QuestWorker");
+            var qgmT = AccessTools.TypeByName("VEF.Storyteller.QuestGiverManager");
+            var qgdT = AccessTools.TypeByName("VEF.Storyteller.QuestGiverDef");
+            if (qwT != null && qgmT != null && qgdT != null)
+            {
+                questGiverManagerDefField = AccessTools.Field(qgmT, "def");
+                questGiverDefOnlySpecifiedField = AccessTools.Field(qgdT, "onlySpecifiedQuests");
+                var genQuestsM = AccessTools.DeclaredMethod(qwT, "GenerateQuests", new[] { qgmT });
+                if (genQuestsM != null && questGiverManagerDefField != null && questGiverDefOnlySpecifiedField != null)
+                {
+                    if (Track2SMF.Patch(genQuestsM, self, prefix: nameof(PreGenerateQuests), finalizer: nameof(FinGenerateQuests),
+                        prefixPriority: Priority.First, label: "VEF QuestWorker.GenerateQuests"))
+                        patched++;
+                }
+            }
+
+            // VEF-10: CompShieldBubble.PostExposeData preserve firstTime during Scribe.mode == Saving
+            var shieldBubbleT = AccessTools.TypeByName("VEF.Apparels.CompShieldBubble");
+            if (shieldBubbleT != null)
+            {
+                shieldBubbleFirstTimeField = AccessTools.Field(shieldBubbleT, "firstTime");
+                var bubbleExposeM = AccessTools.DeclaredMethod(shieldBubbleT, "PostExposeData", Type.EmptyTypes);
+                if (bubbleExposeM != null && shieldBubbleFirstTimeField != null)
+                {
+                    if (Track2SMF.Patch(bubbleExposeM, self, transpiler: nameof(TranspileShieldBubbleExpose),
+                        label: "VEF CompShieldBubble.PostExposeData"))
+                        patched++;
+                }
+            }
+
+            // VEF-11: Static cache resets (CompShieldField.listerShieldGensByMaps + Caravan_PathFollower_ExposeData_Patch.caravansToFollow)
+            var shieldFieldT = AccessTools.TypeByName("VEF.Apparels.CompShieldField");
+            shieldFieldByMapsField = shieldFieldT == null ? null : AccessTools.Field(shieldFieldT, "listerShieldGensByMaps");
+            var caravanPatchT = AccessTools.TypeByName("VEF.Planet.VanillaExpandedFramework_Caravan_PathFollower_ExposeData_Patch");
+            caravansToFollowField = caravanPatchT == null ? null : AccessTools.Field(caravanPatchT, "caravansToFollow");
+            if (shieldFieldByMapsField != null || caravansToFollowField != null)
+            {
+                Track2SMF.RegisterReset(ResetVefWave2AStatics);
+                patched++;
+            }
+
+            // VEF-12a: SpecialTerrainList.ExposeData scribe index & cycles in MP + restore index after FinalizeInit.Reset()
+            var specialTerrainT = AccessTools.TypeByName("VEF.Maps.SpecialTerrainList");
+            if (specialTerrainT != null)
+            {
+                specialTerrainIndexField = AccessTools.Field(specialTerrainT, "index");
+                specialTerrainCyclesField = AccessTools.Field(specialTerrainT, "cycles");
+                specialTerrainDirtyField = AccessTools.Field(specialTerrainT, "dirty");
+                specialTerrainDictField = AccessTools.Field(specialTerrainT, "terrains");
+                specialTerrainArrayField = AccessTools.Field(specialTerrainT, "terrainsArray");
+                specialTerrainInstanceType = AccessTools.TypeByName("VEF.Maps.TerrainInstance");
+
+                var stExposeM = AccessTools.DeclaredMethod(specialTerrainT, "ExposeData", Type.EmptyTypes);
+                if (stExposeM != null && specialTerrainIndexField != null && specialTerrainCyclesField != null)
+                {
+                    if (Track2SMF.Patch(stExposeM, self, postfix: nameof(PostSpecialTerrainExpose),
+                        label: "VEF SpecialTerrainList.ExposeData"))
+                        patched++;
+                }
+
+                var stFinalizeM = AccessTools.DeclaredMethod(specialTerrainT, "FinalizeInit", Type.EmptyTypes);
+                if (stFinalizeM != null && specialTerrainIndexField != null && specialTerrainDirtyField != null
+                    && specialTerrainDictField != null && specialTerrainArrayField != null && specialTerrainInstanceType != null)
+                {
+                    if (Track2SMF.Patch(stFinalizeM, self, postfix: nameof(PostSpecialTerrainFinalizeInit),
+                        label: "VEF SpecialTerrainList.FinalizeInit"))
+                        patched++;
+                }
+            }
+
+            // VEF-12b: Outposts.Outpost.Deliver_PackAnimal replace Faction.OfPlayer -> this.Faction ?? Faction.OfPlayer
+            var outpostT = AccessTools.TypeByName("Outposts.Outpost");
+            var deliverPackM = outpostT == null ? null : AccessTools.DeclaredMethod(outpostT, "Deliver_PackAnimal");
+            if (deliverPackM != null && Track2SMF.Patch(deliverPackM, self, transpiler: nameof(TranspileOutpostDeliverPackAnimal),
+                label: "VEF Outposts.Outpost.Deliver_PackAnimal"))
+                patched++;
+
+            Log.Message($"[MPCompat - VEF Wave2A] patched {patched} VEF-1..VEF-12 sites.");
+        }
+
+        internal static bool RegisterVefAutoDoorLockable()
+        {
+            if (AutoDoorLockableRegistered)
+                return false;
+
+            var autoDoorType = AccessTools.TypeByName("VEF.Buildings.Building_AutoDoorLockable");
+            if (autoDoorType == null)
+                return false;
+
+            var method = MpMethodUtil.GetLambda(autoDoorType, "GetGizmos", lambdaOrdinal: 1);
+            var field = AccessTools.Field(method.DeclaringType, "doorState");
+            if (field == null)
+                return false;
+
+            var doorValueType = field.FieldType;
+            var genericTypes = doorValueType.GetGenericArguments();
+            if (genericTypes.Length != 2)
+                return false;
+
+            var ctor = AccessTools.DeclaredConstructor(doorValueType, new[] { genericTypes[0], genericTypes[1] });
+            var keyField = AccessTools.Field(doorValueType, "key");
+            if (ctor == null || keyField == null)
+                return false;
+
+            vefAutoDoorValueCtor = ctor;
+            vefAutoDoorValueKeyField = keyField;
+            AutoDoorLockableRegistered = true;
+
+            MP.RegisterSyncDelegate(autoDoorType, method.DeclaringType.Name, method.Name);
+            MP.RegisterSyncWorker<object>(SyncVefAutoDoorValue, doorValueType);
+            return true;
+        }
+
+        private static void SyncVefAutoDoorValue(SyncWorker sync, ref object doorValue)
+        {
+            if (sync.isWriting)
+                sync.Write((int)vefAutoDoorValueKeyField.GetValue(doorValue));
+            else
+                doorValue = vefAutoDoorValueCtor.Invoke(new object[] { sync.Read<int>(), string.Empty });
+        }
+
+        internal static Thing MakeDummyGlowerNeutral(ThingDef def, ThingDef stuff, ThingComp comp)
+        {
+            if (!MP.IsInMultiplayer)
+                return ThingMaker.MakeThing(def, stuff);
+
+            bool hasNextId = Find.UniqueIDsManager != null && nextThingIdRef != null;
+            int prevNextId = hasNextId ? nextThingIdRef(Find.UniqueIDsManager) : 0;
+            bool hasLocalOverride = mpUseLocalIdsOverrideField != null;
+            bool prevLocalOverride = hasLocalOverride && (bool)mpUseLocalIdsOverrideField.GetValue(null);
+
+            Thing dummy;
+            if (hasLocalOverride)
+                mpUseLocalIdsOverrideField.SetValue(null, true);
+            try
+            {
+                dummy = ThingMaker.MakeThing(def, stuff);
+            }
+            finally
+            {
+                if (hasLocalOverride)
+                    mpUseLocalIdsOverrideField.SetValue(null, prevLocalOverride);
+                if (hasNextId)
+                    nextThingIdRef(Find.UniqueIDsManager) = prevNextId;
+            }
+
+            // Deterministic negative ID in [int.MinValue, int.MinValue + 2^30 - 1] keyed to parent.thingIDNumber:
+            // never equals -1, never collides with UniqueIdsPatch.localIds (-2, -3, ...), and never collides with
+            // positive real Thing IDs in Map.glowGrid (which checks !isTerrain && !isCustom && glowLight.id == glower.parent.thingIDNumber).
+            if (dummy != null && comp?.parent != null)
+                dummy.thingIDNumber = int.MinValue + (comp.parent.thingIDNumber & 0x3FFFFFFF);
+
+            return dummy;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileGlowerUpdateDummyMake(IEnumerable<CodeInstruction> instructions)
+        {
+            var makeThingM = AccessTools.Method(typeof(ThingMaker), nameof(ThingMaker.MakeThing), new[] { typeof(ThingDef), typeof(ThingDef) });
+            var neutralM = AccessTools.Method(typeof(VanillaExpandedFramework), nameof(MakeDummyGlowerNeutral));
+            int n = 0;
+            foreach (var ci in instructions)
+            {
+                if (makeThingM != null && neutralM != null && ci.Calls(makeThingM))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, neutralM);
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0)
+                Log.Warning("[MPCompat - VEF Wave2A] CompGlowerExtended.UpdateGlower: 0 ThingMaker.MakeThing calls replaced.");
+        }
+
+        private static void PreVefGeneExposePost(out bool __state)
+        {
+            if (MP.IsInMultiplayer && Scribe.mode == LoadSaveMode.PostLoadInit)
+            {
+                __state = !inVefGenePostLoad;
+                inVefGenePostLoad = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void FinVefGeneExposePost(bool __state)
+        {
+            if (__state)
+                inVefGenePostLoad = false;
+        }
+
+        private static bool PreSkipHediffInVefGeneLoad(ref Hediff __result)
+        {
+            if (!inVefGenePostLoad)
+                return true;
+            __result = null;
+            return false;
+        }
+
+        private static bool PreSkipAbilityInVefGeneLoad() => !inVefGenePostLoad;
+
+        private static IEnumerable<CodeInstruction> TranspileMonsterPostPawnSpawn(IEnumerable<CodeInstruction> instructions)
+        {
+            var curMapGet = AccessTools.PropertyGetter(typeof(Find), nameof(Find.CurrentMap));
+            var pawnMapGet = AccessTools.PropertyGetter(typeof(Thing), nameof(Thing.Map));
+            int n = 0;
+            foreach (var ci in instructions)
+            {
+                if (curMapGet != null && pawnMapGet != null && ci.Calls(curMapGet))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Callvirt, pawnMapGet);
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0)
+                Log.Warning("[MPCompat - VEF Wave2A] MonsterAttributeUtility.PostPawnSpawn: 0 Find.CurrentMap calls replaced.");
+        }
+
+        private static void PreUndergroundEnterLambda(object __instance, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || __instance == null || undergroundDispMapField == null)
+                return;
+            var map = undergroundDispMapField.GetValue(__instance) as Map;
+            if (map == null)
+                return;
+            Rand.PushState(Gen.HashCombineInt(Gen.HashCombineInt(map.uniqueID, map.Tile), Find.World?.ConstantRandSeed ?? 0));
+            __state = true;
+        }
+
+        private static void FinUndergroundEnterLambda(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
+        }
+
+        private static void PreGenerateQuests(object questGiverManager, out (object defObj, List<QuestScriptDef> origList) __state)
+        {
+            __state = default;
+            if (questGiverManager == null || questGiverManagerDefField == null || questGiverDefOnlySpecifiedField == null)
+                return;
+            var defObj = questGiverManagerDefField.GetValue(questGiverManager);
+            if (defObj == null)
+                return;
+            if (questGiverDefOnlySpecifiedField.GetValue(defObj) is List<QuestScriptDef> orig)
+            {
+                __state = (defObj, orig);
+                questGiverDefOnlySpecifiedField.SetValue(defObj, new List<QuestScriptDef>(orig));
+            }
+        }
+
+        private static void FinGenerateQuests((object defObj, List<QuestScriptDef> origList) __state)
+        {
+            if (__state.defObj != null && __state.origList != null && questGiverDefOnlySpecifiedField != null)
+                questGiverDefOnlySpecifiedField.SetValue(__state.defObj, __state.origList);
+        }
+
+        internal static void ClearFirstTimeUnlessSaving(ThingComp comp)
+        {
+            if (comp == null || shieldBubbleFirstTimeField == null || MP.IsInMultiplayer)
+                return;
+            shieldBubbleFirstTimeField.SetValue(comp, false);
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileShieldBubbleExpose(IEnumerable<CodeInstruction> instructions)
+        {
+            var clearM = AccessTools.Method(typeof(VanillaExpandedFramework), nameof(ClearFirstTimeUnlessSaving));
+            var list = instructions.ToList();
+            int replaced = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i + 1 < list.Count
+                    && list[i].opcode == OpCodes.Ldc_I4_0
+                    && list[i + 1].opcode == OpCodes.Stfld
+                    && ReferenceEquals(list[i + 1].operand, shieldBubbleFirstTimeField))
+                {
+                    var call = new CodeInstruction(OpCodes.Call, clearM);
+                    call.MoveLabelsFrom(list[i]);
+                    call.MoveBlocksFrom(list[i]);
+                    yield return call;
+                    i++;
+                    replaced++;
+                    continue;
+                }
+                yield return list[i];
+            }
+            if (replaced == 0)
+                Log.Warning("[MPCompat - VEF Wave2A] CompShieldBubble.PostExposeData: 0 stfld firstTime replaced.");
+        }
+
+        private static void ResetVefWave2AStatics()
+        {
+            Track2SMF.ClearFieldCollection(shieldFieldByMapsField);
+            Track2SMF.ClearFieldCollection(caravansToFollowField);
+        }
+
+        private static void PostSpecialTerrainExpose(object __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || specialTerrainIndexField == null || specialTerrainCyclesField == null)
+                return;
+            int idx = (int)specialTerrainIndexField.GetValue(__instance);
+            int cyc = (int)specialTerrainCyclesField.GetValue(__instance);
+            Scribe_Values.Look(ref idx, "mp_specialTerrainIndex", 0);
+            Scribe_Values.Look(ref cyc, "mp_specialTerrainCycles", 1);
+            if (Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                specialTerrainIndexField.SetValue(__instance, idx);
+                specialTerrainCyclesField.SetValue(__instance, cyc);
+                if (__instance is MapComponent mc)
+                    loadedSpecialTerrainIndex.AddOrUpdate(mc, new System.Runtime.CompilerServices.StrongBox<int>(idx));
+            }
+        }
+
+        private static void PostSpecialTerrainFinalizeInit(object __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance is not MapComponent mc)
+                return;
+            if (!loadedSpecialTerrainIndex.TryGetValue(mc, out var box))
+                return;
+            loadedSpecialTerrainIndex.Remove(mc);
+
+            if (specialTerrainDictField?.GetValue(__instance) is not IDictionary terrains || specialTerrainInstanceType == null)
+                return;
+
+            int count = terrains.Count;
+            var arr = Array.CreateInstance(specialTerrainInstanceType, count);
+            int i = 0;
+            foreach (var val in terrains.Values)
+                arr.SetValue(val, i++);
+
+            specialTerrainArrayField?.SetValue(__instance, arr);
+            specialTerrainDirtyField?.SetValue(__instance, false);
+            int clamped = count > 0 ? Math.Clamp(box.Value, 0, count) : 0;
+            specialTerrainIndexField?.SetValue(__instance, clamped);
+        }
+
+        internal static Faction ResolveOutpostFaction(WorldObject outpost)
+            => outpost?.Faction ?? Faction.OfPlayer;
+
+        private static IEnumerable<CodeInstruction> TranspileOutpostDeliverPackAnimal(IEnumerable<CodeInstruction> instructions)
+        {
+            var ofPlayerGet = AccessTools.PropertyGetter(typeof(Faction), nameof(Faction.OfPlayer));
+            var resolveM = AccessTools.Method(typeof(VanillaExpandedFramework), nameof(ResolveOutpostFaction));
+            int n = 0;
+            foreach (var ci in instructions)
+            {
+                if (ofPlayerGet != null && resolveM != null && ci.Calls(ofPlayerGet))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, resolveM);
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0)
+                Log.Warning("[MPCompat - VEF Wave2A] Outposts.Outpost.Deliver_PackAnimal: 0 Faction.OfPlayer calls replaced.");
         }
 
         #endregion

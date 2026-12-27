@@ -52,6 +52,7 @@ public class BetterWorkbenchManagement
     public BetterWorkbenchManagement(ModContentPack mod)
     {
         PatchLinkedBills();
+        PatchWave2ABwmFixes();
 
         var copyPaste = AccessTools.TypeByName("ImprovedWorkbenches.BillCopyPaste");
         var main = AccessTools.TypeByName("ImprovedWorkbenches.Main");
@@ -515,5 +516,349 @@ public class BetterWorkbenchManagement
                 b.SetAnyPawnRestriction();
             b.allowedSkillRange = skills;
         }
+    }
+
+    // ---------------- Wave 2A: MakeNewBill_Detour, RemoveBillFromLinkSets, DrawFilters (CountAway / isRestricted), Dialog_ThingFilter OK ----------------
+
+    private static MethodInfo removeBillFromLinkSetsMethod;
+    private static MethodInfo getOrCreateExtDataMethod;
+    private static FieldInfo dialogFilterExtBillField;
+    private static FieldInfo dialogFilterReOpenWindowField;
+
+    private struct BwmDrawFiltersSnapshot
+    {
+        public bool Active;
+        public Bill_Production Bill;
+        public object ExtData;
+        public bool PrevCountAway;
+        public Building_WorkTable Table;
+        public object RestrictionData;
+        public bool PrevRestricted;
+    }
+
+    private struct BwmFilterDialogSnapshot
+    {
+        public bool Active;
+        public Bill_Production Bill;
+        public object ExtData;
+        public bool HadFilter;
+        public List<ThingDef> PrevAllowed;
+        public List<SpecialThingFilterDef> PrevDisallowed;
+    }
+
+    private static void PatchWave2ABwmFixes()
+    {
+        try
+        {
+            var me = typeof(BetterWorkbenchManagement);
+            int patched = 0;
+
+            // 1) Guard BillUtility_MakeNewBill_Detour.Postfix in MP (local Find.Selector / local ShouldDropOnFloorByDefault)
+            var makeNewBillPost = AccessTools.DeclaredMethod("ImprovedWorkbenches.Detours.BillUtility_MakeNewBill_Detour:Postfix");
+            if (Track2SMF.Patch(makeNewBillPost, me, prefix: nameof(SkipInMp), prefixPriority: Priority.First,
+                label: "BWM BillUtility_MakeNewBill_Detour.Postfix"))
+                patched++;
+
+            var storageType = AccessTools.TypeByName("ImprovedWorkbenches.ExtendedBillDataStorage");
+            removeBillFromLinkSetsMethod = storageType == null ? null : AccessTools.DeclaredMethod(storageType, "RemoveBillFromLinkSets", [typeof(Bill_Production)]);
+            getOrCreateExtDataMethod = storageType == null ? null : AccessTools.DeclaredMethod(storageType, "GetOrCreateExtendedDataFor", [typeof(Bill_Production)]);
+
+            // 2) Sync RemoveBillFromLinkSets when clicked from UI
+            if (removeBillFromLinkSetsMethod != null && mainInstance468 != null && getStorageMethod != null)
+            {
+                MP.RegisterSyncMethod(me, nameof(SyncRemoveBillFromLinkSets)).CancelIfAnyArgNull();
+                if (Track2SMF.Patch(removeBillFromLinkSetsMethod, me, prefix: nameof(PreRemoveBillFromLinkSets),
+                    prefixPriority: Priority.First, label: "BWM ExtendedBillDataStorage.RemoveBillFromLinkSets"))
+                    patched++;
+            }
+
+            // 3) Sync CountAway & WorktableRestrictionData.isRestricted toggled in BillConfig_DoWindowContents_Patch.DrawFilters
+            var drawFiltersM = AccessTools.DeclaredMethod("ImprovedWorkbenches.BillConfig_DoWindowContents_Patch:DrawFilters",
+                [typeof(Dialog_BillConfig), typeof(UnityEngine.Rect)]);
+            if (drawFiltersM != null && dialogBillField != null && extCountAway != null && rdRestricted != null)
+            {
+                MP.RegisterSyncMethod(me, nameof(SyncSetCountAway)).CancelIfAnyArgNull();
+                MP.RegisterSyncMethod(me, nameof(SyncSetTableRestricted)).CancelIfAnyArgNull();
+                if (Track2SMF.Patch(drawFiltersM, me, prefix: nameof(PreDrawFilters), finalizer: nameof(FinDrawFilters),
+                    label: "BWM BillConfig_DoWindowContents_Patch.DrawFilters"))
+                    patched++;
+            }
+
+            // 4) Sync Dialog_ThingFilter OK button (ProductAdditionalFilter)
+            var filterDlgT = AccessTools.TypeByName("ImprovedWorkbenches.Dialog_ThingFilter");
+            if (filterDlgT != null && extFilter != null && filterAllowedDefs != null && filterDisallowedSpecial != null)
+            {
+                dialogFilterExtBillField = AccessTools.Field(filterDlgT, "extendedBill");
+                dialogFilterReOpenWindowField = AccessTools.Field(filterDlgT, "reOpenWindow");
+                var doWinM = AccessTools.DeclaredMethod(filterDlgT, "DoWindowContents", [typeof(UnityEngine.Rect)]);
+                if (doWinM != null && dialogFilterExtBillField != null && dialogFilterReOpenWindowField != null)
+                {
+                    MP.RegisterSyncMethod(me, nameof(SyncSetOutputFilter));
+                    if (Track2SMF.Patch(doWinM, me, prefix: nameof(PreDialogThingFilter), finalizer: nameof(FinDialogThingFilter),
+                        label: "BWM Dialog_ThingFilter.DoWindowContents"))
+                        patched++;
+                }
+            }
+
+            Log.Message($"[MPCompat - Better Workbench Management] Wave 2A: patched {patched}/4 sites (MakeNewBill, RemoveBillFromLinkSets, DrawFilters, Dialog_ThingFilter).");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[MPCompat - Better Workbench Management] Wave 2A init failed: " + ex);
+        }
+    }
+
+    private static bool SkipInMp() => !MP.IsInMultiplayer;
+
+    private static bool PreRemoveBillFromLinkSets(Bill_Production bill)
+    {
+        if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || bill == null)
+            return true;
+        if (bill.billStack == null || bill.DeletedOrDereferenced)
+            return true;
+        SyncRemoveBillFromLinkSets(bill);
+        return false;
+    }
+
+    private static void SyncRemoveBillFromLinkSets(Bill bill)
+    {
+        if (bill is not Bill_Production prod || prod.billStack == null || prod.DeletedOrDereferenced)
+            return;
+        var main = mainInstance468?.Invoke(null, null);
+        var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+        if (storage != null)
+            removeBillFromLinkSetsMethod?.Invoke(storage, [prod]);
+    }
+
+    private static void PreDrawFilters(Dialog_BillConfig __0, out BwmDrawFiltersSnapshot __state)
+    {
+        __state = default;
+        if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __0 == null)
+            return;
+        if (dialogBillField?.GetValue(__0) is not Bill_Production bill)
+            return;
+
+        object ext = null;
+        bool prevCountAway = false;
+        var main = mainInstance468?.Invoke(null, null);
+        var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+        if (storage != null && storeField?.GetValue(storage) is IDictionary store && store.Contains(bill))
+        {
+            ext = store[bill];
+            if (ext != null)
+                prevCountAway = (bool)extCountAway.GetValue(ext);
+        }
+
+        Building_WorkTable table = Find.Selector?.SingleSelectedThing as Building_WorkTable;
+        object rd = null;
+        bool prevRestricted = false;
+        if (table != null)
+        {
+            var dict = RestrictionDictionary();
+            if (dict != null && dict.Contains(table.thingIDNumber))
+            {
+                rd = dict[table.thingIDNumber];
+                if (rd != null)
+                    prevRestricted = (bool)rdRestricted.GetValue(rd);
+            }
+        }
+
+        __state = new BwmDrawFiltersSnapshot
+        {
+            Active = true,
+            Bill = bill,
+            ExtData = ext,
+            PrevCountAway = prevCountAway,
+            Table = table,
+            RestrictionData = rd,
+            PrevRestricted = prevRestricted
+        };
+    }
+
+    private static void FinDrawFilters(BwmDrawFiltersSnapshot __state)
+    {
+        if (!__state.Active)
+            return;
+
+        // Check CountAway (note DrawFilters may have created ext data during execution)
+        var ext = __state.ExtData;
+        if (ext == null && __state.Bill != null)
+        {
+            var main = mainInstance468?.Invoke(null, null);
+            var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+            if (storage != null && storeField?.GetValue(storage) is IDictionary store && store.Contains(__state.Bill))
+                ext = store[__state.Bill];
+        }
+        if (ext != null && __state.Bill != null)
+        {
+            bool curCountAway = (bool)extCountAway.GetValue(ext);
+            if (curCountAway != __state.PrevCountAway)
+            {
+                extCountAway.SetValue(ext, __state.PrevCountAway);
+                SyncSetCountAway(__state.Bill, curCountAway);
+            }
+        }
+
+        // Check isRestricted (note DrawFilters may have created WorktableRestrictionData during execution)
+        if (__state.Table != null)
+        {
+            var rd = __state.RestrictionData;
+            if (rd == null)
+            {
+                var dict = RestrictionDictionary();
+                if (dict != null && dict.Contains(__state.Table.thingIDNumber))
+                    rd = dict[__state.Table.thingIDNumber];
+            }
+            if (rd != null)
+            {
+                bool curRestricted = (bool)rdRestricted.GetValue(rd);
+                if (curRestricted != __state.PrevRestricted)
+                {
+                    rdRestricted.SetValue(rd, __state.PrevRestricted);
+                    SyncSetTableRestricted(__state.Table, curRestricted);
+                }
+            }
+        }
+    }
+
+    private static void SyncSetCountAway(Bill bill, bool value)
+    {
+        if (bill is not Bill_Production prod || prod.billStack == null || prod.DeletedOrDereferenced)
+            return;
+        var main = mainInstance468?.Invoke(null, null);
+        var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+        var ext = storage == null ? null : getOrCreateExtDataMethod?.Invoke(storage, [prod]);
+        if (ext != null)
+            extCountAway?.SetValue(ext, value);
+    }
+
+    private static void SyncSetTableRestricted(Building_WorkTable table, bool restricted)
+    {
+        if (table == null || table.Destroyed || restrictionStorageType == null)
+            return;
+        var storage = Find.World?.GetComponent(restrictionStorageType);
+        var rd = storage == null ? null : getRestrictionByIdMethod?.Invoke(storage, [table.thingIDNumber]);
+        if (rd != null)
+            rdRestricted?.SetValue(rd, restricted);
+    }
+
+    private static Bill_Production ResolveBillForFilterDialog(Window dialog, object extData)
+    {
+        if (dialogFilterReOpenWindowField?.GetValue(dialog) is Dialog_BillConfig billCfg
+            && dialogBillField?.GetValue(billCfg) is Bill_Production bill)
+            return bill;
+
+        var main = mainInstance468?.Invoke(null, null);
+        var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+        if (storage != null && storeField?.GetValue(storage) is IDictionary store)
+        {
+            foreach (DictionaryEntry de in store)
+            {
+                if (ReferenceEquals(de.Value, extData) && de.Key is Bill_Production found)
+                    return found;
+            }
+        }
+        return null;
+    }
+
+    private static void PreDialogThingFilter(Window __instance, out BwmFilterDialogSnapshot __state)
+    {
+        __state = default;
+        if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null)
+            return;
+
+        var ext = dialogFilterExtBillField?.GetValue(__instance);
+        if (ext == null)
+            return;
+        var bill = ResolveBillForFilterDialog(__instance, ext);
+        if (bill == null || bill.billStack == null || bill.DeletedOrDereferenced)
+            return;
+
+        var prevFilter = extFilter?.GetValue(ext) as ThingFilter;
+        __state = new BwmFilterDialogSnapshot
+        {
+            Active = true,
+            Bill = bill,
+            ExtData = ext,
+            HadFilter = prevFilter != null,
+            PrevAllowed = prevFilter == null ? null : filterAllowedDefs(prevFilter).ToList(),
+            PrevDisallowed = prevFilter == null ? null : (filterDisallowedSpecial(prevFilter)?.ToList() ?? new List<SpecialThingFilterDef>())
+        };
+    }
+
+    private static void FinDialogThingFilter(BwmFilterDialogSnapshot __state)
+    {
+        if (!__state.Active || __state.ExtData == null || __state.Bill == null)
+            return;
+
+        var curFilter = extFilter?.GetValue(__state.ExtData) as ThingFilter;
+        bool curHas = curFilter != null;
+        var curAllowed = curFilter == null ? new List<ThingDef>() : filterAllowedDefs(curFilter).ToList();
+        var curDisallowed = curFilter == null ? new List<SpecialThingFilterDef>() : (filterDisallowedSpecial(curFilter)?.ToList() ?? new List<SpecialThingFilterDef>());
+
+        bool changed = curHas != __state.HadFilter;
+        if (!changed && curHas)
+        {
+            var prevA = __state.PrevAllowed ?? new List<ThingDef>();
+            var prevD = __state.PrevDisallowed ?? new List<SpecialThingFilterDef>();
+            changed = curAllowed.Count != prevA.Count || curDisallowed.Count != prevD.Count
+                || curAllowed.Any(d => !prevA.Contains(d)) || curDisallowed.Any(d => !prevD.Contains(d));
+        }
+
+        if (changed)
+        {
+            // Revert local mutation and broadcast over sync
+            if (!__state.HadFilter)
+            {
+                extFilter.SetValue(__state.ExtData, null);
+            }
+            else
+            {
+                var restored = new ThingFilter();
+                if (__state.PrevAllowed != null)
+                {
+                    for (int i = 0; i < __state.PrevAllowed.Count; i++)
+                        restored.SetAllow(__state.PrevAllowed[i], true);
+                }
+                if (__state.PrevDisallowed != null)
+                {
+                    for (int i = 0; i < __state.PrevDisallowed.Count; i++)
+                        restored.SetAllow(__state.PrevDisallowed[i], false);
+                }
+                extFilter.SetValue(__state.ExtData, restored);
+            }
+
+            SyncSetOutputFilter(__state.Bill, curHas, curAllowed, curDisallowed);
+        }
+    }
+
+    private static void SyncSetOutputFilter(Bill bill, bool hasFilter, List<ThingDef> allowed, List<SpecialThingFilterDef> disallowed)
+    {
+        if (bill is not Bill_Production prod || prod.billStack == null || prod.DeletedOrDereferenced)
+            return;
+        var main = mainInstance468?.Invoke(null, null);
+        var storage = main == null ? null : getStorageMethod?.Invoke(main, null);
+        var ext = storage == null ? null : getOrCreateExtDataMethod?.Invoke(storage, [prod]);
+        if (ext == null || extFilter == null)
+            return;
+
+        if (!hasFilter)
+        {
+            extFilter.SetValue(ext, null);
+            return;
+        }
+
+        var tf = new ThingFilter();
+        if (allowed != null)
+        {
+            for (int i = 0; i < allowed.Count; i++)
+                if (allowed[i] != null) tf.SetAllow(allowed[i], true);
+        }
+        if (disallowed != null)
+        {
+            for (int i = 0; i < disallowed.Count; i++)
+                if (disallowed[i] != null) tf.SetAllow(disallowed[i], false);
+        }
+        extFilter.SetValue(ext, tf);
     }
 }

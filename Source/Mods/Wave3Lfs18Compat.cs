@@ -375,12 +375,20 @@ namespace Multiplayer.Compat
         private static void FalseInMp(ref bool __result) { if (MP.IsInMultiplayer) __result = false; }
     }
 
-    /// <summary>[LFS] UI Rethemed - Inspector Tabs (P4, P5, P6, P7, P8, P9, P10).</summary>
+    /// <summary>[LFS] UI Rethemed - Inspector Tabs (P4, P5, P6, P7, P8, P9, P10, HealthFolds, DEV buttons).</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.inspectortabs")]
     public class Wave3Lfs18InspectorTabs
     {
         private static FastInvokeHandler gearStripOrderItemInvoker;
         private static FastInvokeHandler gearStripCancelItemInvoker;
+        private static FieldInfo healthGroupsBuiltF;
+        private static FieldInfo needsOffsetDebugPercentF;
+        private static readonly AccessTools.FieldRef<Need, Pawn> NeedPawnRef = AccessTools.FieldRefAccess<Need, Pawn>("pawn");
+        private static readonly MethodInfo TrainMethod = AccessTools.Method(typeof(Pawn_TrainingTracker), nameof(Pawn_TrainingTracker.Train), new[] { typeof(TrainableDef), typeof(Pawn), typeof(bool) });
+        private static readonly MethodInfo RemoveHediffMethod = AccessTools.Method(typeof(Pawn_HealthTracker), nameof(Pawn_HealthTracker.RemoveHediff), new[] { typeof(Hediff) });
+        private static readonly MethodInfo MethodBaseInvokeMethod = AccessTools.Method(typeof(MethodBase), nameof(MethodBase.Invoke), new[] { typeof(object), typeof(object[]) });
+        private static readonly AccessTools.FieldRef<Pawn_TrainingTracker, Pawn> TrainingPawnRef = AccessTools.FieldRefAccess<Pawn_TrainingTracker, Pawn>("pawn");
+        private static readonly AccessTools.FieldRef<Pawn_HealthTracker, Pawn> HealthPawnRef = AccessTools.FieldRefAccess<Pawn_HealthTracker, Pawn>("pawn");
 
         private struct TrainingSnapshot
         {
@@ -403,6 +411,9 @@ namespace Multiplayer.Compat
                 // P9 (SocialTab): Pawn_RelationsTracker has no SyncWorker in MP17; sync via (Pawn, directRelationIndex, PregnancyApproach)
                 // matching MP17's own SyncDelegates.SocialCardSetPregnancyApproachTranspiler.
                 MP.RegisterSyncMethod(typeof(Wave3Lfs18InspectorTabs), nameof(SyncSetPregnancyApproach));
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18InspectorTabs), nameof(SyncDevTrain)).SetDebugOnly();
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18InspectorTabs), nameof(SyncDevRemoveHediff)).SetDebugOnly();
+                MP.RegisterSyncMethod(typeof(Wave3Lfs18InspectorTabs), nameof(SyncDevOffsetNeed)).SetDebugOnly();
 
                 int patched = 0;
 
@@ -485,7 +496,53 @@ namespace Multiplayer.Compat
                     patched++;
                 }
 
-                Log.Message($"{Wave3Lfs18Shared.Tag}InspectorTabs: patched {patched} sites (GearTab drop, GearStrip, ModdedMedicine, PrisonerTab, BioTab, SocialTab, TrainingTab).");
+                // HealthFolds.ExposeData: UI fold state stays client-local in MP instead of desyncing GameComponent.
+                var foldsT = AccessTools.TypeByName("UIRethemed.InspectorTabs.HealthFolds");
+                var foldsExposeM = foldsT == null ? null : AccessTools.DeclaredMethod(foldsT, "ExposeData", Type.EmptyTypes);
+                if (foldsExposeM != null)
+                {
+                    MpCompat.harmony.Patch(foldsExposeM, prefix: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(SkipInMp)) { priority = Priority.First });
+                    patched++;
+                }
+
+                // DEV buttons: TrainingTab.DrawTrainableRow, HealthTab.DrawDevIcons, NeedsTab.DrawDevButtons
+                var drawTrainableRowM = trainT == null ? null : AccessTools.DeclaredMethod(trainT, "DrawTrainableRow");
+                if (drawTrainableRowM != null && TrainMethod != null)
+                {
+                    MpCompat.harmony.Patch(drawTrainableRowM,
+                        prefix: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(PreDevTrainRand)) { priority = Priority.First },
+                        transpiler: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(TranspileDevTrain)),
+                        finalizer: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(FinDevTrainRand)) { priority = Priority.Last });
+                    patched++;
+                }
+
+                var healthT = AccessTools.TypeByName("UIRethemed.InspectorTabs.HealthTab");
+                if (healthT != null && RemoveHediffMethod != null)
+                {
+                    healthGroupsBuiltF = AccessTools.DeclaredField(healthT, "groupsBuilt");
+                    var drawDevIconsM = AccessTools.DeclaredMethod(healthT, "DrawDevIcons");
+                    if (drawDevIconsM != null)
+                    {
+                        MpCompat.harmony.Patch(drawDevIconsM,
+                            transpiler: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(TranspileDevRemoveHediff)));
+                        patched++;
+                    }
+                }
+
+                var needsT = AccessTools.TypeByName("UIRethemed.InspectorTabs.NeedsTab");
+                if (needsT != null && MethodBaseInvokeMethod != null)
+                {
+                    needsOffsetDebugPercentF = AccessTools.DeclaredField(needsT, "offsetDebugPercent");
+                    var drawDevButtonsM = AccessTools.DeclaredMethod(needsT, "DrawDevButtons");
+                    if (drawDevButtonsM != null && needsOffsetDebugPercentF != null)
+                    {
+                        MpCompat.harmony.Patch(drawDevButtonsM,
+                            transpiler: new HarmonyMethod(typeof(Wave3Lfs18InspectorTabs), nameof(TranspileDevOffsetNeed)));
+                        patched++;
+                    }
+                }
+
+                Log.Message($"{Wave3Lfs18Shared.Tag}InspectorTabs: patched {patched} sites (GearTab drop, GearStrip, ModdedMedicine, PrisonerTab, BioTab, SocialTab, TrainingTab, HealthFolds, DEV buttons).");
             }
             catch (Exception ex)
             {
@@ -698,6 +755,142 @@ namespace Multiplayer.Compat
             s.animalForage = animalForage;
             s.animalDig = animalDig;
         }
+
+        private static void PreDevTrainRand(out bool __state)
+        {
+            if (MP.IsInMultiplayer && DebugSettings.godMode && UnityData.IsInMainThread)
+            {
+                Rand.PushState();
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void FinDevTrainRand(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileDevTrain(IEnumerable<CodeInstruction> instructions)
+        {
+            var repl = AccessTools.Method(typeof(Wave3Lfs18InspectorTabs), nameof(InterceptDevTrain));
+            foreach (var ci in instructions)
+            {
+                if (TrainMethod != null && repl != null && ci.Calls(TrainMethod))
+                {
+                    yield return new CodeInstruction(OpCodes.Call, repl).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        internal static void InterceptDevTrain(Pawn_TrainingTracker tracker, TrainableDef def, Pawn trainer, bool complete)
+        {
+            if (tracker == null || def == null) return;
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+            {
+                var pawn = TrainingPawnRef(tracker);
+                if (pawn != null)
+                {
+                    SyncDevTrain(pawn, def, trainer, complete);
+                    return;
+                }
+            }
+            tracker.Train(def, trainer, complete);
+        }
+
+        private static void SyncDevTrain(Pawn pawn, TrainableDef def, Pawn trainer, bool complete)
+        {
+            if (pawn?.training == null || def == null || pawn.Destroyed) return;
+            pawn.training.Train(def, trainer, complete);
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileDevRemoveHediff(IEnumerable<CodeInstruction> instructions)
+        {
+            var repl = AccessTools.Method(typeof(Wave3Lfs18InspectorTabs), nameof(InterceptDevRemoveHediff));
+            foreach (var ci in instructions)
+            {
+                if (RemoveHediffMethod != null && repl != null && ci.Calls(RemoveHediffMethod))
+                {
+                    yield return new CodeInstruction(OpCodes.Call, repl).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        internal static void InterceptDevRemoveHediff(Pawn_HealthTracker tracker, Hediff hediff)
+        {
+            if (tracker == null || hediff == null) return;
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+            {
+                var pawn = HealthPawnRef(tracker);
+                if (pawn != null)
+                {
+                    SyncDevRemoveHediff(pawn, hediff.loadID);
+                    return;
+                }
+            }
+            tracker.RemoveHediff(hediff);
+        }
+
+        private static void SyncDevRemoveHediff(Pawn pawn, int hediffLoadId)
+        {
+            var list = pawn?.health?.hediffSet?.hediffs;
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] != null && list[i].loadID == hediffLoadId)
+                {
+                    pawn.health.RemoveHediff(list[i]);
+                    if (healthGroupsBuiltF != null)
+                        healthGroupsBuiltF.SetValue(null, Activator.CreateInstance(healthGroupsBuiltF.FieldType));
+                    return;
+                }
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileDevOffsetNeed(IEnumerable<CodeInstruction> instructions)
+        {
+            var repl = AccessTools.Method(typeof(Wave3Lfs18InspectorTabs), nameof(InterceptDevOffsetNeed));
+            foreach (var ci in instructions)
+            {
+                if (MethodBaseInvokeMethod != null && repl != null && ci.Calls(MethodBaseInvokeMethod))
+                {
+                    yield return new CodeInstruction(OpCodes.Call, repl).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        internal static object InterceptDevOffsetNeed(MethodBase method, object obj, object[] parameters)
+        {
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand && obj is Need need && parameters != null && parameters.Length == 1 && parameters[0] is float pct)
+            {
+                var pawn = NeedPawnRef(need);
+                if (pawn != null && need.def != null)
+                {
+                    SyncDevOffsetNeed(pawn, need.def, pct);
+                    return null;
+                }
+            }
+            return method?.Invoke(obj, parameters);
+        }
+
+        private static void SyncDevOffsetNeed(Pawn pawn, NeedDef needDef, float pct)
+        {
+            if (pawn?.needs == null || needDef == null || pawn.Destroyed) return;
+            var need = pawn.needs.TryGetNeed(needDef);
+            if (need == null) return;
+            var mi = needsOffsetDebugPercentF?.GetValue(null) as MethodInfo;
+            mi?.Invoke(need, new object[] { pct });
+        }
     }
 
     /// <summary>[LFS] UI Rethemed - Wildlife (P11: WildlifeWho.Set).</summary>
@@ -797,48 +990,15 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>[LFS] UI Rethemed - Animals (P12: BatchChanges medCare, P13: AutoSlaughterWindow -> vanilla in MP).
-    /// Note: AnimalHandlers.Set & CompAnimalHandler.{get_Handler, PostExposeData} are consolidated in Wave2UiRethemedAnimals (FIELD1w S4-20).</summary>
+    /// <summary>[LFS] UI Rethemed - Animals.
+    /// Note: AutoSlaughterWindow (Row watch + ClearLimits sync) and batched BatchChanges.MedicalChoices are handled in FieldV2UiRethemedAnimals;
+    /// AnimalHandlers.Set &amp; CompAnimalHandler.{get_Handler, PostExposeData} are consolidated in Wave2UiRethemedAnimals (FIELD1w S4-20).</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.animals")]
     public class Wave3Lfs18Animals
     {
         public Wave3Lfs18Animals(ModContentPack mod)
         {
-            try
-            {
-                Wave3Lfs18Shared.EnsureSharedSyncs();
-                int patched = 0;
-
-                // P12: BatchChanges medCare lambda.
-                var batchT = AccessTools.TypeByName("UIRethemed.Animals.BatchChanges");
-                if (batchT != null)
-                {
-                    var tr = new HarmonyMethod(typeof(Wave3Lfs18Shared), nameof(Wave3Lfs18Shared.TranspileTrackedStfld));
-                    patched += Wave3Lfs18Shared.PatchAllStfldUsers(batchT, tr, Wave3Lfs18Shared.MedCareField);
-                }
-
-                // P13: AutoSlaughterWindow.For(Map) -> open MP17-synced vanilla Dialog_AutoSlaughter in MP.
-                var slT = AccessTools.TypeByName("UIRethemed.Animals.AutoSlaughterWindow");
-                var forM = slT == null ? null : AccessTools.DeclaredMethod(slT, "For", new[] { typeof(Map) });
-                if (forM != null)
-                {
-                    MpCompat.harmony.Patch(forM, prefix: new HarmonyMethod(typeof(Wave3Lfs18Animals), nameof(PreAutoSlaughterFor)) { priority = Priority.First });
-                    patched++;
-                }
-
-                Log.Message($"{Wave3Lfs18Shared.Tag}Animals: patched {patched} sites (BatchChanges medCare, AutoSlaughterWindow; handler sync consolidated in Wave2UiRethemedAnimals).");
-            }
-            catch (Exception ex)
-            {
-                Log.Error(Wave3Lfs18Shared.Tag + "Animals patch failed: " + ex);
-            }
-        }
-
-        private static bool PreAutoSlaughterFor(Map map, ref Window __result)
-        {
-            if (!MP.IsInMultiplayer) return true;
-            __result = new Dialog_AutoSlaughter(map);
-            return false;
+            Wave3Lfs18Shared.EnsureSharedSyncs();
         }
     }
 

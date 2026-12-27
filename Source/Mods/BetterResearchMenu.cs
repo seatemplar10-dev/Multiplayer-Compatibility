@@ -58,8 +58,9 @@ namespace Multiplayer.Compat
 
         // QueueTicker & ResearchQueueGroups fields/methods
         private static FieldInfo fStartNextPending, fSyncCounter, fLastSyncTime;
-        private static MethodInfo mQueueSync, mQueueStartNext, mQueueRemove, mQueueAdd, mQueueInsertFront, mQueueCanQueue, mQueueContains;
+        private static MethodInfo mQueueSync, mQueueStartNext, mQueuePrune, mQueueRemove, mQueueAdd, mQueueInsertFront, mQueueCanQueue, mQueueContains;
         private static MethodInfo mGroupAdd, mGroupRemove;
+        private static FieldInfo fActiveProjectsCacheDirty;
 
         // Emergence / UI members
         private static FieldInfo fEmergenceTargetLevel;
@@ -156,6 +157,7 @@ namespace Multiplayer.Compat
             fLastSyncTime = AccessTools.Field(queueGroupsType, "lastSyncTime");
             mQueueSync = AccessTools.Method(queueGroupsType, "Sync");
             mQueueStartNext = AccessTools.Method(queueType, "StartNext");
+            mQueuePrune = AccessTools.Method(queueType, "Prune");
             mQueueRemove = AccessTools.Method(queueType, "Remove", new[] { typeof(ResearchProjectDef) });
             mQueueAdd = AccessTools.Method(queueType, "Add", new[] { typeof(ResearchProjectDef) });
             mQueueInsertFront = AccessTools.Method(queueType, "InsertFront", new[] { typeof(ResearchProjectDef) });
@@ -163,6 +165,7 @@ namespace Multiplayer.Compat
             mQueueContains = AccessTools.Method(queueType, "Contains", new[] { typeof(ResearchProjectDef) });
             mGroupAdd = AccessTools.Method(queueGroupsType, "AddGroup", new[] { typeof(ResearchProjectDef) });
             mGroupRemove = AccessTools.Method(queueGroupsType, "RemoveGroup", new[] { typeof(string) });
+            fActiveProjectsCacheDirty = AccessTools.Field(mainTabType, "activeProjectsCacheDirty");
 
             fEmergenceTargetLevel = emergenceExtType == null ? null : AccessTools.Field(emergenceExtType, "targetLevel");
             fSoundAdvancement = defsOfType == null ? null : AccessTools.Field(defsOfType, "BRM_Advancement");
@@ -197,6 +200,7 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncSnoozeProject)).CancelIfAnyArgNull();
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncSetSnoozed));
             MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncReorderQueue));
+            MP.RegisterSyncMethod(typeof(BetterResearchMenuCompat), nameof(SyncStopCurrent)).CancelIfAnyArgNull();
 
             // 0) MPC-2: Ensure dynamically generated BRM_Emergence_* defs get deterministic shortHashes + defsByShortHash rebuild.
             var genEmergence = startupType == null ? null : AccessTools.DeclaredMethod(startupType, "GenerateEmergenceDefs");
@@ -301,6 +305,15 @@ namespace Multiplayer.Compat
                 h.Patch(moveQueueRow,
                     prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreMoveQueueRow)),
                     postfix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PostMoveQueueRow)));
+
+            var stopCurrent = AccessTools.DeclaredMethod(mainTabType, "StopCurrentProject", new[] { typeof(ResearchProjectDef) });
+            if (stopCurrent != null)
+                h.Patch(stopCurrent, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreStopCurrentProject)));
+
+            if (mQueueStartNext != null)
+                h.Patch(mQueueStartNext, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreQueueStartNextUi)));
+            if (mQueuePrune != null)
+                h.Patch(mQueuePrune, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreQueuePruneUi)));
 
             if (mQueueRemove != null)
                 h.Patch(mQueueRemove, prefix: new HarmonyMethod(typeof(BetterResearchMenuCompat), nameof(PreQueueRemoveUi)));
@@ -1205,6 +1218,57 @@ namespace Multiplayer.Compat
             }
             comp?.FlushActiveFactionState();
         }
+
+        private static bool PreStopCurrentProject(ResearchProjectDef def)
+        {
+            if (!IsUiIntercept()) return true;
+            if (def != null) SyncStopCurrent(def);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncStopCurrent(ResearchProjectDef def)
+        {
+            var rm = Find.ResearchManager;
+            if (def == null || rm == null) return;
+            var comp = GameComponent_BrmMultiplayer.Instance;
+            comp?.EnsureFactionState(Faction.OfPlayerSilentFail);
+            if (rm.currentProj != def) return;
+
+            rm.StopProject(def);
+            mQueueRemove?.Invoke(null, new object[] { def });
+            (fQueueGroupOf?.GetValue(null) as Dictionary<string, string>)?.Remove(def.defName);
+            if (fQueueActive?.GetValue(null) as string == def.defName)
+                fQueueActive?.SetValue(null, null);
+
+            if (fActiveProjectsCacheDirty != null && Find.WindowStack?.Windows != null)
+            {
+                var windows = Find.WindowStack.Windows;
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    if (windows[i] != null && mainTabType.IsInstanceOfType(windows[i]))
+                        fActiveProjectsCacheDirty.SetValue(windows[i], true);
+                }
+            }
+
+            bool startedNext = mQueueStartNext != null && (bool)mQueueStartNext.Invoke(null, null);
+            if (IsLocalRealPlayer())
+            {
+                SoundDefOf.Tick_Low.PlayOneShotOnCamera(null);
+                if (!startedNext)
+                    Messages.Message("BRM_QueueStopped".Translate(def.LabelCap), MessageTypeDefOf.TaskCompletion, false);
+            }
+            comp?.FlushActiveFactionState();
+        }
+
+        private static bool PreQueueStartNextUi(ref bool __result)
+        {
+            if (!IsUiIntercept()) return true;
+            __result = false;
+            return false;
+        }
+
+        private static bool PreQueuePruneUi() => !IsUiIntercept();
 
         private static bool PreQueueRemoveUi(ResearchProjectDef def)
         {

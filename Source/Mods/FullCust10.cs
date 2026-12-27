@@ -107,19 +107,61 @@ namespace Multiplayer.Compat
         public FullFamilyTreeTech(ModContentPack mod) => FullCust10.PatchTech("FamilyTreeMod.GameComponent_TechEraHistory:GameComponentTick", "Family Tree tech era");
     }
 
-    /// <summary>UI Rethemed History (lazyfridaystudio.uirethemed.history): CombatRecord.Join/Follow (arg 1 = Threat) and FateOf (arg 1 = Map) test HostileTo(Faction.OfPlayer)
-    /// from the game component tick. Each read becomes the faction owning the threat's / the target map (history record only).</summary>
+    /// <summary>UI Rethemed History (lazyfridaystudio.uirethemed.history): CombatRecord.{Join,Follow,FateOf,Snapshot,Begin,ColonyPeople,Colony},
+    /// WorkRecord.Sample, RelationsRecord.CountInto, and IdeoligionRecord.CountInto multifaction Faction.OfPlayer fixes.</summary>
     [MpCompatFor("lazyfridaystudio.uirethemed.history")]
     class FullCombatRecordHostile
     {
         static readonly MethodInfo forThreatM = AccessTools.Method(typeof(FullCust10), nameof(FullCust10.ForThreat));
         static readonly MethodInfo forMapM = AccessTools.Method(typeof(PlayerFactionForTick), nameof(PlayerFactionForTick.ForMap));
+        static readonly MethodInfo freeColonistsGetter = AccessTools.PropertyGetter(typeof(PawnsFinder), nameof(PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists));
+        static readonly MethodInfo allRealFreeColonistsM = AccessTools.Method(typeof(FullCombatRecordHostile), nameof(AllRealPlayerAliveFreeColonists));
+        static readonly MethodInfo isFreeColonistGetter = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.IsFreeColonist));
+        static readonly MethodInfo isPrisonerGetter = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.IsPrisonerOfColony));
+        static readonly MethodInfo isSlaveGetter = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.IsSlaveOfColony));
+        static readonly MethodInfo isFreeColonistAnyM = AccessTools.Method(typeof(FullCombatRecordHostile), nameof(IsFreeColonistAnyPlayer));
+        static readonly MethodInfo isPrisonerAnyM = AccessTools.Method(typeof(FullCombatRecordHostile), nameof(IsPrisonerOfAnyPlayer));
+        static readonly MethodInfo isSlaveAnyM = AccessTools.Method(typeof(FullCombatRecordHostile), nameof(IsSlaveOfAnyPlayer));
 
         public FullCombatRecordHostile(ModContentPack mod)
         {
             Reg("Join", nameof(TrThreat));
             Reg("Follow", nameof(TrThreat));
             Reg("FateOf", nameof(TrMap));
+            Reg("Snapshot", nameof(TrMapArg0));
+            Reg("Begin", nameof(TrMapArg3));
+
+            var me = typeof(FullCombatRecordHostile);
+            var combatT = AccessTools.TypeByName("UIRethemed.History.CombatRecord");
+            if (combatT != null)
+            {
+                var colonyPeopleM = AccessTools.DeclaredMethod(combatT, "ColonyPeople", new[] { typeof(Map) });
+                if (colonyPeopleM != null)
+                    MpCompat.harmony.Patch(colonyPeopleM, prefix: new HarmonyMethod(me, nameof(PreColonyPeople)));
+                var colonyM = AccessTools.DeclaredMethod(combatT, "Colony", new[] { typeof(Pawn) });
+                if (colonyM != null)
+                    MpCompat.harmony.Patch(colonyM, prefix: new HarmonyMethod(me, nameof(PreColony)));
+            }
+
+            var workSampleM = AccessTools.DeclaredMethod("UIRethemed.History.WorkRecord:Sample", Type.EmptyTypes);
+            if (workSampleM != null)
+                MpCompat.harmony.Patch(workSampleM, transpiler: new HarmonyMethod(me, nameof(TrWorkSample)));
+            else
+                Log.Error(FullCust10.Log10 + "UI Rethemed History: WorkRecord.Sample not found");
+
+            var relCountM = AccessTools.DeclaredMethod("UIRethemed.History.RelationsRecord:CountInto", new[] { typeof(int) });
+            if (relCountM != null)
+                MpCompat.harmony.Patch(relCountM,
+                    prefix: new HarmonyMethod(me, nameof(PreRelationsCountInto)),
+                    finalizer: new HarmonyMethod(me, nameof(FinRelationsCountInto)));
+            else
+                Log.Error(FullCust10.Log10 + "UI Rethemed History: RelationsRecord.CountInto not found");
+
+            var ideoCountM = AccessTools.DeclaredMethod("UIRethemed.History.IdeoligionRecord:CountInto", new[] { typeof(int) });
+            if (ideoCountM != null)
+                MpCompat.harmony.Patch(ideoCountM, transpiler: new HarmonyMethod(me, nameof(TrIdeoCountInto)));
+            else
+                Log.Error(FullCust10.Log10 + "UI Rethemed History: IdeoligionRecord.CountInto not found");
         }
 
         static void Reg(string name, string tr)
@@ -130,10 +172,12 @@ namespace Multiplayer.Compat
             Log.Message(FullCust10.Log10 + "UI Rethemed History: CombatRecord." + name + " OfPlayer reads -> owner of the map registered");
         }
 
-        static IEnumerable<CodeInstruction> TrThreat(IEnumerable<CodeInstruction> instr) => Swap(instr, forThreatM, "Join/Follow");
-        static IEnumerable<CodeInstruction> TrMap(IEnumerable<CodeInstruction> instr) => Swap(instr, forMapM, "FateOf");
+        static IEnumerable<CodeInstruction> TrThreat(IEnumerable<CodeInstruction> instr) => Swap(instr, OpCodes.Ldarg_1, forThreatM, "Join/Follow");
+        static IEnumerable<CodeInstruction> TrMap(IEnumerable<CodeInstruction> instr) => Swap(instr, OpCodes.Ldarg_1, forMapM, "FateOf");
+        static IEnumerable<CodeInstruction> TrMapArg0(IEnumerable<CodeInstruction> instr) => Swap(instr, OpCodes.Ldarg_0, forMapM, "Snapshot");
+        static IEnumerable<CodeInstruction> TrMapArg3(IEnumerable<CodeInstruction> instr) => Swap(instr, OpCodes.Ldarg_3, forMapM, "Begin");
 
-        static IEnumerable<CodeInstruction> Swap(IEnumerable<CodeInstruction> instr, MethodInfo target, string what)
+        static IEnumerable<CodeInstruction> Swap(IEnumerable<CodeInstruction> instr, OpCode loadArg, MethodInfo target, string what)
         {
             var result = new List<CodeInstruction>();
             int n = 0;
@@ -141,7 +185,7 @@ namespace Multiplayer.Compat
             {
                 if (ci.Calls(FullCust3.OfPlayerGetter))
                 {
-                    var load = new CodeInstruction(OpCodes.Ldarg_1);
+                    var load = new CodeInstruction(loadArg);
                     load.labels.AddRange(ci.labels); ci.labels.Clear();
                     result.Add(load);
                     result.Add(new CodeInstruction(OpCodes.Call, target));
@@ -151,6 +195,129 @@ namespace Multiplayer.Compat
             }
             if (n == 0) Log.Error(FullCust10.Log10 + "CombatRecord." + what + ": no Faction.OfPlayer read found");
             return result;
+        }
+
+        static bool PreColonyPeople(Map map, ref IEnumerable<Pawn> __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            __result = ColonyPeopleForMap(map);
+            return false;
+        }
+
+        static IEnumerable<Pawn> ColonyPeopleForMap(Map map)
+        {
+            if (map == null) yield break;
+            var owner = PlayerFactionForTick.ForMap(map);
+            if (owner == null) yield break;
+            foreach (var p in map.mapPawns.PawnsInFaction(owner))
+            {
+                if (p != null && p.RaceProps != null && p.RaceProps.Humanlike && !p.Dead && p.health?.hediffSet != null)
+                    yield return p;
+            }
+        }
+
+        static bool PreColony(Pawn pawn, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            __result = pawn != null && Track2SMF.IsRealPlayerFaction(pawn.Faction);
+            return false;
+        }
+
+        static List<Pawn> AllRealPlayerAliveFreeColonists()
+        {
+            if (!MP.IsInMultiplayer)
+                return PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive_FreeColonists;
+            var res = new List<Pawn>();
+            var all = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var p = all[i];
+                if (IsFreeColonistAnyPlayer(p))
+                    res.Add(p);
+            }
+            return res;
+        }
+
+        static IEnumerable<CodeInstruction> TrWorkSample(IEnumerable<CodeInstruction> instr)
+        {
+            int n = 0;
+            foreach (var ci in instr)
+            {
+                if (freeColonistsGetter != null && ci.Calls(freeColonistsGetter))
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, allRealFreeColonistsM);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    yield return repl;
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0) Log.Error(FullCust10.Log10 + "WorkRecord.Sample: no FreeColonists read found");
+        }
+
+        static void PreRelationsCountInto(out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || !FullCust3.NeedsRealPlayerOverride())
+                return;
+            var tf = FullSemiRandomResearch.TechFaction();
+            if (tf != null)
+            {
+                FullCust3.Push(null, tf);
+                __state = true;
+            }
+        }
+
+        static void FinRelationsCountInto(bool __state)
+        {
+            if (__state)
+                FullCust3.Pop(null);
+        }
+
+        static bool IsFreeColonistAnyPlayer(Pawn p)
+        {
+            if (p == null) return false;
+            if (!MP.IsInMultiplayer) return p.IsFreeColonist;
+            return Track2SMF.IsRealPlayerFaction(p.Faction) && p.RaceProps != null && p.RaceProps.Humanlike
+                && !p.IsSubhuman && !p.IsSlave && p.HostFaction == null;
+        }
+
+        static bool IsPrisonerOfAnyPlayer(Pawn p)
+        {
+            if (p == null) return false;
+            if (!MP.IsInMultiplayer) return p.IsPrisonerOfColony;
+            return p.IsPrisoner && Track2SMF.IsRealPlayerFaction(p.HostFaction);
+        }
+
+        static bool IsSlaveOfAnyPlayer(Pawn p)
+        {
+            if (p == null) return false;
+            if (!MP.IsInMultiplayer) return p.IsSlaveOfColony;
+            return p.IsSlave && Track2SMF.IsRealPlayerFaction(p.Faction);
+        }
+
+        static IEnumerable<CodeInstruction> TrIdeoCountInto(IEnumerable<CodeInstruction> instr)
+        {
+            int n = 0;
+            foreach (var ci in instr)
+            {
+                MethodInfo repl = null;
+                if (isFreeColonistGetter != null && ci.Calls(isFreeColonistGetter)) repl = isFreeColonistAnyM;
+                else if (isPrisonerGetter != null && ci.Calls(isPrisonerGetter)) repl = isPrisonerAnyM;
+                else if (isSlaveGetter != null && ci.Calls(isSlaveGetter)) repl = isSlaveAnyM;
+
+                if (repl != null)
+                {
+                    var call = new CodeInstruction(OpCodes.Call, repl);
+                    call.labels.AddRange(ci.labels);
+                    call.blocks.AddRange(ci.blocks);
+                    yield return call;
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0) Log.Error(FullCust10.Log10 + "IdeoligionRecord.CountInto: no colonist/prisoner/slave property reads found");
         }
     }
 

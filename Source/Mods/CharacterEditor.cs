@@ -88,6 +88,8 @@ namespace Multiplayer.Compat
         // each window type (to tell a vanilla window with a CE callback from any other).
         private static readonly List<System.Reflection.MethodBase> patchedCeMethods = new List<System.Reflection.MethodBase>();
         private static readonly Dictionary<Type, System.Reflection.FieldInfo[]> delegateFieldsByType = new Dictionary<Type, System.Reflection.FieldInfo[]>();
+        private static Type dialogObjectsType, dialogGeneryType, dialogFindPawnType;
+        private static System.Reflection.FieldInfo raceRecalcField, raceFlippingBackstoryField;
 
         public CharacterEditor(ModContentPack mod)
         {
@@ -576,6 +578,13 @@ namespace Multiplayer.Compat
         private static void PatchInGameMpBlock(Type editorType, Type self)
         {
             var pre = new HarmonyMethod(self, nameof(PreBlockInGameEditor));
+            var preWin = new HarmonyMethod(self, nameof(PreBlockInGameWindow)) { priority = Priority.First };
+            var preKillEditorUi = new HarmonyMethod(self, nameof(PreHardKillEditorUi)) { priority = Priority.First };
+            var preTryAccept = new HarmonyMethod(self, nameof(PreBlockTryAcceptThing)) { priority = Priority.First };
+            var preRefuseMpWin = new HarmonyMethod(self, nameof(PreRefuseMpDialogWindow)) { priority = Priority.First };
+            var skipMp = new HarmonyMethod(self, nameof(SkipInMp)) { priority = Priority.First };
+            var rectArgs = new[] { typeof(UnityEngine.Rect) };
+
             if (editorType != null)
             {
                 var startEditor = AccessTools.DeclaredMethod(editorType, "StartEditor", new[] { typeof(Pawn) })
@@ -585,14 +594,126 @@ namespace Multiplayer.Compat
                     MpCompat.harmony.Patch(startEditor, prefix: pre);
                     patchedCeMethods.Add(startEditor);
                 }
+
+                // Hard kill-switch on virtual CEditor+EditorUI:DoWindowContents (defeats v1.7.1.0 Release JIT inlining)
+                var editorUiT = AccessTools.Inner(editorType, "EditorUI");
+                var editorUiDoWin = editorUiT == null ? null : AccessTools.DeclaredMethod(editorUiT, "DoWindowContents", rectArgs);
+                if (editorUiDoWin != null)
+                    MpCompat.harmony.Patch(editorUiDoWin, prefix: preKillEditorUi);
+
+                var onSaveLoaded = AccessTools.DeclaredMethod(editorType, "OnSavegameLoaded", Type.EmptyTypes);
+                if (onSaveLoaded != null)
+                    MpCompat.harmony.Patch(onSaveLoaded, prefix: skipMp);
             }
 
-            var beginTeleport = AccessTools.DeclaredMethod("CharacterEditor.PlacingTool:BeginTeleportCustomPawn");
-            if (beginTeleport != null)
+            // Virtual overrides defeating v1.7.1.0 Release JIT inlining of StartEditor / BeginTeleportCustomPawn
+            foreach (var winTypeName in new[] { "CharacterEditor.MainTabWindow_CharacterEditor", "CharacterEditor.Teleport_Character" })
             {
-                MpCompat.harmony.Patch(beginTeleport, prefix: pre);
-                patchedCeMethods.Add(beginTeleport);
+                var wt = AccessTools.TypeByName(winTypeName);
+                var doWin = wt == null ? null : AccessTools.DeclaredMethod(wt, "DoWindowContents", rectArgs);
+                if (doWin != null)
+                    MpCompat.harmony.Patch(doWin, prefix: preWin);
             }
+
+            var acceptArgs = new[] { typeof(Thing), typeof(bool) };
+            foreach (var casketName in new[] { "CharacterEditor.CharacterEditorGrave", "CharacterEditor.CharacterEditorCascet" })
+            {
+                var ct = AccessTools.TypeByName(casketName);
+                var acceptM = ct == null ? null : AccessTools.DeclaredMethod(ct, "TryAcceptThing", acceptArgs);
+                if (acceptM != null)
+                    MpCompat.harmony.Patch(acceptM, prefix: preTryAccept);
+            }
+
+            // Refuse DialogObjects, DialogGenery, and DialogFindPawn via non-generic WindowStack.Add(Window)
+            // (avoids patching closed generic DialogTemplate<T>.DoWindowContents which triggers Mono generic sharing issues).
+            dialogObjectsType = AccessTools.TypeByName("CharacterEditor.DialogObjects");
+            dialogGeneryType = AccessTools.TypeByName("CharacterEditor.DialogGenery");
+            dialogFindPawnType = AccessTools.TypeByName("CharacterEditor.DialogFindPawn");
+            var windowStackAddM = AccessTools.DeclaredMethod(typeof(WindowStack), nameof(WindowStack.Add), new[] { typeof(Window) });
+            if (windowStackAddM != null && (dialogObjectsType != null || dialogGeneryType != null || dialogFindPawnType != null))
+                MpCompat.harmony.Patch(windowStackAddM, prefix: preRefuseMpWin);
+
+            // PlacingTool blocks
+            var placingT = AccessTools.TypeByName("CharacterEditor.PlacingTool");
+            if (placingT != null)
+            {
+                foreach (var pm in new[]
+                {
+                    AccessTools.DeclaredMethod(placingT, "BeginTeleportCustomPawn"),
+                    AccessTools.DeclaredMethod(placingT, "BeginTeleportPawn", new[] { typeof(Pawn) }),
+                    AccessTools.DeclaredMethod(placingT, "Destroy", Type.EmptyTypes)
+                })
+                {
+                    if (pm != null)
+                    {
+                        MpCompat.harmony.Patch(pm, prefix: pre);
+                        patchedCeMethods.Add(pm);
+                    }
+                }
+            }
+
+            // RaceTool startup body-size reapply block + static resets
+            var raceT = AccessTools.TypeByName("CharacterEditor.RaceTool");
+            if (raceT != null)
+            {
+                var checkBodyM = AccessTools.DeclaredMethod(raceT, "CheckAllPawnsOnStartupAndReapplyBodySize", Type.EmptyTypes);
+                if (checkBodyM != null)
+                    MpCompat.harmony.Patch(checkBodyM, prefix: skipMp);
+
+                raceRecalcField = AccessTools.Field(raceT, "bRecalcTriggered");
+                raceFlippingBackstoryField = AccessTools.Field(raceT, "flippingBackstory");
+                if (raceRecalcField != null || raceFlippingBackstoryField != null)
+                    Track2SMF.RegisterReset(ResetRaceToolStatics);
+            }
+        }
+
+        private static bool SkipInMp() => !MP.IsInMultiplayer;
+
+        private static bool PreBlockInGameWindow(Window __instance)
+        {
+            if (!BlockInGameEditor)
+                return true;
+            __instance?.Close(false);
+            RejectOnPage("disabled during an active Multiplayer game (use it on the Settle page for preset loading).");
+            return false;
+        }
+
+        private static bool PreHardKillEditorUi(Window __instance)
+        {
+            if (!MP.IsInMultiplayer || PageOpen)
+                return true;
+            __instance?.Close(false);
+            RejectOnPage("disabled during an active Multiplayer game (use it on the Settle page for preset loading).");
+            return false;
+        }
+
+        private static bool PreBlockTryAcceptThing(ref bool __result)
+        {
+            if (!BlockInGameEditor)
+                return true;
+            __result = false;
+            RejectOnPage("disabled during an active Multiplayer game (use it on the Settle page for preset loading).");
+            return false;
+        }
+
+        private static bool PreRefuseMpDialogWindow(Window window)
+        {
+            if (!MP.IsInMultiplayer || window == null)
+                return true;
+            if ((dialogObjectsType != null && dialogObjectsType.IsInstanceOfType(window))
+                || (dialogGeneryType != null && dialogGeneryType.IsInstanceOfType(window))
+                || (dialogFindPawnType != null && dialogFindPawnType.IsInstanceOfType(window)))
+            {
+                RejectOnPage("this Character Editor window is disabled in Multiplayer.");
+                return false;
+            }
+            return true;
+        }
+
+        private static void ResetRaceToolStatics()
+        {
+            try { raceRecalcField?.SetValue(null, false); } catch { }
+            try { raceFlippingBackstoryField?.SetValue(null, default(KeyValuePair<string, BackstoryDef>)); } catch { }
         }
 
         private static bool PreBlockInGameEditor()

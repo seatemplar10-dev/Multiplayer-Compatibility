@@ -162,9 +162,13 @@ namespace Multiplayer.Compat
     public class UIRethemedMainBarCompat
     {
         private static object vanillaMode;
+        private static PropertyInfo mpRealPlayerProp;
+        private static PropertyInfo mpIsReplayProp;
+        [ThreadStatic] private static int replaySpaceDepth;
 
         public UIRethemedMainBarCompat(ModContentPack mod)
         {
+            var me = typeof(UIRethemedMainBarCompat);
             var settingsType = AccessTools.TypeByName("UIRethemed.MainBar.UIRethemedMainBarSettings");
             var itemModeType = AccessTools.TypeByName("UIRethemed.MainBar.ItemMode");
             var modeOf = settingsType == null ? null : AccessTools.DeclaredMethod(settingsType, "ModeOf");
@@ -180,14 +184,95 @@ namespace Multiplayer.Compat
                 : Enum.ToObject(itemModeType, 1);
 
             MpCompat.harmony.Patch(modeOf,
-                postfix: new HarmonyMethod(typeof(UIRethemedMainBarCompat), nameof(PostModeOf)));
-            Log.Message("[MPCompat] UIRethemedMainBar: Speed bar forced to ItemMode.Vanilla in Multiplayer");
+                postfix: new HarmonyMethod(me, nameof(PostModeOf)));
+
+            var mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
+            mpRealPlayerProp = mpType == null ? null : AccessTools.Property(mpType, "RealPlayerFaction");
+            mpIsReplayProp = mpType == null ? null : AccessTools.Property(mpType, "IsReplay");
+
+            // Skip themed mainbar for spectators in multifaction MP so vanilla spectator controls render cleanly.
+            var doButtonsPre = AccessTools.DeclaredMethod("UIRethemed.MainBar.Patch_MainButtonsRoot_DoButtons:Prefix");
+            if (doButtonsPre != null)
+                MpCompat.harmony.Patch(doButtonsPre, prefix: new HarmonyMethod(me, nameof(PreMainButtonsDoButtons)) { priority = Priority.First });
+
+            // Guard MakeSpaceForReplayTimeline +60px UI.screenHeight leak when Priority 800 Patch_GlobalControls_OnGUI skips its Prefix,
+            // plus Finalizer cleanup so an exception inside any of the 3 target methods never leaks replaySpaceDepth or UI.screenHeight.
+            var replaySpaceT = AccessTools.TypeByName("Multiplayer.Client.MakeSpaceForReplayTimeline");
+            if (replaySpaceT != null && mpIsReplayProp != null)
+            {
+                var replayPre = AccessTools.DeclaredMethod(replaySpaceT, "Prefix", Type.EmptyTypes);
+                var replayPost = AccessTools.DeclaredMethod(replaySpaceT, "Postfix", Type.EmptyTypes);
+                if (replayPre != null && replayPost != null)
+                {
+                    MpCompat.harmony.Patch(replayPre, postfix: new HarmonyMethod(me, nameof(PostReplaySpacePrefix)));
+                    MpCompat.harmony.Patch(replayPost, prefix: new HarmonyMethod(me, nameof(PreReplaySpacePostfix)) { priority = Priority.First });
+
+                    var preReplay = new HarmonyMethod(me, nameof(PreReplaySpaceTarget)) { priority = Priority.First + 1 };
+                    var finReplay = new HarmonyMethod(me, nameof(FinReplaySpace)) { priority = Priority.Last };
+                    foreach (var target in new[]
+                    {
+                        AccessTools.Method(typeof(MouseoverReadout), nameof(MouseoverReadout.MouseoverReadoutOnGUI)),
+                        AccessTools.Method(typeof(GlobalControls), nameof(GlobalControls.GlobalControlsOnGUI)),
+                        AccessTools.Method(typeof(RimWorld.Planet.WorldGlobalControls), nameof(RimWorld.Planet.WorldGlobalControls.WorldGlobalControlsOnGUI))
+                    })
+                    {
+                        if (target != null)
+                            MpCompat.harmony.Patch(target, prefix: preReplay, finalizer: finReplay);
+                    }
+                }
+            }
+
+            Log.Message("[MPCompat] UIRethemedMainBar: Speed bar Vanilla in MP + spectator bypass + MakeSpaceForReplayTimeline guard active");
         }
 
         private static void PostModeOf(Enum item, ref object __result)
         {
             if (MP.IsInMultiplayer && Convert.ToInt32(item) == 0x10 && vanillaMode != null)
                 __result = vanillaMode;
+        }
+
+        private static bool PreMainButtonsDoButtons(ref bool __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            Faction realFaction = null;
+            try { realFaction = mpRealPlayerProp?.GetValue(null) as Faction; }
+            catch { }
+            if (realFaction == null || FullCust3.IsSpectator(realFaction))
+            {
+                __result = true;
+                return false;
+            }
+            return true;
+        }
+
+        private static void PostReplaySpacePrefix()
+        {
+            if (MP.IsInMultiplayer && mpIsReplayProp != null && (bool)mpIsReplayProp.GetValue(null))
+                replaySpaceDepth++;
+        }
+
+        private static bool PreReplaySpacePostfix()
+        {
+            if (replaySpaceDepth <= 0)
+                return false;
+            replaySpaceDepth--;
+            return true;
+        }
+
+        private static void PreReplaySpaceTarget(out int __state)
+        {
+            __state = replaySpaceDepth;
+        }
+
+        private static Exception FinReplaySpace(int __state, Exception __exception)
+        {
+            while (replaySpaceDepth > __state)
+            {
+                replaySpaceDepth--;
+                UI.screenHeight += 60;
+            }
+            return __exception;
         }
     }
 

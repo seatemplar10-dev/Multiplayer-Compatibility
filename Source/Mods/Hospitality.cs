@@ -1,5 +1,8 @@
 ﻿using System;
 using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
@@ -44,6 +47,50 @@ namespace Multiplayer.Compat
             {
                 MP.RegisterSyncMethod(AccessTools.DeclaredMethod("Hospitality.CompVendingMachine:SetEmptyThreshold"));
             }
+
+            // Wave 2A: Strip DebugSettings.instantVisitorsGift in LordToil_VisitPoint.Leave
+            // (Note: IncidentWorker_VisitorGroup.ShowAskMayComeDialog uses Dialog_NodeTree, which MP17 PersistentDialogs already syncs.)
+            PatchWave2AHospitality();
+        }
+
+        private static readonly FieldInfo InstantVisitorsGiftField = AccessTools.Field(typeof(DebugSettings), nameof(DebugSettings.instantVisitorsGift));
+        private static readonly MethodInfo EffectiveInstantGiftMethod = AccessTools.Method(typeof(Hospitality), nameof(EffectiveInstantVisitorsGift));
+
+        private static void PatchWave2AHospitality()
+        {
+            try
+            {
+                var leaveM = AccessTools.DeclaredMethod("Hospitality.LordToil_VisitPoint:Leave", Type.EmptyTypes);
+                if (leaveM != null && InstantVisitorsGiftField != null)
+                {
+                    if (Track2SMF.Patch(leaveM, typeof(Hospitality), transpiler: nameof(TranspileLordToilVisitPointLeave),
+                        label: "Hospitality LordToil_VisitPoint.Leave"))
+                        Log.Message("[MPCompat - Hospitality] Wave 2A: stripped DebugSettings.instantVisitorsGift in LordToil_VisitPoint.Leave.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[MPCompat - Hospitality] Wave 2A init failed: " + ex);
+            }
+        }
+
+        internal static bool EffectiveInstantVisitorsGift()
+            => MP.IsInMultiplayer ? false : DebugSettings.instantVisitorsGift;
+
+        private static IEnumerable<CodeInstruction> TranspileLordToilVisitPointLeave(IEnumerable<CodeInstruction> instructions)
+        {
+            int n = 0;
+            foreach (var ci in instructions)
+            {
+                if (InstantVisitorsGiftField != null && ci.LoadsField(InstantVisitorsGiftField))
+                {
+                    yield return new CodeInstruction(OpCodes.Call, EffectiveInstantGiftMethod).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    n++;
+                }
+                else yield return ci;
+            }
+            if (n == 0)
+                Log.Warning("[MPCompat - Hospitality] LordToil_VisitPoint.Leave: 0 DebugSettings.instantVisitorsGift reads replaced.");
         }
 
         private static void LatePatch()

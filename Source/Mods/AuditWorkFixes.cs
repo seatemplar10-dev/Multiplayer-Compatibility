@@ -532,8 +532,18 @@ namespace Multiplayer.Compat
                     AuditWorkUtil.Patch(workRolesSetRolesM, me, prefix: nameof(PreWorkRolesSetRoles), label: "uirethemed.work WorkRoles.SetRoles");
                 if (workRolesForgetM != null)
                     AuditWorkUtil.Patch(workRolesForgetM, me, prefix: nameof(PreWorkRolesForget), label: "uirethemed.work WorkRoles.Forget");
+                if (workRolesT != null)
+                {
+                    var loadedGameM = AccessTools.DeclaredMethod(workRolesT, "LoadedGame", Type.EmptyTypes);
+                    AuditWorkUtil.Patch(loadedGameM, me, prefix: nameof(PreWorkRolesLoadedGame), prefixPriority: Priority.First, label: "uirethemed.work WorkRoles.LoadedGame");
+                }
 
-                Log.Message(AuditWorkUtil.Tag + "uirethemed.work: multifaction PlayerPawns tick fix + Hours/Tasks/Rescale/WorkRoles sync active");
+                var workTabT = AccessTools.TypeByName("UIRethemed.Work.WorkTab");
+                var toggleManualM = workTabT == null ? null : AccessTools.DeclaredMethod(workTabT, "ToggleManual", Type.EmptyTypes);
+                if (toggleManualM != null)
+                    AuditWorkUtil.Patch(toggleManualM, me, postfix: nameof(PostWorkTabToggleManual), label: "uirethemed.work WorkTab.ToggleManual");
+
+                Log.Message(AuditWorkUtil.Tag + "uirethemed.work: multifaction PlayerPawns tick fix + Hours/Tasks/Rescale/WorkRoles/ToggleManual sync active");
             }
             catch (Exception e)
             {
@@ -1043,6 +1053,21 @@ namespace Multiplayer.Compat
                 workRolesForgetM?.Invoke(wr, new object[] { templateId });
             workDataSetDirtyM?.Invoke(null, null);
             workFilterSetDirtyM?.Invoke(null, null);
+        }
+
+        private static bool PreWorkRolesLoadedGame() => !MP.IsInMultiplayer;
+
+        private static void PostWorkTabToggleManual()
+        {
+            if (!MP.IsInMultiplayer || !MP.IsExecutingSyncCommand)
+                return;
+
+            var ofPlayer = Faction.OfPlayerSilentFail;
+            foreach (Pawn p in PawnsFinder.AllMapsWorldAndTemporary_Alive)
+            {
+                if (p != null && p.Faction != null && p.Faction.IsPlayer && p.Faction != ofPlayer && p.workSettings != null)
+                    p.workSettings.Notify_UseWorkPrioritiesChanged();
+            }
         }
     }
 

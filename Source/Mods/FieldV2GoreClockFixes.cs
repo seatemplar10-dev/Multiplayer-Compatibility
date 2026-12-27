@@ -562,6 +562,40 @@ namespace Multiplayer.Compat
             Track2SMF.PatchPushPopRandMp(
                 AccessTools.DeclaredMethod("MusicManager.Patches.MusicManagerPlay_ChooseNextSong:Prefix"),
                 "MusicManager ChooseNextSong.Prefix");
+
+            var me = typeof(FieldV2MusicManagerRand);
+            var pre = new HarmonyMethod(me, nameof(PreMusicRand)) { priority = 801 };
+            var fin = new HarmonyMethod(me, nameof(FinMusicRand)) { priority = -2 };
+            int n = 0;
+            foreach (var name in new[] { "MusicUpdate", "CheckTransitions", "Stop", "PlayNextSongInSequence", "StartNewSong", "ChooseNextSong" })
+            {
+                var m = AccessTools.DeclaredMethod(typeof(MusicManagerPlay), name, Type.EmptyTypes);
+                if (m != null)
+                {
+                    MpCompat.harmony.Patch(m, prefix: pre, finalizer: fin);
+                    n++;
+                }
+            }
+            Log.Message($"[MPCompat - Cat3Rand] MusicManager: wrapped {n}/6 MusicManagerPlay methods with Priority 801/-2 Rand isolation.");
+        }
+
+        private static void PreMusicRand(out bool __state)
+        {
+            if (MP.IsInMultiplayer && UnityData.IsInMainThread)
+            {
+                Rand.PushState();
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
+
+        private static void FinMusicRand(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
         }
     }
 

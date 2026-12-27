@@ -57,9 +57,15 @@ namespace Multiplayer.Compat
 
         private static void RegisterAutoDoor()
         {
-            // FIXES row 388: Rim-Effect Renegade uses the VEF class; RimEffect.Building_AutoDoorLockable is the old mod's name.
-            var autoDoorType = AccessTools.TypeByName("VEF.Buildings.Building_AutoDoorLockable")
-                               ?? AccessTools.TypeByName("RimEffect.Building_AutoDoorLockable");
+            // FIXES row 388 + VEF-7: VEF.Buildings.Building_AutoDoorLockable is now registered unconditionally
+            // in VanillaExpandedFramework.cs; guard against double-registration when both mods are active.
+            if (VanillaExpandedFramework.AutoDoorLockableRegistered)
+                return;
+            if (VanillaExpandedFramework.RegisterVefAutoDoorLockable())
+                return;
+
+            // Legacy RimEffect.Building_AutoDoorLockable fallback
+            var autoDoorType = AccessTools.TypeByName("RimEffect.Building_AutoDoorLockable");
             if (autoDoorType == null)
             {
                 Log.Warning("MPCompat :: Rim-Effect Core: Building_AutoDoorLockable not found, the autodoor access gizmo stays unsynced (FIXES row 388)");

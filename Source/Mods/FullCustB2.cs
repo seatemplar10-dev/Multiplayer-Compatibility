@@ -60,20 +60,31 @@ namespace Multiplayer.Compat
             var t = AccessTools.TypeByName("UIRethemed.ColonistCard.CareButtons");
             if (t == null) { Log.Error(FullCustB2.LogB2 + "colonistcard: CareButtons not found"); return; }
             selfTendField = MpCompat.GetOrRegisterSyncField(typeof(Pawn_PlayerSettings), nameof(Pawn_PlayerSettings.selfTend));
-            FullCustB2.Patch(AccessTools.Method(t, "SelfTend"), nameof(PreSelfTend), nameof(Post), typeof(FullCuColonistCard), "colonistcard SelfTend");
+            var selfTendM = AccessTools.Method(t, "SelfTend");
+            if (selfTendM != null)
+                MpCompat.harmony.Patch(selfTendM,
+                    prefix: new HarmonyMethod(typeof(FullCuColonistCard), nameof(PreSelfTend)),
+                    finalizer: new HarmonyMethod(typeof(FullCuColonistCard), nameof(FinSelfTend)));
+            else
+                Log.Error(FullCustB2.LogB2 + "colonistcard SelfTend: target method not found");
             FullCustB2.Patch(AccessTools.Method(t, "MedicineOptions"), null, nameof(PostMedicineOptions), typeof(FullCuColonistCard), "colonistcard MedicineOptions");
             MP.RegisterSyncMethod(typeof(FullCuColonistCard), nameof(SetMedCare));
-            Log.Message(FullCustB2.LogB2 + "UI Rethemed Colonist Card: selfTend watch + medCare synced setter registered");
+            Log.Message(FullCustB2.LogB2 + "UI Rethemed Colonist Card: selfTend watch (finalizer-guarded) + medCare synced setter registered");
         }
 
-        static void PreSelfTend(Pawn pawn)
+        static void PreSelfTend(Pawn pawn, out bool __state)
         {
+            __state = false;
             if (!MP.IsInMultiplayer || pawn?.playerSettings == null) return;
             MP.WatchBegin();
             selfTendField.Watch(pawn.playerSettings);
+            __state = true;
         }
 
-        static void Post() => FullCustB2.WatchEnd();
+        static void FinSelfTend(bool __state)
+        {
+            if (__state) MP.WatchEnd();
+        }
 
         static void PostMedicineOptions(List<FloatMenuOption> __result, Pawn pawn)
         {
@@ -176,17 +187,94 @@ namespace Multiplayer.Compat
         static void Post() => FullCustB2.WatchEnd();
     }
 
-    /// <summary>Hospitality: GuestUtility.Adopt is reached unsynced from ChoiceLetter_GuestJoinRequest.Option_Accept (the Recruit path is already synced by the mod).</summary>
+    /// <summary>Hospitality: GuestUtility.Adopt is synced, and ChoiceLetter_GuestJoinRequest.Option_Accept runs DontGetUpset() + Adopt() + RemoveLetter() atomically inside one synced command (local camera jump only on clicking peer).</summary>
     [MpCompatFor("orion.hospitality")]
     class FullCuHospitalityAdopt
     {
+        static MethodInfo adoptM;
+        static MethodInfo dontGetUpsetM;
+        static FieldInfo letterGuestF;
+        static Type joinRequestLetterT;
+        static Type lordJobVisitColonyT;
+        static FieldInfo getUpsetWhenLostF;
+
         public FullCuHospitalityAdopt(ModContentPack mod)
         {
             var t = AccessTools.TypeByName("Hospitality.Utilities.GuestUtility");
-            var m = t == null ? null : AccessTools.Method(t, "Adopt");
-            if (m == null) { Log.Error(FullCustB2.LogB2 + "hospitality: GuestUtility.Adopt not found"); return; }
-            MP.RegisterSyncMethod(m);
-            Log.Message(FullCustB2.LogB2 + "Hospitality: GuestUtility.Adopt synced registered");
+            adoptM = t == null ? null : AccessTools.Method(t, "Adopt");
+            if (adoptM == null) { Log.Error(FullCustB2.LogB2 + "hospitality: GuestUtility.Adopt not found"); return; }
+            MP.RegisterSyncMethod(adoptM);
+
+            joinRequestLetterT = AccessTools.TypeByName("Hospitality.ChoiceLetter_GuestJoinRequest");
+            lordJobVisitColonyT = AccessTools.TypeByName("Hospitality.LordJob_VisitColony");
+            getUpsetWhenLostF = lordJobVisitColonyT == null ? null : AccessTools.Field(lordJobVisitColonyT, "getUpsetWhenLost");
+            if (joinRequestLetterT != null)
+            {
+                letterGuestF = AccessTools.Field(joinRequestLetterT, "guest");
+                dontGetUpsetM = AccessTools.DeclaredMethod(joinRequestLetterT, "DontGetUpset", Type.EmptyTypes);
+                MethodInfo acceptLambda = null;
+                try { acceptLambda = MpMethodUtil.GetLambda(joinRequestLetterT, "Option_Accept", MethodType.Getter, lambdaOrdinal: 0); }
+                catch { }
+
+                if (acceptLambda != null && letterGuestF != null && dontGetUpsetM != null && lordJobVisitColonyT != null && getUpsetWhenLostF != null)
+                {
+                    MP.RegisterSyncMethod(typeof(FullCuHospitalityAdopt), nameof(SyncAcceptGuestJoinRequest));
+                    MpCompat.harmony.Patch(acceptLambda, prefix: new HarmonyMethod(typeof(FullCuHospitalityAdopt), nameof(PreOptionAccept)) { priority = Priority.First });
+                    MpCompat.harmony.Patch(dontGetUpsetM, prefix: new HarmonyMethod(typeof(FullCuHospitalityAdopt), nameof(GuardDontGetUpset)) { priority = Priority.First });
+                }
+            }
+
+            Log.Message(FullCustB2.LogB2 + "Hospitality: GuestUtility.Adopt + ChoiceLetter_GuestJoinRequest.Option_Accept atomic sync registered");
+        }
+
+        static bool GuardDontGetUpset() => !MP.IsInMultiplayer || MP.IsExecutingSyncCommand;
+
+        static bool PreOptionAccept(ChoiceLetter __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || __instance == null)
+                return true;
+
+            var guest = letterGuestF?.GetValue(__instance) as Pawn;
+            if (guest != null && guest.Map != null)
+                CameraJumper.TryJump(guest.Position, guest.Map);
+            SyncAcceptGuestJoinRequest(__instance.ID, guest);
+            return false;
+        }
+
+        static void SyncAcceptGuestJoinRequest(int letterId, Pawn guest)
+        {
+            // LetterStack is per-PC (multifaction filters & local right-click dismiss). Look up the letter
+            // purely for optional local removal; NEVER return early when missing so every PC runs Adopt identically.
+            ChoiceLetter letter = null;
+            var letters = Find.LetterStack?.LettersListForReading;
+            if (letters != null)
+            {
+                for (int i = 0; i < letters.Count; i++)
+                {
+                    if (letters[i] is ChoiceLetter cl && cl.ID == letterId && joinRequestLetterT.IsInstanceOfType(cl))
+                    {
+                        letter = cl;
+                        break;
+                    }
+                }
+            }
+
+            var resolvedGuest = guest ?? (letter != null ? letterGuestF?.GetValue(letter) as Pawn : null);
+            if (resolvedGuest == null || resolvedGuest.Dead || resolvedGuest.Destroyed
+                || (resolvedGuest.Faction != null && resolvedGuest.Faction.IsPlayer))
+            {
+                if (letter != null) Find.LetterStack.RemoveLetter(letter);
+                return;
+            }
+
+            var lord = Verse.AI.Group.LordUtility.GetLord(resolvedGuest);
+            if (lord != null && lord.ownedPawns != null && lord.ownedPawns.Count == 1
+                && lordJobVisitColonyT != null && lordJobVisitColonyT.IsInstanceOfType(lord.LordJob))
+            {
+                getUpsetWhenLostF?.SetValue(lord.LordJob, false);
+            }
+            adoptM?.Invoke(null, new object[] { resolvedGuest });
+            if (letter != null) Find.LetterStack.RemoveLetter(letter);
         }
     }
 
