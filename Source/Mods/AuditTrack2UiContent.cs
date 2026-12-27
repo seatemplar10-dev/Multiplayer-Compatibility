@@ -2886,14 +2886,21 @@ namespace Multiplayer.Compat
                     bankSilverRepF = AccessTools.Field(bankType, "SilverDepositRepeat");
                     bankGoldRepF = AccessTools.Field(bankType, "GoldDepositRepeat");
 
-                    MP.RegisterSyncMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(SyncBankAction)).CancelIfAnyArgNull();
-                    if (stopSilverM != null) h.Patch(stopSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopSilver)));
-                    if (stopGoldM != null) h.Patch(stopGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopGold)));
-                    if (addSilverM != null) h.Patch(addSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddSilver)));
-                    if (addGoldM != null) h.Patch(addGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddGold)));
-                    if (remSilverM != null) h.Patch(remSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreRemSilver)));
-                    if (remGoldM != null) h.Patch(remGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreRemGold)));
-                    patched++;
+                    int bankMethodsPatched = 0;
+                    if (stopSilverM != null || stopGoldM != null || addSilverM != null || addGoldM != null || remSilverM != null || remGoldM != null)
+                    {
+                        MP.RegisterSyncMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(SyncBankAction)).CancelIfAnyArgNull();
+                        if (stopSilverM != null) { h.Patch(stopSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopSilver))); bankMethodsPatched++; }
+                        if (stopGoldM != null) { h.Patch(stopGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopGold))); bankMethodsPatched++; }
+                        if (addSilverM != null) { h.Patch(addSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddSilver))); bankMethodsPatched++; }
+                        if (addGoldM != null) { h.Patch(addGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddGold))); bankMethodsPatched++; }
+                        if (remSilverM != null) { h.Patch(remSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreRemSilver))); bankMethodsPatched++; }
+                        if (remGoldM != null) { h.Patch(remGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreRemGold))); bankMethodsPatched++; }
+                    }
+                    if (bankMethodsPatched > 0)
+                        patched++;
+                    else
+                        Track2UiLog.Warn("VOE Additional Outposts", "Outpost_Bank action methods not found (0/6 patched)");
 
                     if (bankTabType != null && bankSilverMpF != null && bankGoldMpF != null && bankSilverDurF != null && bankGoldDurF != null && bankSilverRepF != null && bankGoldRepF != null)
                     {
@@ -6234,11 +6241,18 @@ namespace Multiplayer.Compat
 
                     if (fsForM != null && fsPawnF != null && fsHemF != null && fsGenesF != null && fsOvumF != null)
                     {
-                        MP.RegisterSyncMethod(typeof(AuditT2_IvfEquality), nameof(SyncFarmFlag)).CancelIfAnyArgNull();
-                        if (updHemM != null) h.Patch(updHemM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdHem)));
-                        if (updGenesM != null) h.Patch(updGenesM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdGenes)));
-                        if (updOvumM != null) h.Patch(updOvumM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdOvum)));
-                        patched++;
+                        int ivfUpdPatched = 0;
+                        if (updHemM != null || updGenesM != null || updOvumM != null)
+                        {
+                            MP.RegisterSyncMethod(typeof(AuditT2_IvfEquality), nameof(SyncFarmFlag)).CancelIfAnyArgNull();
+                            if (updHemM != null) { h.Patch(updHemM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdHem))); ivfUpdPatched++; }
+                            if (updGenesM != null) { h.Patch(updGenesM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdGenes))); ivfUpdPatched++; }
+                            if (updOvumM != null) { h.Patch(updOvumM, prefix: new HarmonyMethod(typeof(AuditT2_IvfEquality), nameof(PreUpdOvum))); ivfUpdPatched++; }
+                        }
+                        if (ivfUpdPatched > 0)
+                            patched++;
+                        else
+                            Track2UiLog.Warn("IVF Equality", "FarmState Update* methods not found (0/3 patched)");
                     }
                 }
 

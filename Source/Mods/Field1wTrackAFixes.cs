@@ -597,50 +597,5 @@ namespace Multiplayer.Compat
         }
     }
 
-    // =========================================================================
-    // 5. Vanilla Events Expanded DeepSnow.Destroy (S4-17, MED)
-    //    Replaces Find.CurrentMap with this.Map so snow melts on its own map.
-    // =========================================================================
-    [MpCompatFor("VanillaExpanded.VEE")]
-    public class Field1wVeeDeepSnow
-    {
-        private static int replacedCount;
-
-        public Field1wVeeDeepSnow(ModContentPack mod)
-        {
-            try
-            {
-                MethodInfo mDestroy = AccessTools.DeclaredMethod("VEE.DeepSnow:Destroy", new[] { typeof(DestroyMode) });
-                if (mDestroy == null) return;
-
-                replacedCount = 0;
-                MpCompat.harmony.Patch(mDestroy, transpiler: new HarmonyMethod(typeof(Field1wVeeDeepSnow), nameof(TranspileDestroy)));
-                Log.Message($"[MPCompat - FIELD1w] VEE.DeepSnow.Destroy Find.CurrentMap -> this.Map active (replaced={replacedCount}, S4-17).");
-            }
-            catch (Exception ex)
-            {
-                Log.Warning("[MPCompat - FIELD1w] VEE.DeepSnow.Destroy patch failed: " + ex.Message);
-            }
-        }
-
-        private static IEnumerable<CodeInstruction> TranspileDestroy(IEnumerable<CodeInstruction> instructions)
-        {
-            MethodInfo mCurrentMap = AccessTools.PropertyGetter(typeof(Find), nameof(Find.CurrentMap));
-            MethodInfo mThingMap = AccessTools.PropertyGetter(typeof(Thing), nameof(Thing.Map));
-            foreach (CodeInstruction ci in instructions)
-            {
-                if (ci.Calls(mCurrentMap))
-                {
-                    replacedCount++;
-                    var ldThis = new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
-                    yield return ldThis;
-                    yield return new CodeInstruction(OpCodes.Call, mThingMap);
-                }
-                else
-                {
-                    yield return ci;
-                }
-            }
-        }
-    }
+    // Note: VEE.DeepSnow.Destroy (Find.CurrentMap -> this.Map) is handled by AuditTrack2SimTicks.Track2VeeDeepSnow.
 }

@@ -14,10 +14,10 @@ namespace Multiplayer.Compat
     /// <summary>
     /// Wave 1 Platform Determinism fixes (RimWorld 1.7 / .NET 10 CoreCLR + VehicleFramework + Graphic.MatSingle).
     ///
-    /// 1. CoreCLR Def.ResolveDefNameHash():
-    ///    On .NET 10 CoreCLR, string.GetHashCode() is randomized per process launch.
-    ///    Patching ResolveDefNameHash() synchronously inside MpCompat(ModContentPack) (CreateModClasses, BEFORE LoadModXML)
-    ///    gives every Def a deterministic defNameHash across all peers before any Dictionary&lt;Def, T&gt; or HashSet&lt;Def&gt; is built.
+    /// 1. CoreCLR Def.ResolveDefNameHash() + Def hash self-check:
+    ///    WaylithClr.MonoStringHashCode is enabled in RimWorld.runtimeconfig.json on 1.7.5028, making string.GetHashCode()
+    ///    stable on Waylith, while patching ResolveDefNameHash() to GenText.StableStringHash + post-load zero-hash repair +
+    ///    taranchuk_nomadcrafting.CloneRecipe guarantees deterministic defNameHash across runtimes and repairs zero-hash defs.
     /// 2. MP-only Graphic_{Random,Cluster,Flicker}.get_MatSingle RNG isolation (Desync-10 universal fix, zero SP overhead).
     /// 3. Explicit defName.GetHashCode() (emitted as callvirt Object::GetHashCode()) RNG seeds in MIM40k Asuryani Path &amp;
     ///    BetterTradersGuild -> GenText.StableStringHash.

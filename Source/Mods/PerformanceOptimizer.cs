@@ -111,6 +111,12 @@ namespace Multiplayer.Compat
                     tickingGetter = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), ticking);
                 else
                     Log.Error("Couldn't find Multiplayer.Client.Multiplayer:Ticking, Performance Optimizer's cache split falls back to MP.InInterface and will likely cause desyncs while windows update outside the interface.");
+
+                var simLongEvent = AccessTools.Property(AccessTools.TypeByName("Multiplayer.Client.Patches.SimGuards"), "SimulatingLongEvent")?.GetGetMethod(true);
+                if (simLongEvent != null)
+                    simulatingLongEventGetter = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), simLongEvent);
+                else
+                    Log.Warning("MPCompat :: PerformanceOptimizer couldn't find SimGuards:SimulatingLongEvent; Settle mapgen will not count as simulation for PO caches.");
             }
 
             // Late patch, needs to run after Performance Optimizer init call.
@@ -348,9 +354,11 @@ namespace Multiplayer.Compat
         }
 
         private static Func<bool> tickingGetter;
+        private static Func<bool> simulatingLongEventGetter;
 
-        // The simulation is decided POSITIVELY: Multiplayer.Ticking (a map, the world or the constant ticker is ticking) or a synced command is
-        // executing. MP.InInterface is NOT the opposite of that: it is also false while a long event runs, while Multiplayer.reloading is set and
+        // The simulation is decided POSITIVELY: Multiplayer.Ticking (a map, the world or the constant ticker is ticking),
+        // a synced command is executing, or a guarded simulation long event (e.g. Settle mapgen) is running on this thread.
+        // MP.InInterface is NOT the opposite of that: it is also false while a long event runs, while Multiplayer.reloading is set and
         // outside ProgramState.Playing, but windows still run their WindowUpdate/OnGUI code then (Moody's DataCache.UpdateCache during the join-point
         // reload: lab runs mp43p/mp44p, FIXES rows 23/28/34). With "!InInterface = simulation" every such UI query was served from the SIMULATION
         // cache on the windowed host only (the headless arbiter has no windows), so the host's caches held UI-time values and refresh ticks the arbiter's
@@ -360,6 +368,8 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer)
                 return true;
             if (MP.IsExecutingSyncCommand)
+                return true;
+            if (simulatingLongEventGetter != null && simulatingLongEventGetter())
                 return true;
             // Without the getter fall back to the old rule (every non-interface context counts as simulation)
             return tickingGetter != null ? tickingGetter() : !MP.InInterface;

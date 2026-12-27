@@ -95,8 +95,10 @@ namespace Multiplayer.Compat
             if (!LabOff.Row(528))
             {
                 if (incr != null) harmony.Patch(incr, transpiler: new HarmonyMethod(typeof(TribalsEraTick), nameof(FireTranspiler)));
+                else Log.Warning(logPrefix + "row 528: GameComponent_Tribals.IncrementLargeFireCounter not found, fire counter transpiler skipped");
                 if (tick != null) harmony.Patch(tick, transpiler: new HarmonyMethod(typeof(TribalsEraTick), nameof(TickTranspiler)));
-                Log.Message(logPrefix + "row 528: the large fire counter uses the world tick (AsyncWorldTimeComp.worldTicks) on both sides in multiplayer");
+                if (incr != null || tick != null)
+                    Log.Message(logPrefix + "row 528: the large fire counter uses the world tick (AsyncWorldTimeComp.worldTicks) on both sides in multiplayer");
             }
 
             if (!LabOff.Row(529))

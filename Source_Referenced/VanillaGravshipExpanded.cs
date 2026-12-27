@@ -26,8 +26,8 @@ namespace Multiplayer.Compat
         // Flag to preserve VGE state during our SyncedGravshipTileSelected flow
         private static bool inSyncedTileSelectedFlow;
 
-        // Gizmo_OxygenProvider sync field (#880 workaround)
-        private static ISyncField oxygenTargetValuePctField;
+        // Gizmo_OxygenProvider sync field (direct on CompApparelOxygenProvider.rechargeAtCharges)
+        private static ISyncField oxygenRechargeAtChargesField;
 
         // VGE launch flow — MP internals (not publicized, reached via reflection)
         private static Action<PlanetTile> closeGravshipSession;
@@ -341,20 +341,23 @@ namespace Multiplayer.Compat
             {
                 MP.RegisterSyncMethod(AccessTools.PropertySetter(typeof(CompApparelOxygenProvider), nameof(CompApparelOxygenProvider.AutomaticRechargeEnabled)));
 
-                oxygenTargetValuePctField = MP.RegisterSyncField(typeof(Gizmo_OxygenProvider), "targetValuePct").SetBufferChanges();
-
-                // MP issue #880 workaround: RegisterSyncField resolves targetType via ReflectedType,
-                // which returns Gizmo_Slider (the base declaring "targetValuePct"), not Gizmo_OxygenProvider.
-                // Rewrite the private targetType field so Watch() matches our subclass instance.
-                AccessTools.Field(oxygenTargetValuePctField.GetType(), "targetType")
-                    .SetValue(oxygenTargetValuePctField, typeof(Gizmo_OxygenProvider));
-
-                MP.RegisterSyncWorker<Gizmo_Slider>(SyncOxygenGizmo, typeof(Gizmo_OxygenProvider));
+                // VGE 1.7 constructs a fresh Gizmo_OxygenProvider(this) per call (no cached oxygenConfigurationGizmo field).
+                // Watch CompApparelOxygenProvider.rechargeAtCharges directly on the ThingComp (natively syncable, buffered while dragging).
+                oxygenRechargeAtChargesField = MP.RegisterSyncField(typeof(CompApparelOxygenProvider), nameof(CompApparelOxygenProvider.rechargeAtCharges)).SetBufferChanges();
 
                 MpCompat.harmony.Patch(
                     AccessTools.DeclaredMethod(typeof(Gizmo_Slider), nameof(Gizmo_Slider.GizmoOnGUI)),
                     prefix: new HarmonyMethod(typeof(VanillaGravshipExpanded), nameof(PreOxygenGizmoOnGUI)),
-                    postfix: new HarmonyMethod(typeof(VanillaGravshipExpanded), nameof(PostOxygenGizmoOnGUI)));
+                    finalizer: new HarmonyMethod(typeof(VanillaGravshipExpanded), nameof(PostOxygenGizmoOnGUI)));
+
+                // Reset unsaved static throttle state on CompApparelOxygenProvider across loads/rejoins and map/world clears.
+                var loadGameM = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.LoadGame), Type.EmptyTypes);
+                if (loadGameM != null)
+                    MpCompat.harmony.Patch(loadGameM, prefix: new HarmonyMethod(typeof(VanillaGravshipExpanded), nameof(PreResetOxygenProviderStatics)));
+
+                var clearMapsM = AccessTools.DeclaredMethod(typeof(Verse.Profile.MemoryUtility), nameof(Verse.Profile.MemoryUtility.ClearAllMapsAndWorld), Type.EmptyTypes);
+                if (clearMapsM != null)
+                    MpCompat.harmony.Patch(clearMapsM, prefix: new HarmonyMethod(typeof(VanillaGravshipExpanded), nameof(PreResetOxygenProviderStatics)));
             }
 
             #endregion
@@ -666,34 +669,27 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static void PreOxygenGizmoOnGUI(Gizmo_Slider __instance)
+        private static void PreResetOxygenProviderStatics()
         {
-            if (!MP.IsInMultiplayer || __instance.GetType() != typeof(Gizmo_OxygenProvider))
+            CompApparelOxygenProvider.LastCheckTick = -1;
+            CompApparelOxygenProvider.LastCheckPawn = null;
+        }
+
+        private static void PreOxygenGizmoOnGUI(Gizmo_Slider __instance, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || __instance is not Gizmo_OxygenProvider oxGizmo || oxGizmo.oxygenProvider == null)
                 return;
 
             MP.WatchBegin();
-            oxygenTargetValuePctField.Watch(__instance);
+            __state = true;
+            oxygenRechargeAtChargesField.Watch(oxGizmo.oxygenProvider);
         }
 
-        private static void PostOxygenGizmoOnGUI(Gizmo_Slider __instance)
+        private static void PostOxygenGizmoOnGUI(bool __state)
         {
-            if (!MP.IsInMultiplayer || __instance.GetType() != typeof(Gizmo_OxygenProvider))
-                return;
-
-            MP.WatchEnd();
-        }
-
-        private static void SyncOxygenGizmo(SyncWorker sync, ref Gizmo_Slider gizmo)
-        {
-            if (sync.isWriting)
-            {
-                sync.Write<ThingComp>(((Gizmo_OxygenProvider)gizmo).oxygenProvider);
-            }
-            else
-            {
-                var comp = (CompApparelOxygenProvider)sync.Read<ThingComp>();
-                gizmo = comp.oxygenConfigurationGizmo;
-            }
+            if (__state)
+                MP.WatchEnd();
         }
 
         /// <summary>
