@@ -39,6 +39,8 @@ namespace Multiplayer.Compat
         {
             Patch();
             PatchSurgeryBill();
+            PatchLevyAspirantsPermit();
+            PatchFailedImplantationDialog();
         }
 
         internal static void Patch()
@@ -229,6 +231,241 @@ namespace Multiplayer.Compat
             if (entry != null) entry.resolved = true;
             (chapter ? chapterCreateBill : vialCreateBill).Invoke(null, new object[] { pawn, recipe, part, arg });
             if (entry?.dialog != null && Current.Root?.uiRoot?.windows?.IsOpen(entry.dialog) == true) entry.dialog.Close(false);
+        }
+
+        // ---- Wave 3A MF-1: RoyalTitlePermitWorker_LevyAspirants.OrderForceTarget ----
+        private static Type levyPermitType;
+        private static FieldInfo fLevyCaller, fLevyMap, fLevyFree, fLevyFaction;
+
+        internal static void PatchLevyAspirantsPermit()
+        {
+            try
+            {
+                levyPermitType = AccessTools.TypeByName("Genes40k.RoyalTitlePermitWorker_LevyAspirants");
+                if (levyPermitType == null)
+                    return;
+
+                fLevyCaller = AccessTools.Field(typeof(RoyalTitlePermitWorker_Targeted), "caller");
+                fLevyMap = AccessTools.Field(typeof(RoyalTitlePermitWorker_Targeted), "map");
+                fLevyFree = AccessTools.Field(typeof(RoyalTitlePermitWorker_Targeted), "free");
+                fLevyFaction = AccessTools.DeclaredField(levyPermitType, "faction");
+                var mOrder = AccessTools.DeclaredMethod(levyPermitType, "OrderForceTarget", new[] { typeof(LocalTargetInfo) });
+                if (mOrder == null || fLevyCaller == null || fLevyMap == null || fLevyFree == null || fLevyFaction == null)
+                {
+                    Log.Error(LogPrefix + "Wave3A MF-1: RoyalTitlePermitWorker_LevyAspirants.OrderForceTarget or fields not found.");
+                    return;
+                }
+
+                MP.RegisterSyncMethod(typeof(RimDark40kSerfOath), nameof(SyncLevyOrder));
+                MpCompat.harmony.Patch(mOrder, prefix: new HarmonyMethod(typeof(RimDark40kSerfOath), nameof(PreLevyOrder)));
+                Log.Message(LogPrefix + "Wave3A MF-1: RoyalTitlePermitWorker_LevyAspirants.OrderForceTarget synced.");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(LogPrefix + "Wave3A MF-1 init failed: " + ex);
+            }
+        }
+
+        private static bool PreLevyOrder(RoyalTitlePermitWorker_Targeted __instance, LocalTargetInfo target)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null)
+                return true;
+            var caller = fLevyCaller?.GetValue(__instance) as Pawn;
+            var map = fLevyMap?.GetValue(__instance) as Map;
+            bool free = fLevyFree != null && (bool)fLevyFree.GetValue(__instance);
+            var faction = fLevyFaction?.GetValue(__instance) as Faction;
+            SyncLevyOrder(__instance.def, caller, map, faction, free, target);
+            return false;
+        }
+
+        private static void SyncLevyOrder(RoyalTitlePermitDef permitDef, Pawn caller, Map map, Faction faction, bool free, LocalTargetInfo target)
+        {
+            var worker = permitDef?.Worker as RoyalTitlePermitWorker_Targeted;
+            if (worker == null || levyPermitType == null || !levyPermitType.IsInstanceOfType(worker) || caller == null || caller.Destroyed || map == null || faction == null)
+                return;
+            var permit = caller.royalty?.GetPermit(permitDef, faction);
+            if (permit == null)
+                return;
+            if (free)
+            {
+                if (permit.OnCooldown)
+                    return;
+            }
+            else
+            {
+                int cost = permitDef.royalAid?.favorCost ?? 0;
+                if (caller.royalty.GetFavor(faction) < cost)
+                    return;
+            }
+            var prevCaller = fLevyCaller?.GetValue(worker);
+            var prevMap = fLevyMap?.GetValue(worker);
+            var prevFree = fLevyFree?.GetValue(worker);
+            var prevFaction = fLevyFaction?.GetValue(worker);
+            fLevyCaller?.SetValue(worker, caller);
+            fLevyMap?.SetValue(worker, map);
+            fLevyFree?.SetValue(worker, free);
+            fLevyFaction?.SetValue(worker, faction);
+            bool pushed = FieldV2NewModsUtil.TryPushOwner(caller.Faction, map, out var pushedMap);
+            try { worker.OrderForceTarget(target); }
+            finally
+            {
+                FieldV2NewModsUtil.SafePop(pushed, pushedMap);
+                fLevyCaller?.SetValue(worker, prevCaller);
+                fLevyMap?.SetValue(worker, prevMap);
+                fLevyFree?.SetValue(worker, prevFree);
+                fLevyFaction?.SetValue(worker, prevFaction);
+            }
+        }
+
+        // ---- Wave 3A MF-2: SerfUtility.TrySurviveFailedImplantation dialog sync ----
+        private sealed class FailedImplantEntry
+        {
+            public Game game;
+            public int pawnId;
+            public int seq;
+            public bool resolved;
+        }
+
+        private static readonly List<FailedImplantEntry> failedImplantEntries = new List<FailedImplantEntry>();
+        private static MethodInfo mGainMemory;
+        private static FieldInfo fThoughtStillServe, fThoughtFailedImplant, fFailedImplantPawn;
+
+        internal static void PatchFailedImplantationDialog()
+        {
+            try
+            {
+                var serfT = AccessTools.TypeByName("Genes40k.SerfUtility");
+                var defOfT = AccessTools.TypeByName("Genes40k.Genes40kDefOf");
+                if (serfT == null)
+                    return;
+
+                if (makeSerf == null) makeSerf = AccessTools.DeclaredMethod(serfT, "MakeSerf", new[] { typeof(Pawn) });
+                if (isSerf == null) isSerf = AccessTools.DeclaredMethod(serfT, "IsSerf", new[] { typeof(Pawn) });
+                mGainMemory = AccessTools.DeclaredMethod(serfT, "GainMemory", new[] { typeof(Pawn), typeof(ThoughtDef) });
+                var mTrySurvive = AccessTools.DeclaredMethod(serfT, "TrySurviveFailedImplantation", new[] { typeof(Pawn) });
+                fThoughtStillServe = defOfT == null ? null : AccessTools.Field(defOfT, "BEWH_SerfStillServe");
+                fThoughtFailedImplant = defOfT == null ? null : AccessTools.Field(defOfT, "BEWH_FailedImplantation");
+
+                var lambdas = new List<MethodInfo>();
+                for (int i = 0; i < 2; i++)
+                {
+                    MethodInfo lm = null;
+                    try { lm = MpMethodUtil.GetLambda(serfT, "TrySurviveFailedImplantation", lambdaOrdinal: i); }
+                    catch { }
+                    if (lm != null && lm.ReturnType == typeof(void) && lm.GetParameters().Length == 0 && !lm.IsStatic)
+                    {
+                        var pf = AccessTools.Field(lm.DeclaringType, "pawn");
+                        if (pf != null)
+                        {
+                            fFailedImplantPawn = pf;
+                            lambdas.Add(lm);
+                        }
+                    }
+                }
+
+                if (makeSerf == null || mGainMemory == null || mTrySurvive == null || lambdas.Count != 2
+                    || fThoughtStillServe == null || fThoughtFailedImplant == null || fFailedImplantPawn == null)
+                {
+                    Log.Error(LogPrefix + "Wave3A MF-2: TrySurviveFailedImplantation lambdas or helpers not found.");
+                    return;
+                }
+
+                MP.RegisterSyncMethod(typeof(RimDark40kSerfOath), nameof(SyncedFailedImplant));
+                MpCompat.harmony.Patch(mTrySurvive, postfix: new HarmonyMethod(typeof(RimDark40kSerfOath), nameof(PostTrySurviveFailedImplantation)));
+                MpCompat.harmony.Patch(lambdas[0], prefix: new HarmonyMethod(typeof(RimDark40kSerfOath), nameof(PreFailedImplantAccept)));
+                MpCompat.harmony.Patch(lambdas[1], prefix: new HarmonyMethod(typeof(RimDark40kSerfOath), nameof(PreFailedImplantRefuse)));
+                Track2SMF.RegisterReset(() => failedImplantEntries.Clear());
+                Log.Message(LogPrefix + "Wave3A MF-2: SerfUtility.TrySurviveFailedImplantation dialog synced.");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(LogPrefix + "Wave3A MF-2 init failed: " + ex);
+            }
+        }
+
+        private static void PostTrySurviveFailedImplantation(Pawn pawn, bool __result)
+        {
+            if (!MP.IsInMultiplayer || !__result || pawn == null)
+                return;
+            var game = Current.Game;
+            failedImplantEntries.RemoveAll(e => !ReferenceEquals(e.game, game));
+            int seq = 0;
+            for (int i = 0; i < failedImplantEntries.Count; i++)
+            {
+                if (failedImplantEntries[i].pawnId == pawn.thingIDNumber)
+                    seq++;
+            }
+            failedImplantEntries.Add(new FailedImplantEntry { game = game, pawnId = pawn.thingIDNumber, seq = seq, resolved = false });
+            if (failedImplantEntries.Count > 64)
+                failedImplantEntries.RemoveAt(0);
+        }
+
+        private static Pawn FailedImplantPawnOf(object closure)
+            => closure == null ? null : (fFailedImplantPawn != null && fFailedImplantPawn.DeclaringType.IsInstanceOfType(closure) ? fFailedImplantPawn.GetValue(closure) as Pawn : null);
+
+        private static bool PreFailedImplantAccept(object __instance) => OnFailedImplantClick(__instance, true);
+        private static bool PreFailedImplantRefuse(object __instance) => OnFailedImplantClick(__instance, false);
+
+        private static bool OnFailedImplantClick(object closure, bool accept)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand)
+                return true;
+            var pawn = FailedImplantPawnOf(closure);
+            if (pawn == null)
+                return true;
+            SyncedFailedImplant(pawn, accept);
+            return false;
+        }
+
+        private static void SyncedFailedImplant(Pawn pawn, bool accept)
+        {
+            if (pawn == null || pawn.Destroyed)
+                return;
+
+            var game = Current.Game;
+            failedImplantEntries.RemoveAll(e => !ReferenceEquals(e.game, game));
+            FailedImplantEntry pending = null;
+            bool hadAnyForPawn = false;
+            for (int i = 0; i < failedImplantEntries.Count; i++)
+            {
+                var e = failedImplantEntries[i];
+                if (e.pawnId == pawn.thingIDNumber)
+                {
+                    hadAnyForPawn = true;
+                    if (!e.resolved)
+                    {
+                        pending = e;
+                        break;
+                    }
+                }
+            }
+            if (hadAnyForPawn && pending == null)
+                return;
+            if (!hadAnyForPawn && isSerf != null && (bool)isSerf.Invoke(null, new object[] { pawn }))
+                return;
+
+            if (pending != null)
+                pending.resolved = true;
+
+            if (accept)
+            {
+                makeSerf.Invoke(null, new object[] { pawn });
+                var td = fThoughtStillServe.GetValue(null) as ThoughtDef;
+                if (td != null) mGainMemory.Invoke(null, new object[] { pawn, td });
+            }
+            else
+            {
+                var td = fThoughtFailedImplant.GetValue(null) as ThoughtDef;
+                if (td != null) mGainMemory.Invoke(null, new object[] { pawn, td });
+            }
+
+            var windows = Current.Root?.uiRoot?.windows?.Windows;
+            if (windows == null) return;
+            foreach (var window in new List<Window>(windows))
+            {
+                if (window is Dialog_MessageBox box && box.buttonAAction?.Target != null && ReferenceEquals(FailedImplantPawnOf(box.buttonAAction.Target), pawn))
+                    box.Close(false);
+            }
         }
     }
 }

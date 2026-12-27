@@ -53,6 +53,24 @@ namespace Multiplayer.Compat
         private static PropertyInfo core40kModSettingsP;
         private static FieldInfo notifyOnRankEligibilityF;
 
+        // Wave 3A FC-1: GeneVariantAvailabilityNotifier
+        private static FieldInfo geneSweepIndexF;
+        private static FieldInfo geneSweepPawnsF;
+        private static MethodInfo geneCheckPawnM;
+        private static FieldInfo notifyOnGeneVariantF;
+
+        // Wave 3A FC-3: Gizmo_AmmoChanger
+        private static Type ammoChangerCompType;
+        private static FieldInfo fGizmoMergedComps;
+        private static FieldInfo fChangeAmmoJobDef;
+        private static PropertyInfo pAmmoCurProj;
+        private static PropertyInfo pAmmoPawn;
+        private static PropertyInfo pAmmoWeapon;
+        private static MethodInfo mAmmoSetNextProj;
+
+        // Wave 3A FC-4: GameComponent_RankInfo.EnsureHeldRankCounts UI dirty-flag restore
+        private static FieldInfo fHeldRankCountsDirty;
+
         private sealed class FactionCountCache
         {
             public int Tick = -1;
@@ -69,7 +87,10 @@ namespace Multiplayer.Compat
                 ("Chance to add each gene (dormant)", () => PatchSystemRand("Core40k.Gene_ChanceToAddEachGene", "SelectGeneToGive", true)),
                 ("Gender distribution (dormant)", () => PatchSystemRand("Core40k.GenderDistributionPatch", "Postfix", true)),
                 ("RankEligibilityNotifier multifaction & reset", PatchRankEligibilityNotifier),
-                ("GameComponent_RankInfo per-faction colonist count cache (J1-05)", PatchRankInfoColonistCache));
+                ("GameComponent_RankInfo per-faction colonist count cache (J1-05)", PatchRankInfoColonistCache),
+                ("Wave3A FC-1 GeneVariantAvailabilityNotifier deterministic slice & reset", PatchGeneVariantNotifier),
+                ("Wave3A FC-3 Gizmo_AmmoChanger.OrderAmmoChange sync", PatchAmmoChangerGizmo),
+                ("Wave3A FC-4 GameComponent_RankInfo.EnsureHeldRankCounts UI dirty restore", PatchRankInfoUiDirtyGuard));
         }
 
         private static void PatchRankInfoColonistCache()
@@ -299,6 +320,205 @@ namespace Multiplayer.Compat
                 RimDark40kRng.PatchSite(LogPrefix, method, true);
                 RimDark40kRng.PatchWeightedSelectionCaller(LogPrefix, method);
             }
+        }
+
+        // ---- Wave 3A FC-1: GeneVariantAvailabilityNotifier ----
+        private static void PatchGeneVariantNotifier()
+        {
+            var notifierT = AccessTools.TypeByName("Core40k.GeneVariantAvailabilityNotifier");
+            if (notifierT == null) return;
+            geneCheckPawnM = AccessTools.DeclaredMethod(notifierT, "CheckPawn", new[] { typeof(Pawn), typeof(bool) });
+            if (geneCheckPawnM != null)
+            {
+                MpCompat.harmony.Patch(geneCheckPawnM,
+                    prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreCheckPawn)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(RimDark40kFramework), nameof(FinCheckPawn)));
+            }
+            geneSweepIndexF = AccessTools.DeclaredField(notifierT, "sweepIndex");
+            geneSweepPawnsF = AccessTools.DeclaredField(notifierT, "sweepPawns");
+
+            if (core40kModSettingsP == null)
+            {
+                var utilsT = AccessTools.TypeByName("Core40k.Core40kUtils");
+                core40kModSettingsP = utilsT == null ? null : AccessTools.Property(utilsT, "ModSettings");
+            }
+            notifyOnGeneVariantF = core40kModSettingsP?.PropertyType == null
+                ? null
+                : AccessTools.Field(core40kModSettingsP.PropertyType, "notifyOnGeneVariantAvailability");
+
+            var tickM = AccessTools.DeclaredMethod(notifierT, "Tick", Type.EmptyTypes);
+            var seedM = AccessTools.DeclaredMethod(notifierT, "SeedBaseline", Type.EmptyTypes);
+            if (tickM != null && geneCheckPawnM != null)
+                MpCompat.harmony.Patch(tickM, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreGeneNotifierTick)) { priority = Priority.First });
+            if (seedM != null && geneCheckPawnM != null)
+                MpCompat.harmony.Patch(seedM, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreGeneNotifierSeedBaseline)) { priority = Priority.First });
+
+            Track2SMF.RegisterReset(() =>
+            {
+                try
+                {
+                    geneSweepIndexF?.SetValue(null, 0);
+                    (geneSweepPawnsF?.GetValue(null) as IList)?.Clear();
+                }
+                catch { }
+            });
+            Log.Message(LogPrefix + "Wave3A FC-1: GeneVariantAvailabilityNotifier deterministic slice + reset active.");
+        }
+
+        private static bool ShouldAnnounceGeneVariant()
+        {
+            try
+            {
+                object settings = core40kModSettingsP?.GetValue(null);
+                if (settings != null && notifyOnGeneVariantF != null)
+                    return (bool)notifyOnGeneVariantF.GetValue(settings);
+            }
+            catch { }
+            return true;
+        }
+
+        private static bool PreGeneNotifierTick()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (!ModsConfig.BiotechActive || Find.TickManager == null || Find.TickManager.TicksGame % 50 != 0)
+                return false;
+
+            int slice = (Find.TickManager.TicksGame / 50) % 25;
+            var pawns = CollectAllRealPlayerColonists(excludeCryptosleep: true);
+            if (pawns.Count == 0)
+                return false;
+
+            int perSlice = (pawns.Count + 25 - 1) / 25;
+            int start = slice * perSlice;
+            if (start >= pawns.Count)
+                return false;
+            int end = Math.Min(start + perSlice, pawns.Count);
+
+            bool announce = ShouldAnnounceGeneVariant();
+            for (int i = start; i < end; i++)
+            {
+                Pawn p = pawns[i];
+                if (p != null && !p.Dead && !p.Destroyed)
+                    geneCheckPawnM.Invoke(null, new object[] { p, announce });
+            }
+            return false;
+        }
+
+        private static bool PreGeneNotifierSeedBaseline()
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (!ModsConfig.BiotechActive)
+                return false;
+            var pawns = CollectAllRealPlayerColonists(excludeCryptosleep: false);
+            for (int i = 0; i < pawns.Count; i++)
+                geneCheckPawnM.Invoke(null, new object[] { pawns[i], false });
+            return false;
+        }
+
+        // ---- Wave 3A FC-3: Gizmo_AmmoChanger.OrderAmmoChange ----
+        private static void PatchAmmoChangerGizmo()
+        {
+            var gizmoT = AccessTools.TypeByName("Core40k.Gizmo_AmmoChanger");
+            ammoChangerCompType = AccessTools.TypeByName("Core40k.Comp_AmmoChanger");
+            var defOfT = AccessTools.TypeByName("Core40k.Core40kDefOf");
+            if (gizmoT == null || ammoChangerCompType == null)
+                return;
+
+            fGizmoMergedComps = AccessTools.DeclaredField(gizmoT, "mergedComps");
+            var mOrder = AccessTools.DeclaredMethod(gizmoT, "OrderAmmoChange", new[] { typeof(ThingDef) });
+            fChangeAmmoJobDef = defOfT == null ? null : AccessTools.Field(defOfT, "BEWH_ChangeAmmo");
+            pAmmoCurProj = AccessTools.Property(ammoChangerCompType, "CurrentlySelectedProjectile");
+            pAmmoPawn = AccessTools.Property(ammoChangerCompType, "pawn");
+            pAmmoWeapon = AccessTools.Property(ammoChangerCompType, "Weapon");
+            mAmmoSetNextProj = AccessTools.DeclaredMethod(ammoChangerCompType, "SetNextProjectile", new[] { typeof(ThingDef) });
+
+            if (mOrder == null || fGizmoMergedComps == null || pAmmoCurProj == null || pAmmoPawn == null || pAmmoWeapon == null || mAmmoSetNextProj == null)
+            {
+                Log.Warning(LogPrefix + "Wave3A FC-3: Gizmo_AmmoChanger or Comp_AmmoChanger handles missing.");
+                return;
+            }
+
+            MP.RegisterSyncMethod(typeof(RimDark40kFramework), nameof(SyncAmmoChange));
+            MpCompat.harmony.Patch(mOrder, prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreOrderAmmoChange)));
+            Log.Message(LogPrefix + "Wave3A FC-3: Gizmo_AmmoChanger.OrderAmmoChange synced.");
+        }
+
+        private static bool PreOrderAmmoChange(object __instance, ThingDef projectile)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null || projectile == null)
+                return true;
+
+            if (fGizmoMergedComps?.GetValue(__instance) is IList merged)
+            {
+                for (int i = 0; i < merged.Count; i++)
+                {
+                    if (merged[i] is ThingComp comp && !ReferenceEquals(pAmmoCurProj?.GetValue(comp), projectile))
+                    {
+                        var weapon = pAmmoWeapon?.GetValue(comp) as ThingWithComps;
+                        if (weapon != null && !weapon.Destroyed)
+                            SyncAmmoChange(weapon, projectile);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void SyncAmmoChange(ThingWithComps weapon, ThingDef projectile)
+        {
+            if (weapon == null || weapon.Destroyed || projectile == null || ammoChangerCompType == null)
+                return;
+            ThingComp comp = null;
+            var comps = weapon.AllComps;
+            if (comps != null)
+            {
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (ammoChangerCompType.IsInstanceOfType(comps[i]))
+                    {
+                        comp = comps[i];
+                        break;
+                    }
+                }
+            }
+            if (comp == null || ReferenceEquals(pAmmoCurProj?.GetValue(comp), projectile))
+                return;
+
+            var pawn = pAmmoPawn?.GetValue(comp) as Pawn;
+            var jobDef = (fChangeAmmoJobDef?.GetValue(null) as JobDef) ?? DefDatabase<JobDef>.GetNamedSilentFail("BEWH_ChangeAmmo");
+            if (pawn?.jobs != null && jobDef != null && pawn.jobs.TryTakeOrderedJob(JobMaker.MakeJob(jobDef, weapon), Verse.AI.JobTag.Misc))
+                mAmmoSetNextProj?.Invoke(comp, new object[] { projectile });
+        }
+
+        // ---- Wave 3A FC-4: GameComponent_RankInfo.EnsureHeldRankCounts UI dirty restore ----
+        private static void PatchRankInfoUiDirtyGuard()
+        {
+            var rankInfoT = AccessTools.TypeByName("Core40k.GameComponent_RankInfo");
+            if (rankInfoT == null) return;
+            fHeldRankCountsDirty = AccessTools.DeclaredField(rankInfoT, "heldRankCountsDirty");
+            var mEnsure = AccessTools.DeclaredMethod(rankInfoT, "EnsureHeldRankCounts", Type.EmptyTypes);
+            if (fHeldRankCountsDirty == null || mEnsure == null)
+                return;
+
+            MpCompat.harmony.Patch(mEnsure,
+                prefix: new HarmonyMethod(typeof(RimDark40kFramework), nameof(PreEnsureHeldRankCounts)) { priority = Priority.First },
+                finalizer: new HarmonyMethod(typeof(RimDark40kFramework), nameof(FinEnsureHeldRankCounts)));
+            Log.Message(LogPrefix + "Wave3A FC-4: GameComponent_RankInfo.EnsureHeldRankCounts UI dirty-flag restore active.");
+        }
+
+        private static void PreEnsureHeldRankCounts(object __instance, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null || fHeldRankCountsDirty == null)
+                return;
+            __state = (bool)fHeldRankCountsDirty.GetValue(__instance);
+        }
+
+        private static void FinEnsureHeldRankCounts(object __instance, bool __state)
+        {
+            if (__state && __instance != null && fHeldRankCountsDirty != null)
+                fHeldRankCountsDirty.SetValue(__instance, true);
         }
     }
 }

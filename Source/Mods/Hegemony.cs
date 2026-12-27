@@ -218,6 +218,90 @@ namespace Multiplayer.Compat
             getListVersion = MakeListVersionGetter();
             if (getListVersion != null)
                 InstallCurrentCaches();
+
+            // Wave 3A: skip 4 save-time prunes, ignore DebugSettings.fastCaravans, deterministic PawnArrivalReceipt.token
+            InstallWave3aDeterminism(self);
+        }
+
+        private static FieldInfo fReceiptToken, fSettlementStateId;
+        private static readonly FieldInfo FFastCaravans = AccessTools.Field(typeof(DebugSettings), nameof(DebugSettings.fastCaravans));
+        private static readonly MethodInfo MFastCaravansIfNotMp = AccessTools.Method(typeof(Hegemony), nameof(FastCaravansIfNotMp));
+
+        private static void InstallWave3aDeterminism(Type self)
+        {
+            try
+            {
+                int n = 0;
+                foreach (var target in new[]
+                {
+                    "FactionTerritories2.Operations:ExposeData",
+                    "FactionTerritories2.Appearance:ExposeData",
+                    "FactionTerritories2.PopulationMapComponent:ExposeData",
+                    "FactionTerritories2.TroopGearTags:ExposeData",
+                })
+                {
+                    if (FieldV2SavePruneUtil.PatchSkipSavingPrune(AccessTools.DeclaredMethod(target, Type.EmptyTypes), "Hegemony " + target))
+                        n++;
+                }
+
+                var tickCostPost = AccessTools.DeclaredMethod("FactionTerritories2.PlayerCaravanTerritoryTickCost:Postfix");
+                if (tickCostPost != null && FFastCaravans != null)
+                {
+                    MpCompat.harmony.Patch(tickCostPost, transpiler: new HarmonyMethod(self, nameof(TranspileIgnoreFastCaravans)));
+                    n++;
+                }
+
+                var receiptT = AccessTools.TypeByName("FactionTerritories2.PawnArrivalReceipt");
+                var stateT = AccessTools.TypeByName("FactionTerritories2.SettlementState");
+                fReceiptToken = receiptT == null ? null : AccessTools.Field(receiptT, "token");
+                fSettlementStateId = stateT == null ? null : AccessTools.Field(stateT, "id");
+                var mCreate = receiptT == null ? null : AccessTools.DeclaredMethod(receiptT, "Create");
+                if (mCreate != null && fReceiptToken != null)
+                {
+                    MpCompat.harmony.Patch(mCreate, postfix: new HarmonyMethod(self, nameof(PostReceiptCreate)));
+                    n++;
+                }
+
+                Log.Message($"[MP Compat] Hegemony Wave3A: installed {n}/6 determinism guards (4 save-prunes, fastCaravans, PawnArrivalReceipt token).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[MP Compat] Hegemony Wave3A init failed: " + ex);
+            }
+        }
+
+        private static bool FastCaravansIfNotMp() => !MP.IsInMultiplayer && DebugSettings.fastCaravans;
+
+        private static IEnumerable<CodeInstruction> TranspileIgnoreFastCaravans(IEnumerable<CodeInstruction> instructions)
+        {
+            foreach (var ci in instructions)
+            {
+                if (ci.opcode == OpCodes.Ldsfld && ReferenceEquals(ci.operand, FFastCaravans))
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = MFastCaravansIfNotMp;
+                }
+                yield return ci;
+            }
+        }
+
+        private static void PostReceiptCreate(object __result, object __0, object __1, int __2, IEnumerable<Pawn> __3)
+        {
+            if (!MP.IsInMultiplayer || __result == null || fReceiptToken == null)
+                return;
+            int ticks = Find.TickManager?.TicksGame ?? 0;
+            int stateId = (__0 != null && fSettlementStateId != null) ? (int)fSettlementStateId.GetValue(__0) : 0;
+            int cat = __1 != null ? Convert.ToInt32(__1) : 0;
+            int hash = 17;
+            if (__3 != null)
+            {
+                foreach (var p in __3)
+                {
+                    if (p != null)
+                        hash = Gen.HashCombineInt(hash, p.thingIDNumber);
+                }
+            }
+            fReceiptToken.SetValue(__result, $"mp_{ticks}_{stateId}_{cat}_{__2}_{hash:x8}");
         }
 
         private static void ClearCachedWorldComps()

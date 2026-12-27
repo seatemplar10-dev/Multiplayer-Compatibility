@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
@@ -1579,6 +1580,11 @@ namespace Multiplayer.Compat
         private static FieldInfo hWorkF, hRelaxF, hRecruitF, hConvertF, sWorkF, sRelaxF, sRecruitF, sConvertF;
         private static MethodInfo endSustainerM, removeHediffsM, initSustainerM;
 
+        // Wave 3A DroneFactory fixes
+        private static FieldInfo fDroneStaticCapacityLabels, fPreceptMechLabor, fDroneSpawnedDrones;
+        private static FieldInfo fDormantBattleDef, fDormantRaiderDef, fDormantHornetDef, fDroneCoreDef;
+        private static MethodInfo mClearTransmitterCache, mActivateDormantDrone, mKillDroneWithEmp;
+
         public AuditT2_DroneFactory(ModContentPack mod)
         {
             try
@@ -1684,7 +1690,107 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Track2UiLog.Ok("Drone Factory", $"synced {patched} drone gizmo/column/dialog hooks");
+                // Wave 3A: StatPart_DroneWorkspeedStatOffset per-pawn faction check without unreset static OfPlayer cache
+                try
+                {
+                    var statPartT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.StatPart_DroneWorkspeedStatOffset");
+                    var staticColsT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.StaticCollections");
+                    fDroneStaticCapacityLabels = staticColsT == null ? null : AccessTools.Field(staticColsT, "pawnCapacityLabels");
+                    fPreceptMechLabor = defOfType == null ? null : AccessTools.Field(defOfType, "MechanoidLabor_Enhanced");
+                    var mTryGetOffset = statPartT == null ? null : AccessTools.DeclaredMethod(statPartT, "TryGetOffset");
+                    if (mTryGetOffset != null && fDroneStaticCapacityLabels != null && fPreceptMechLabor != null)
+                    {
+                        h.Patch(mTryGetOffset, prefix: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(PreDroneWorkspeedTryGetOffset)) { priority = Priority.First });
+                        patched++;
+                    }
+                }
+                catch (Exception ex) { Track2UiLog.Fail("Drone Factory", "StatPart_DroneWorkspeedStatOffset", ex); }
+
+                // Wave 3A: Utils.{RequiresTransmitter, ApplyDroneNetworkRestriction} multifaction IsPlayer + static cache resets
+                try
+                {
+                    var utilsT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.Utils");
+                    if (utilsT != null)
+                    {
+                        var mReq = AccessTools.DeclaredMethod(utilsT, "RequiresTransmitter", new[] { typeof(Pawn) });
+                        var mApply = AccessTools.DeclaredMethod(utilsT, "ApplyDroneNetworkRestriction");
+                        var trans = new HarmonyMethod(typeof(FieldV2NewModsUtil), nameof(FieldV2NewModsUtil.TranspileOfPlayerChecks));
+                        if (mReq != null) { h.Patch(mReq, transpiler: trans); patched++; }
+                        if (mApply != null) { h.Patch(mApply, transpiler: trans); patched++; }
+                        mClearTransmitterCache = AccessTools.DeclaredMethod(utilsT, "ClearTransmitterCache", Type.EmptyTypes);
+                    }
+                    fDroneSpawnedDrones = compDroneType == null ? null : AccessTools.Field(compDroneType, "SpawnedDrones");
+                    Track2SMF.RegisterReset(() =>
+                    {
+                        try { mClearTransmitterCache?.Invoke(null, null); } catch { }
+                        Track2SMF.ClearFieldCollection(fDroneSpawnedDrones);
+                    });
+                }
+                catch (Exception ex) { Track2UiLog.Fail("Drone Factory", "Utils multifaction/reset", ex); }
+
+                // Wave 3A: CompDroneHatcher.Hatch & Building_TinkererHoldingPlatform.OnHacked multifaction faction push
+                try
+                {
+                    var hatcherT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.CompDroneHatcher");
+                    var mHatch = hatcherT == null ? null : AccessTools.DeclaredMethod(hatcherT, "Hatch", Type.EmptyTypes);
+                    if (mHatch != null)
+                    {
+                        h.Patch(mHatch,
+                            prefix: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(PreDroneHatcherHatch)) { priority = Priority.First },
+                            finalizer: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(FinDroneFactionPush)));
+                        patched++;
+                    }
+                    var platT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.Building_TinkererHoldingPlatform");
+                    var mHacked = platT == null ? null : AccessTools.DeclaredMethod(platT, "OnHacked", new[] { typeof(Pawn) });
+                    if (mHacked != null)
+                    {
+                        h.Patch(mHacked,
+                            prefix: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(PreHoldingPlatformHacked)) { priority = Priority.First },
+                            finalizer: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(FinDroneFactionPush)));
+                        patched++;
+                    }
+                }
+                catch (Exception ex) { Track2UiLog.Fail("Drone Factory", "Hatcher/HoldingPlatform faction", ex); }
+
+                // Wave 3A: JobDriver_{EnterStandby,ReactivateDrone} Find.Selector.Select guard in sim toil
+                try
+                {
+                    var selTrans = new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(TranspileGuardSelectorSelect));
+                    foreach (var drvName in new[] { "VanillaQuestsExpandedDroneFactory.JobDriver_EnterStandby", "VanillaQuestsExpandedDroneFactory.JobDriver_ReactivateDrone" })
+                    {
+                        var dt = AccessTools.TypeByName(drvName);
+                        if (dt == null) continue;
+                        MethodInfo lm = null;
+                        try { lm = MpMethodUtil.GetLambda(dt, "MakeNewToils", lambdaOrdinal: 0); } catch { }
+                        if (lm != null) { h.Patch(lm, transpiler: selTrans); patched++; }
+                    }
+                }
+                catch (Exception ex) { Track2UiLog.Fail("Drone Factory", "JobDriver Find.Selector guard", ex); }
+
+                // Wave 3A: Building_LongRangeDroneTransmitter.DisableDrones deterministic sort by thingIDNumber
+                try
+                {
+                    var lrtT = AccessTools.TypeByName("VanillaQuestsExpandedDroneFactory.Building_LongRangeDroneTransmitter");
+                    if (lrtT != null && defOfType != null)
+                    {
+                        var mDisable = AccessTools.DeclaredMethod(lrtT, "DisableDrones", Type.EmptyTypes);
+                        mActivateDormantDrone = AccessTools.DeclaredMethod(lrtT, "ActivateDormantDrone", new[] { typeof(Thing) });
+                        mKillDroneWithEmp = AccessTools.DeclaredMethod(lrtT, "KillDroneWithEMP", new[] { typeof(Pawn) });
+                        fDormantBattleDef = AccessTools.Field(defOfType, "VQED_DormantBattleDrone_Active");
+                        fDormantRaiderDef = AccessTools.Field(defOfType, "VQED_DormantRaiderDrone_Active");
+                        fDormantHornetDef = AccessTools.Field(defOfType, "VQED_DormantHornetDrone_Active");
+                        fDroneCoreDef = AccessTools.Field(defOfType, "VQE_DroneCore");
+                        if (mDisable != null && mActivateDormantDrone != null && mKillDroneWithEmp != null
+                            && fDormantBattleDef != null && fDormantRaiderDef != null && fDormantHornetDef != null && fDroneCoreDef != null)
+                        {
+                            h.Patch(mDisable, prefix: new HarmonyMethod(typeof(AuditT2_DroneFactory), nameof(PreLongRangeDisableDrones)) { priority = Priority.First });
+                            patched++;
+                        }
+                    }
+                }
+                catch (Exception ex) { Track2UiLog.Fail("Drone Factory", "LongRangeTransmitter.DisableDrones", ex); }
+
+                Track2UiLog.Ok("Drone Factory", $"synced {patched} drone gizmo/column/dialog/sim hooks");
             }
             catch (Exception e)
             {
@@ -1719,9 +1825,10 @@ namespace Multiplayer.Compat
 
         private static IEnumerable<Gizmo> PostCompDroneGizmos(IEnumerable<Gizmo> __result, ThingComp __instance)
         {
+            string shutdownLabel = "VQE_Shutdown".Translate();
             foreach (var g in __result)
             {
-                if (g is Command_Action cmd && cmd.action != null && (cmd.defaultLabel == null || !cmd.defaultLabel.StartsWith("DEV:")))
+                if (g is Command_Action cmd && cmd.action != null && cmd.defaultLabel == shutdownLabel)
                 {
                     var pawn = __instance.parent as Pawn;
                     var orig = cmd.action;
@@ -1862,6 +1969,125 @@ namespace Multiplayer.Compat
         {
             if (pawn != null && !pawn.Destroyed)
                 pawn.Name = new NameSingle(name, false);
+        }
+
+        private static bool PreDroneWorkspeedTryGetOffset(StatRequest req, out float offset, ref bool __result)
+        {
+            offset = 0f;
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            if (req.HasThing && req.Thing is Pawn pawn && pawn.Faction != null && pawn.Faction.IsPlayer
+                && !FullCust3.IsSpectator(pawn.Faction) && ModsConfig.BiotechActive && ModsConfig.IdeologyActive
+                && fDroneStaticCapacityLabels?.GetValue(null) is IDictionary capLabels && capLabels.Contains(pawn.def)
+                && fPreceptMechLabor?.GetValue(null) is PreceptDef preceptDef
+                && pawn.Faction.ideos?.GetPrecept(preceptDef) != null)
+            {
+                offset = 0.2f;
+                __result = true;
+                return false;
+            }
+            __result = false;
+            return false;
+        }
+
+        private static void PreDroneHatcherHatch(ThingComp __instance, out (bool pushed, Map map) __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || __instance?.parent == null) return;
+            var map = __instance.parent.MapHeld;
+            var owner = FieldV2NewModsUtil.IsRealPlayer(__instance.parent.Faction)
+                ? __instance.parent.Faction
+                : (FieldV2NewModsUtil.IsRealPlayer(map?.ParentFaction) ? map.ParentFaction : null);
+            bool pushed = FieldV2NewModsUtil.TryPushOwner(owner, map, out var pm);
+            __state = (pushed, pm);
+        }
+
+        private static void PreHoldingPlatformHacked(Building __instance, Pawn pawn, out (bool pushed, Map map) __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || __instance == null) return;
+            var map = __instance.Map;
+            var owner = FieldV2NewModsUtil.IsRealPlayer(pawn?.Faction)
+                ? pawn.Faction
+                : (FieldV2NewModsUtil.IsRealPlayer(map?.ParentFaction) ? map.ParentFaction : null);
+            bool pushed = FieldV2NewModsUtil.TryPushOwner(owner, map, out var pm);
+            __state = (pushed, pm);
+        }
+
+        private static void FinDroneFactionPush((bool pushed, Map map) __state)
+        {
+            FieldV2NewModsUtil.SafePop(__state.pushed, __state.map);
+        }
+
+        private static readonly MethodInfo MSelectorSelect = AccessTools.Method(typeof(Selector), nameof(Selector.Select), new[] { typeof(object), typeof(bool), typeof(bool) });
+        private static readonly MethodInfo MSafeSelectInMp = AccessTools.Method(typeof(AuditT2_DroneFactory), nameof(SafeSelectDroneInMp));
+
+        private static void SafeSelectDroneInMp(Selector selector, object obj, bool playSound, bool forceDesignatorDeselect)
+        {
+            if (selector == null || obj == null) return;
+            if (MP.IsInMultiplayer)
+            {
+                if (obj is Thing t && (t.Map != Find.CurrentMap || t.Faction != MP.RealPlayerFaction))
+                    return;
+            }
+            selector.Select(obj, playSound, forceDesignatorDeselect);
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileGuardSelectorSelect(IEnumerable<CodeInstruction> instructions)
+        {
+            foreach (var ci in instructions)
+            {
+                if (MSelectorSelect != null && ci.Calls(MSelectorSelect))
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = MSafeSelectInMp;
+                }
+                yield return ci;
+            }
+        }
+
+        private static bool PreLongRangeDisableDrones(Building __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance?.Map == null)
+                return true;
+
+            var map = __instance.Map;
+            var set = new HashSet<Pawn>();
+            var defs = new[]
+            {
+                fDormantBattleDef?.GetValue(null) as ThingDef,
+                fDormantRaiderDef?.GetValue(null) as ThingDef,
+                fDormantHornetDef?.GetValue(null) as ThingDef,
+            };
+            for (int d = 0; d < defs.Length; d++)
+            {
+                if (defs[d] == null) continue;
+                var things = map.listerThings.ThingsOfDef(defs[d]).ToList();
+                for (int i = 0; i < things.Count; i++)
+                {
+                    if (mActivateDormantDrone.Invoke(__instance, new object[] { things[i] }) is Pawn p)
+                        set.Add(p);
+                }
+            }
+            if (fDroneStaticCapacityLabels?.GetValue(null) is IDictionary capLabels)
+            {
+                var allPawns = map.mapPawns.AllPawnsSpawned;
+                for (int i = 0; i < allPawns.Count; i++)
+                {
+                    var p = allPawns[i];
+                    if (p != null && capLabels.Contains(p.def) && !FieldV2NewModsUtil.IsRealPlayer(p.Faction))
+                        set.Add(p);
+                }
+            }
+            var ordered = new List<Pawn>(set);
+            ordered.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+            for (int i = 0; i < ordered.Count; i++)
+                mKillDroneWithEmp.Invoke(__instance, new object[] { ordered[i] });
+
+            if (fDroneCoreDef?.GetValue(null) is ThingDef coreDef)
+                GenPlace.TryPlaceThing(ThingMaker.MakeThing(coreDef), __instance.InteractionCell, map, ThingPlaceMode.Near);
+            return false;
         }
     }
 

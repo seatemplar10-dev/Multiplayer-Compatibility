@@ -134,6 +134,9 @@ namespace Multiplayer.Compat
             Patch(AccessTools.DeclaredPropertyGetter(typeof(MainButtonWorker), nameof(MainButtonWorker.Visible)), "MainButtonWorker.Visible",
                 postfix: nameof(HideVassalageButton));
 
+            // Wave 3A: guard LandmarkHolding.get_Aspects in UI so inspecting a holding never mutates saved migration fields.
+            InstallLandmarkAspectsUiGuard();
+
             // Rebuild: Hegemony's replacements of vanilla methods were JIT-compiled when Hegemony patched, and the JIT may
             // have inlined its small patch methods (and what they call) into them. A prefix on such a method is then
             // bypassed. Harmony marks a patched method no-inline, so one empty postfix on every method Hegemony patches
@@ -472,6 +475,47 @@ namespace Multiplayer.Compat
             var tile = (int)AccessTools.Field(record.GetType(), "tile").GetValue(record);
             var context = Activator.CreateInstance(outpostContextType, [tile, name, -1, tier, faction, -1, true]);
             return outpostDialogCtor.Invoke([tile, name, -1, tier, context, null, false, null, null, false]);
+        }
+
+        // ---- Wave 3A: LandmarkHolding.get_Aspects UI read-only guard ----
+        private static FieldInfo fHoldingAspects;
+        private static MethodInfo mSiteEffectsAspects;
+
+        private static void InstallLandmarkAspectsUiGuard()
+        {
+            try
+            {
+                var holdingT = AccessTools.TypeByName(Ns + "LandmarkHolding");
+                var siteEffectsT = AccessTools.TypeByName(Ns + "SiteEffects");
+                fHoldingAspects = holdingT == null ? null : AccessTools.DeclaredField(holdingT, "aspects");
+                var mGetAspects = holdingT == null ? null : AccessTools.DeclaredPropertyGetter(holdingT, "Aspects");
+                mSiteEffectsAspects = siteEffectsT == null ? null : AccessTools.DeclaredMethod(siteEffectsT, "Aspects", [typeof(PlanetTile)]);
+                if (mGetAspects != null && fHoldingAspects != null && mSiteEffectsAspects != null)
+                {
+                    MpCompat.harmony.Patch(mGetAspects,
+                        prefix: new HarmonyMethod(typeof(HegemonyUi), nameof(PreHoldingGetAspects)) { priority = Priority.First });
+                    Log.Message("[MP Compat] Hegemony UI Wave3A: LandmarkHolding.get_Aspects UI read-only guard active.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[MP Compat] Hegemony UI Wave3A LandmarkHolding guard failed: " + ex);
+            }
+        }
+
+        private static bool PreHoldingGetAspects(WorldObject __instance, ref object __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null)
+                return true;
+
+            var cached = fHoldingAspects?.GetValue(__instance);
+            if (cached != null)
+            {
+                __result = cached;
+                return false;
+            }
+            __result = mSiteEffectsAspects.Invoke(null, [__instance.Tile]);
+            return false;
         }
     }
 }
