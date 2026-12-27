@@ -53,8 +53,17 @@ namespace Multiplayer.Compat
     [MpCompatFor("forti.rimjoust")]
     class FullB3RimJoust
     {
-        public FullB3RimJoust(ModContentPack mod) =>
+        public FullB3RimJoust(ModContentPack mod)
+        {
             FullCustB3.Reg("RimJoust", "RimJoust.Tournament.GuestKnightUtility", "RestoreAnimalFollowing", "GuestKnightUtility.RestoreAnimalFollowing sync method");
+            var arenaType = AccessTools.TypeByName("RimJoust.Buildings.CompMeleeArena");
+            if (arenaType != null)
+            {
+                MpCompat.RegisterLambdaMethod(arenaType, "CompGetGizmosExtra", 0, 1);
+                var autoFit = AccessTools.DeclaredMethod(arenaType, "AutoFit", Type.EmptyTypes);
+                if (autoFit != null) MP.RegisterSyncMethod(autoFit);
+            }
+        }
     }
 
     [MpCompatFor("goji.thesimstraits")]

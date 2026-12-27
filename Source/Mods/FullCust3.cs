@@ -263,8 +263,12 @@ namespace Multiplayer.Compat
         static FieldInfo pendingOpensF;
         static MethodInfo openM, boothForM, getCaseM;
         static PropertyInfo instanceP;
-        static FieldInfo workerPawnF, caseMapF;
-        static readonly string[] ui = { "DemandToll", "RefusePassage", "AcceptRecruit", "AccusePass", "LetPass" };
+        static FieldInfo workerPawnF, caseMapF, levyF, levyMapF;
+        static Type boothType, barrierType;
+        static FieldInfo boothActiveF, boothToggledFrameF;
+        static PropertyInfo boothTwinsP;
+        static MethodInfo boothSpreadM, notifyBoothSuspendedM, barrierAssignM;
+        static readonly string[] ui = { "DemandToll", "RefusePassage", "AcceptRecruit", "AccusePass", "LetPass", "ArrestWanted" };
         public static int SecondReadSwapped = -1;
 
         public static void Init()
@@ -278,16 +282,72 @@ namespace Multiplayer.Compat
             workerPawnF = AccessTools.Field(AccessTools.TypeByName("RimToll.TollWorker"), "pawn");
             var caseType = AccessTools.TypeByName("RimToll.TollCase");
             caseMapF = caseType == null ? null : AccessTools.Field(caseType, "map");
+            levyF = AccessTools.Field(stateType, "levy");
+            var levyType = AccessTools.TypeByName("RimToll.TollLevy");
+            levyMapF = levyType == null ? null : AccessTools.Field(levyType, "map");
             var h = MpCompat.harmony;
 
             h.Patch(AccessTools.Method(stateType, "ReleaseWorker"), transpiler: new HarmonyMethod(typeof(FullRimTollCu3), nameof(ReleaseTranspiler)));
             h.Patch(AccessTools.Method(stateType, "ProcessPendingOpens"), prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(PendingOpensPrefix)) { priority = Priority.First });
             foreach (var n in ui)
-                h.Patch(AccessTools.Method(stateType, n),
-                    prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiPrefix)) { priority = Priority.First },
-                    finalizer: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiFinalizer)));
+            {
+                var mUi = AccessTools.Method(stateType, n);
+                if (mUi != null)
+                    h.Patch(mUi,
+                        prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiPrefix)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiFinalizer)));
+            }
             MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedUi));
-            Log.Message(FullCust3.Log3 + "RimToll: ReleaseWorker second read, ProcessPendingOpens faction push and 5 UI answers registered");
+
+            // Wave 2B: AnswerLevy (levy.map owner), Dialog_TollPass.HandleStampInput Rand isolation,
+            // Building_TollBooth toggle + markerHidden, Building_TollLogBarrier keepAside + Assign, ExposeData PruneExits guard.
+            var answerLevyM = AccessTools.Method(stateType, "AnswerLevy", new[] { typeof(int) });
+            if (answerLevyM != null)
+            {
+                MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedAnswerLevy));
+                h.Patch(answerLevyM,
+                    prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(LevyUiPrefix)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiFinalizer)));
+            }
+
+            Track2SMF.PatchPushPopRandMp(
+                AccessTools.DeclaredMethod("RimToll.UI.Dialog_TollPass:HandleStampInput"),
+                "RimToll Dialog_TollPass.HandleStampInput");
+
+            boothType = AccessTools.TypeByName("RimToll.Buildings.Building_TollBooth");
+            if (boothType != null)
+            {
+                boothActiveF          = AccessTools.Field(boothType, "active");
+                boothToggledFrameF    = AccessTools.Field(boothType, "toggledFrame");
+                boothTwinsP           = AccessTools.Property(boothType, "Twins");
+                boothSpreadM          = AccessTools.DeclaredMethod(boothType, "Spread", Type.EmptyTypes);
+                notifyBoothSuspendedM = AccessTools.DeclaredMethod(stateType, "Notify_BoothSuspended");
+                var boothToggleLambda = AccessTools.DeclaredMethod(boothType, "<GetGizmos>b__109_2");
+                if (boothToggleLambda != null && boothActiveF != null)
+                {
+                    MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedToggleTollBooth));
+                    h.Patch(boothToggleLambda, prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(PreBoothToggle)) { priority = Priority.First });
+                }
+                MpCompat.RegisterLambdaMethod(boothType, "GetGizmos", 4);
+            }
+
+            barrierType = AccessTools.TypeByName("RimToll.Buildings.Building_TollLogBarrier");
+            if (barrierType != null)
+            {
+                MpCompat.RegisterLambdaMethod(barrierType, "GetGizmos", 2);
+                barrierAssignM = AccessTools.DeclaredMethod(barrierType, "Assign", new[] { typeof(Pawn), typeof(bool) });
+                if (barrierAssignM != null)
+                {
+                    MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedAssignBarrier));
+                    h.Patch(barrierAssignM, prefix: new HarmonyMethod(typeof(FullRimTollCu3), nameof(PreBarrierAssign)) { priority = Priority.First });
+                }
+            }
+
+            FieldV2SavePruneUtil.PatchSkipSavingPrune(
+                AccessTools.DeclaredMethod(stateType, "ExposeData", Type.EmptyTypes),
+                "RimToll GameComponent_TollState.ExposeData");
+
+            Log.Message(FullCust3.Log3 + "RimToll: ReleaseWorker second read, ProcessPendingOpens faction push, 6 UI answers + AnswerLevy, Dialog_TollPass Rand, booth/barrier gizmos, and ExposeData guard registered");
         }
 
         // ReleaseWorker: the OfPlayer read that is not after Thing.get_Faction (the first pair is done by FullQ12) -> Resolve(w.pawn.Faction).
@@ -379,6 +439,84 @@ namespace Multiplayer.Compat
             var pushedMap = PushCaseOwner(inst, id);
             try { m.Invoke(inst, name == "DemandToll" ? new object[] { id, level } : new object[] { id }); }
             finally { if (pushedMap != null) FullCust3.Pop(pushedMap); }
+        }
+
+        static Map PushLevyOwner(object inst)
+        {
+            if (inst == null || !FullCust3.NeedsRealPlayerOverride() || levyF == null || levyMapF == null) return null;
+            var levy = levyF.GetValue(inst);
+            var map = levy == null ? null : levyMapF.GetValue(levy) as Map;
+            if (map == null) return null;
+            var owner = FullCust3.LowestRealPlayerIfSpectator(PlayerFactionForTick.ForMap(map));
+            if (owner == null || FullCust3.IsSpectator(owner) || owner == Faction.OfPlayer) return null;
+            FullCust3.Push(map, owner);
+            return map;
+        }
+
+        static bool LevyUiPrefix(object __instance, int choice, out Map __state)
+        {
+            __state = null;
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            if (MP.InInterface)
+            {
+                SyncedAnswerLevy(choice);
+                return false;
+            }
+            __state = PushLevyOwner(__instance);
+            return true;
+        }
+
+        static void SyncedAnswerLevy(int choice)
+        {
+            var inst = instanceP?.GetValue(null);
+            if (inst == null) return;
+            var m = AccessTools.Method(stateType, "AnswerLevy", new[] { typeof(int) });
+            if (m == null) return;
+            var pushedMap = PushLevyOwner(inst);
+            try { m.Invoke(inst, new object[] { choice }); }
+            finally { if (pushedMap != null) FullCust3.Pop(pushedMap); }
+        }
+
+        static bool PreBoothToggle(Building __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand || __instance == null) return true;
+            int curFrame = RealTime.frameCount;
+            if (boothToggledFrameF != null && (int)boothToggledFrameF.GetValue(__instance) == curFrame)
+                return false;
+            if (boothTwinsP?.GetValue(__instance) is IList twins && boothToggledFrameF != null)
+            {
+                for (int i = 0; i < twins.Count; i++)
+                    if (twins[i] != null) boothToggledFrameF.SetValue(twins[i], curFrame);
+            }
+            SyncedToggleTollBooth(__instance);
+            return false;
+        }
+
+        static void SyncedToggleTollBooth(Building booth)
+        {
+            if (booth == null || booth.Destroyed || boothActiveF == null) return;
+            bool next = !(bool)boothActiveF.GetValue(booth);
+            boothActiveF.SetValue(booth, next);
+            if (!next)
+            {
+                var inst = instanceP?.GetValue(null);
+                if (inst != null) notifyBoothSuspendedM?.Invoke(inst, new object[] { booth });
+            }
+            boothSpreadM?.Invoke(booth, null);
+        }
+
+        static bool PreBarrierAssign(Building __instance, Pawn p, bool ordered)
+        {
+            if (!ordered || !MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null || p == null)
+                return true;
+            SyncedAssignBarrier(__instance, p);
+            return false;
+        }
+
+        static void SyncedAssignBarrier(Building barrier, Pawn pawn)
+        {
+            if (barrier == null || barrier.Destroyed || pawn == null || pawn.Dead) return;
+            barrierAssignM?.Invoke(barrier, new object[] { pawn, true });
         }
     }
 }

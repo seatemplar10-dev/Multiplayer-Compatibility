@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using Multiplayer.API;
@@ -22,15 +23,100 @@ namespace Multiplayer.Compat
     {
         private const string LogPrefix = "[MPCompat - Replace Stuff] ";
         private static readonly MethodInfo isSelected = AccessTools.Method(typeof(Selector), nameof(Selector.IsSelected), [typeof(object)]);
+        private static AccessTools.FieldRef<Designator, ThingDef> replaceStuffDefField;
+        private static FieldInfo bridgesForTerrainField;
+        private static FieldInfo allBridgeTerrainsField;
 
         public ReplaceStuff(ModContentPack mod)
         {
             if (LabOff.Row(463))
             {
                 Log.Message(LogPrefix + "row 463 switched off by the lab, bridge cancel still reads the selection");
-                return;
             }
-            PatchCancelAbove();
+            else
+            {
+                PatchCancelAbove();
+            }
+
+            PatchWave2BReplaceStuff();
+        }
+
+        private static void PatchWave2BReplaceStuff()
+        {
+            var me = typeof(ReplaceStuff);
+
+            // 1. Designator_ReplaceStuff SyncWorker for stuffDef
+            var desType = AccessTools.TypeByName("Replace_Stuff.Designator_ReplaceStuff");
+            if (desType != null && AccessTools.Field(desType, "stuffDef") != null)
+            {
+                replaceStuffDefField = AccessTools.FieldRefAccess<ThingDef>(desType, "stuffDef");
+                MP.RegisterSyncWorker<Designator>(SyncDesignatorReplaceStuff, desType, isImplicit: true, shouldConstruct: true);
+            }
+
+            // 2. BridgelikeTerrain.FindBridgeFor deterministic defName ordering in MP
+            var bridgeType = AccessTools.TypeByName("Replace_Stuff.PlaceBridges.BridgelikeTerrain");
+            if (bridgeType != null)
+            {
+                bridgesForTerrainField = AccessTools.Field(bridgeType, "bridgesForTerrain");
+                allBridgeTerrainsField = AccessTools.Field(bridgeType, "allBridgeTerrains");
+                var findBridge = AccessTools.DeclaredMethod(bridgeType, "FindBridgeFor",
+                    new[] { typeof(TerrainDef), typeof(TerrainAffordanceDef), typeof(Map) });
+                if (bridgesForTerrainField != null && allBridgeTerrainsField != null && findBridge != null)
+                    Track2SMF.Patch(findBridge, me, prefix: nameof(PreFindBridgeFor), prefixPriority: Priority.First, label: "ReplaceStuff BridgelikeTerrain.FindBridgeFor");
+            }
+
+            // 3. DestroyedBuildings.ExposeData skip Saving-time prune in MP
+            var destroyedType = AccessTools.TypeByName("Replace_Stuff.DestroyedRestore.DestroyedBuildings");
+            if (destroyedType != null)
+                FieldV2SavePruneUtil.PatchSkipSavingPrune(
+                    AccessTools.DeclaredMethod(destroyedType, "ExposeData", Type.EmptyTypes),
+                    "ReplaceStuff DestroyedBuildings.ExposeData");
+        }
+
+        private static void SyncDesignatorReplaceStuff(SyncWorker sync, ref Designator designator)
+        {
+            if (sync.isWriting)
+                sync.Write(replaceStuffDefField(designator));
+            else
+                replaceStuffDefField(designator) = sync.Read<ThingDef>();
+        }
+
+        private static bool PreFindBridgeFor(TerrainDef tDef, TerrainAffordanceDef needed, Map map, ref TerrainDef __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            __result = null;
+            if (bridgesForTerrainField?.GetValue(null) is not Dictionary<(TerrainDef, TerrainAffordanceDef), HashSet<TerrainDef>> mapDict
+                || allBridgeTerrainsField?.GetValue(null) is not List<TerrainDef> all)
+                return true;
+
+            TerrainDef partial = null;
+            TerrainDef fallback = null;
+            if (mapDict.TryGetValue((tDef, needed), out var allowed))
+            {
+                var ordered = all.Where(x => x != null && x.IsResearchFinished)
+                    .OrderBy(x => x.defName, StringComparer.Ordinal);
+                foreach (var item in ordered)
+                {
+                    if (!allowed.Contains(item)) continue;
+                    fallback ??= item;
+                    var cost = item.CostList?.FirstOrDefault();
+                    if (cost == null || cost.thingDef == null)
+                    {
+                        __result = item;
+                        return false;
+                    }
+                    int count = map.resourceCounter.GetCount(cost.thingDef);
+                    if (count > cost.count * 10)
+                    {
+                        __result = item;
+                        return false;
+                    }
+                    if (count > 0)
+                        partial = item;
+                }
+            }
+            __result = partial ?? fallback;
+            return false;
         }
 
         private static void PatchCancelAbove()

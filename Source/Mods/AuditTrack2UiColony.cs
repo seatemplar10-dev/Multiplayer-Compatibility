@@ -789,6 +789,7 @@ namespace Multiplayer.Compat
         private static MethodInfo rerollWantMethod;
         private static MethodInfo genGlobalBubblesMethod;
         private static MethodInfo genSingleBubbleMethod;
+        private static MethodInfo addCharPointsMethod;
         private static MethodInfo initPhysicsMethod;
         private static MethodInfo validateNodesMethod;
         private static MethodInfo removeNullPawnWantsMethod;
@@ -844,6 +845,7 @@ namespace Multiplayer.Compat
                 rerollWantMethod = AccessTools.Method(utilType, "RerollWant");
                 genGlobalBubblesMethod = AccessTools.Method(utilType, "GenerateGlobalRewardBubbles", Type.EmptyTypes);
                 genSingleBubbleMethod = AccessTools.Method(utilType, "GenerateSingleRewardBubble");
+                addCharPointsMethod = AccessTools.DeclaredMethod(utilType, "AddCharacterPoints", new[] { typeof(Pawn), typeof(int) });
                 initPhysicsMethod = mainTabType == null ? null : AccessTools.Method(mainTabType, "InitPhysics");
                 validateNodesMethod = mainTabType == null ? null : AccessTools.Method(mainTabType, "ValidateRewardNodes");
                 removeNullPawnWantsMethod = mainTabType == null ? null : AccessTools.Method(mainTabType, "RemoveWantsWithNullPawns");
@@ -922,12 +924,39 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                AuditTrack2UiColUtil.Ok("WantsAndQuirks", "synced Dialog_BestowReward, Want reorder/reroll/remove, Quirk remove, PreOpen bubble init, and deterministic map fallback");
+                // 6) Wave 2B: Isolate PhysicsTick UI Rand + sync DevMode AddCharacterPoints
+                if (mainTabType != null)
+                {
+                    var physicsTick = AccessTools.DeclaredMethod(mainTabType, "PhysicsTick", new[] { typeof(float), typeof(bool) });
+                    Track2SMF.PatchPushPopRandMp(physicsTick, "WantsAndQuirks MainTabWindow_Characters.PhysicsTick");
+                }
+                if (addCharPointsMethod != null)
+                {
+                    AuditTrack2UiColUtil.RegSync(AccessTools.Method(typeof(AuditWantsAndQuirks), nameof(SyncAddCharacterPoints)),
+                        "WantsAndQuirks SyncAddCharacterPoints", cancelIfAnyArgNull: false);
+                    AuditTrack2UiColUtil.Patch(addCharPointsMethod, typeof(AuditWantsAndQuirks),
+                        prefix: nameof(PreAddCharacterPoints), prefixPriority: Priority.First, label: "WantsAndQuirks AddCharacterPoints");
+                }
+
+                AuditTrack2UiColUtil.Ok("WantsAndQuirks", "synced Dialog_BestowReward, Want reorder/reroll/remove, Quirk remove, PreOpen bubble init, PhysicsTick Rand, DevMode AddCharacterPoints, and deterministic map fallback");
             }
             catch (Exception e)
             {
                 AuditTrack2UiColUtil.Fail("WantsAndQuirks", "init", e);
             }
+        }
+
+        private static bool PreAddCharacterPoints(Pawn pawn, int amount)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand)
+                return true;
+            SyncAddCharacterPoints(pawn, amount);
+            return false;
+        }
+
+        private static void SyncAddCharacterPoints(Pawn pawn, int amount)
+        {
+            addCharPointsMethod?.Invoke(null, new object[] { pawn, amount });
         }
 
         private static Map GetDeterministicFallbackMap()

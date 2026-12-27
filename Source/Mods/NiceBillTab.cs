@@ -279,11 +279,63 @@ namespace Multiplayer.Compat
                         finalizer: new HarmonyMethod(typeof(NiceBillTab), nameof(SendDeferredBill)));
                 else
                     Log.Error("MPCompat - Nice Bill Tab: TabBillsDrawer.TryAddBillToQueue not found - 'add recipe' keeps sending the bill before its material is set (FIXES row 275)");
+
+                // Wave 2B: Utils.InsertBillBizarre (BWM PasteBillHere/PasteLinkTip) + Utils.TryAddBillToQueue (QueryCraft)
+                var utilsInsertBizarre = AccessTools.DeclaredMethod("NiceBillTab.Utils:InsertBillBizarre",
+                    new[] { typeof(Building_WorkTable), typeof(Action), typeof(int) });
+                if (utilsInsertBizarre != null)
+                {
+                    MP.RegisterSyncMethod(typeof(NiceBillTab), nameof(SyncedMoveNewBillsTo));
+                    MpCompat.harmony.Patch(utilsInsertBizarre,
+                        prefix: new HarmonyMethod(typeof(NiceBillTab), nameof(PreInsertBillBizarre)));
+                }
+
+                var utilsTryAdd = AccessTools.DeclaredMethod("NiceBillTab.Utils:TryAddBillToQueue",
+                    new[] { typeof(ThingWithComps), typeof(RecipeDef), typeof(int), typeof(Map) });
+                if (utilsTryAdd != null && addBillMethod != null)
+                {
+                    MpCompat.harmony.Patch(utilsTryAdd,
+                        transpiler: new HarmonyMethod(typeof(NiceBillTab), nameof(DeferAddBillTranspiler)),
+                        finalizer: new HarmonyMethod(typeof(NiceBillTab), nameof(SendDeferredBill)));
+                }
             }
             catch (Exception e)
             {
                 Log.Error($"MPCompat - Nice Bill Tab: patching the bill adds failed (FIXES row 275): {e}");
             }
+        }
+
+        private static bool PreInsertBillBizarre(Building_WorkTable workTable, Action act, int index)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand)
+                return true;
+            if (workTable == null || act == null)
+                return false;
+            // Run BWM paste action (which sends synced AddBill(s)) WITHOUT local pop/re-add, then sync moving newly appended bill(s) to index.
+            int beforeCount = workTable.billStack?.Count ?? 0;
+            act();
+            SyncedMoveNewBillsTo(workTable, beforeCount, index);
+            return false;
+        }
+
+        private static void SyncedMoveNewBillsTo(Building_WorkTable table, int beforeCount, int targetIndex)
+        {
+            var bills = table?.billStack?.Bills;
+            if (bills == null || beforeCount < 0 || bills.Count <= beforeCount)
+                return;
+            int insertAt = Math.Max(0, Math.Min(targetIndex, beforeCount));
+            if (insertAt == beforeCount)
+            {
+                shouldRefreshFilterField?.SetValue(null, true);
+                return;
+            }
+            int addedCount = bills.Count - beforeCount;
+            var added = new List<Bill>(addedCount);
+            for (int i = beforeCount; i < bills.Count; i++)
+                added.Add(bills[i]);
+            bills.RemoveRange(beforeCount, addedCount);
+            bills.InsertRange(insertAt, added);
+            shouldRefreshFilterField?.SetValue(null, true);
         }
 
         private static bool PreInsertBill(Building_WorkTable SelTable, Bill bill, int index)

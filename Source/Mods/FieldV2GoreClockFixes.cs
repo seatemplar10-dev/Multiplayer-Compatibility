@@ -723,10 +723,16 @@ namespace Multiplayer.Compat
     }
 
     [MpCompatFor("dubwise.dubsbadhygiene")]
+    [MpCompatFor("farxmai2.dbh.expanded")]
     internal class FieldV2DubsBadHygieneRand
     {
+        private static bool initialized;
+
         public FieldV2DubsBadHygieneRand(ModContentPack mod)
         {
+            if (initialized) return;
+            initialized = true;
+
             var m = AccessTools.DeclaredMethod("DubsBadHygiene.Building_TowelRail:Print", new[] { typeof(SectionLayer) });
             if (m != null)
             {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Multiplayer.API;
@@ -38,6 +39,9 @@ namespace Multiplayer.Compat
         private static FieldInfo fSlopJobStarted, fSlopActiveJob, fSlopJobPawn;
         private static FieldInfo fDispenseSlopDef;
         private static MethodInfo mFindBestHauler;
+        private static Type questFinderType;
+        private static FieldInfo fQuestFinderCurrentQuest, fQuestFinderTargetMineable;
+        private static FieldInfo fQuestDisp14_0Quest, fQuestDisp14_0This, fQuestDisp14_1LocalD;
 
         public FullCustB1MedievalOverhaul(ModContentPack mod)
         {
@@ -52,6 +56,7 @@ namespace Multiplayer.Compat
 
             InstallRefuelableMapComponentFix();
             InstallRefuelAndSlopGizmos();
+            InstallWave2BMoFixes();
         }
 
         private static void InstallRefuelableMapComponentFix()
@@ -139,6 +144,129 @@ namespace Multiplayer.Compat
 
             Log.Message("[MPCompat - FIELD1p] MedievalOverhaul: CompRefuelableCustom, CompRefuelableStat, and Building_SlopPot gizmos synced");
         }
+
+        private static void InstallWave2BMoFixes()
+        {
+            var me = typeof(FullCustB1MedievalOverhaul);
+
+            // 1. CompIceBoxFill gizmo lambda 0 (direct lambda <CompGetGizmosExtra>b__11_0)
+            var iceBoxType = AccessTools.TypeByName("MedievalOverhaul.CompIceBoxFill");
+            if (iceBoxType != null)
+                MpCompat.RegisterLambdaMethod(iceBoxType, "CompGetGizmosExtra", 0);
+
+            // 2. CompQuestFinder FloatMenu callbacks (currentQuest + targetMineable)
+            questFinderType = AccessTools.TypeByName("MedievalOverhaul.CompQuestFinder");
+            if (questFinderType != null)
+            {
+                fQuestFinderCurrentQuest   = AccessTools.Field(questFinderType, "currentQuest");
+                fQuestFinderTargetMineable = AccessTools.Field(questFinderType, "targetMineable");
+                MP.RegisterSyncMethod(me, nameof(SyncSetCurrentQuest));
+                MP.RegisterSyncMethod(me, nameof(SyncSetTargetMineable));
+
+                var dc14_0 = AccessTools.Inner(questFinderType, "<>c__DisplayClass14_0");
+                if (dc14_0 != null)
+                {
+                    fQuestDisp14_0Quest = AccessTools.Field(dc14_0, "quest");
+                    fQuestDisp14_0This  = AccessTools.Field(dc14_0, "<>4__this");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(dc14_0, "<CompGetGizmosExtra>b__1"), me,
+                        prefix: nameof(PreQuestFinderSetQuest), prefixPriority: Priority.First, label: "MO CompQuestFinder.b__1");
+                }
+                var dc14_1 = AccessTools.Inner(questFinderType, "<>c__DisplayClass14_1");
+                if (dc14_1 != null)
+                {
+                    fQuestDisp14_1LocalD = AccessTools.Field(dc14_1, "localD");
+                    Track2SMF.Patch(AccessTools.DeclaredMethod(dc14_1, "<CompGetGizmosExtra>b__3"), me,
+                        prefix: nameof(PreQuestFinderSetMineable), prefixPriority: Priority.First, label: "MO CompQuestFinder.b__3");
+                }
+            }
+
+            // 3. JobDriver_DoMending ignore DebugSettings.fastCrafting in MP
+            var mendType = AccessTools.TypeByName("MedievalOverhaul.JobDriver_DoMending");
+            var dc16 = mendType == null ? null : AccessTools.Inner(mendType, "<>c__DisplayClass16_0");
+            var mMendTick = dc16 == null ? null : AccessTools.DeclaredMethod(dc16, "<DoRecipeWork_Mend>b__1");
+            if (mMendTick != null)
+                Track2SMF.Patch(mMendTick, me, transpiler: nameof(TranspileMendingFastCrafting), label: "MO JobDriver_DoMending fastCrafting");
+        }
+
+        private static bool PreQuestFinderSetQuest(object __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            var comp = fQuestDisp14_0This?.GetValue(__instance) as ThingComp;
+            var quest = fQuestDisp14_0Quest?.GetValue(__instance) as QuestScriptDef;
+            if (comp == null) return true;
+            SyncSetCurrentQuest(comp, quest);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncSetCurrentQuest(ThingComp comp, QuestScriptDef quest)
+        {
+            if (comp != null && questFinderType != null && questFinderType.IsInstanceOfType(comp))
+                fQuestFinderCurrentQuest?.SetValue(comp, quest);
+        }
+
+        private static bool PreQuestFinderSetMineable(object __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsExecutingSyncCommand) return true;
+            var mineable = fQuestDisp14_1LocalD?.GetValue(__instance) as ThingDef;
+            var selected = Find.Selector?.SelectedObjects;
+            if (selected == null || questFinderType == null) return false;
+            var things = new List<Thing>();
+            for (int i = 0; i < selected.Count; i++)
+            {
+                if (selected[i] is ThingWithComps twc && twc.AllComps != null)
+                {
+                    for (int j = 0; j < twc.AllComps.Count; j++)
+                    {
+                        if (questFinderType.IsInstanceOfType(twc.AllComps[j]))
+                        {
+                            things.Add(twc);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (things.Count > 0)
+                SyncSetTargetMineable(things, mineable);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncSetTargetMineable(List<Thing> things, ThingDef mineable)
+        {
+            if (things == null || questFinderType == null || fQuestFinderTargetMineable == null) return;
+            for (int i = 0; i < things.Count; i++)
+            {
+                if (things[i] is ThingWithComps twc && !twc.Destroyed && twc.AllComps != null)
+                {
+                    for (int j = 0; j < twc.AllComps.Count; j++)
+                    {
+                        if (questFinderType.IsInstanceOfType(twc.AllComps[j]))
+                            fQuestFinderTargetMineable.SetValue(twc.AllComps[j], mineable);
+                    }
+                }
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileMendingFastCrafting(IEnumerable<CodeInstruction> instr)
+        {
+            var fastField = AccessTools.Field(typeof(DebugSettings), nameof(DebugSettings.fastCrafting));
+            var helper = AccessTools.Method(typeof(FullCustB1MedievalOverhaul), nameof(FastCraftingUnlessMp));
+            int n = 0;
+            foreach (var ci in instr)
+            {
+                if (ci.opcode == OpCodes.Ldsfld && ReferenceEquals(ci.operand, fastField))
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = helper;
+                    n++;
+                }
+                yield return ci;
+            }
+            if (n == 0) Log.Warning("[MPCompat - FIELD1p] MedievalOverhaul: DebugSettings.fastCrafting not found in DoRecipeWork_Mend.");
+        }
+
+        private static bool FastCraftingUnlessMp() => !MP.IsInMultiplayer && DebugSettings.fastCrafting;
 
         private static bool PreRetrieveSlopToggleJob(object __instance)
         {

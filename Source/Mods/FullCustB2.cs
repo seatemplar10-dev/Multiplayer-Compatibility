@@ -222,6 +222,10 @@ namespace Multiplayer.Compat
                     MpCompat.harmony.Patch(acceptLambda, prefix: new HarmonyMethod(typeof(FullCuHospitalityAdopt), nameof(PreOptionAccept)) { priority = Priority.First });
                     MpCompat.harmony.Patch(dontGetUpsetM, prefix: new HarmonyMethod(typeof(FullCuHospitalityAdopt), nameof(GuardDontGetUpset)) { priority = Priority.First });
                 }
+                else
+                {
+                    Log.Error(FullCustB2.LogB2 + "hospitality: ChoiceLetter_GuestJoinRequest.Option_Accept lambda or required fields not found; join-request letter sync not installed");
+                }
             }
 
             Log.Message(FullCustB2.LogB2 + "Hospitality: GuestUtility.Adopt + ChoiceLetter_GuestJoinRequest.Option_Accept atomic sync registered");
@@ -259,8 +263,8 @@ namespace Multiplayer.Compat
                 }
             }
 
-            var resolvedGuest = guest ?? (letter != null ? letterGuestF?.GetValue(letter) as Pawn : null);
-            if (resolvedGuest == null || resolvedGuest.Dead || resolvedGuest.Destroyed
+            var resolvedGuest = guest;
+            if (resolvedGuest == null || !resolvedGuest.Spawned || resolvedGuest.Dead || resolvedGuest.Destroyed
                 || (resolvedGuest.Faction != null && resolvedGuest.Faction.IsPlayer))
             {
                 if (letter != null) Find.LetterStack.RemoveLetter(letter);
