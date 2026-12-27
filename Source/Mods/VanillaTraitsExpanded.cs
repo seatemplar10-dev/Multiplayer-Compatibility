@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -16,6 +17,12 @@ namespace Multiplayer.Compat
     public class VanillaTraitsExpanded
     {
         private static AccessTools.FieldRef<IDictionary> mapPawnsAnimalListField;
+        private static Type childOfMountainType;
+        private static Type childOfSeaType;
+        private static FieldInfo childOfMountainChecksField;
+        private static FieldInfo childOfSeaChecksField;
+        private static FastInvokeHandler hasEnoughMountainMethod;
+        private static FastInvokeHandler hasEnoughSeaMethod;
 
         // TraitsManager.Instance and its per-pawn lists (FIXES row 249)
         private static FieldInfo managerInstanceField;
@@ -35,6 +42,31 @@ namespace Multiplayer.Compat
 
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(GameComponentUtility), nameof(GameComponentUtility.FinalizeInit)),
                     postfix: new HarmonyMethod(typeof(VanillaTraitsExpanded), nameof(ClearCache)));
+                Track2SMF.RegisterReset(ClearCache);
+
+                // Wave B1 (Class 1 P0/P1): UI-to-Sim cache isolation and cross-faction key fix on Menagerist / ChildOfMountain / ChildOfSea
+                var getAllAnimals = AccessTools.DeclaredMethod("VanillaTraitsExpanded.ThoughtWorker_AnimalsInColony:GetAllAnimals", new[] { typeof(Map), typeof(Faction) });
+                Track2SMF.Patch(getAllAnimals, typeof(VanillaTraitsExpanded), prefix: nameof(PreGetAllAnimals), label: "VTE ThoughtWorker_AnimalsInColony.GetAllAnimals");
+
+                childOfMountainType = AccessTools.TypeByName("VanillaTraitsExpanded.ThoughtWorker_ChildOfMountain");
+                if (childOfMountainType != null)
+                {
+                    childOfMountainChecksField = AccessTools.DeclaredField(childOfMountainType, "mapChecks");
+                    var mHas = AccessTools.DeclaredMethod(childOfMountainType, "HasEnoughMountain", new[] { typeof(Map) });
+                    if (mHas != null) hasEnoughMountainMethod = MethodInvoker.GetHandler(mHas);
+                    var mCheck = AccessTools.DeclaredMethod(childOfMountainType, "HasEnoughMountainCheck", new[] { typeof(Map) });
+                    Track2SMF.Patch(mCheck, typeof(VanillaTraitsExpanded), prefix: nameof(PreHasEnoughMountainCheck), label: "VTE ThoughtWorker_ChildOfMountain.HasEnoughMountainCheck");
+                }
+
+                childOfSeaType = AccessTools.TypeByName("VanillaTraitsExpanded.ThoughtWorker_ChildOfSea");
+                if (childOfSeaType != null)
+                {
+                    childOfSeaChecksField = AccessTools.DeclaredField(childOfSeaType, "mapChecks");
+                    var mHas = AccessTools.DeclaredMethod(childOfSeaType, "HasEnoughSea", new[] { typeof(Map) });
+                    if (mHas != null) hasEnoughSeaMethod = MethodInvoker.GetHandler(mHas);
+                    var mCheck = AccessTools.DeclaredMethod(childOfSeaType, "HasEnoughSeaCheck", new[] { typeof(Map) });
+                    Track2SMF.Patch(mCheck, typeof(VanillaTraitsExpanded), prefix: nameof(PreHasEnoughSeaCheck), label: "VTE ThoughtWorker_ChildOfSea.HasEnoughSeaCheck");
+                }
             }
 
             // FIXES row 249 (27 Oct 2026): the multifaction Settle pages make pawns on the issuer only (negative local ids).
@@ -85,7 +117,59 @@ namespace Multiplayer.Compat
         private static IEnumerable<CodeInstruction> FleeCowardsFaction(IEnumerable<CodeInstruction> instr)
             => RightPlayerFaction.Swap(instr, 515, "Vanilla Traits Expanded TraitsManager.TryForceFleeCowards");
 
-        private static void ClearCache() => mapPawnsAnimalListField().Clear();
+        private static bool PreGetAllAnimals(Map map, Faction faction, ref List<Pawn> __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (map?.mapPawns?.AllPawns == null)
+            {
+                __result = new List<Pawn>();
+                return false;
+            }
+            var result = new List<Pawn>();
+            var allPawns = map.mapPawns.AllPawns;
+            for (int i = 0; i < allPawns.Count; i++)
+            {
+                var p = allPawns[i];
+                if (p != null && p.RaceProps.Animal && p.Faction == faction)
+                    result.Add(p);
+            }
+            __result = result;
+            return false;
+        }
+
+        private static bool PreHasEnoughMountainCheck(object __instance, Map map, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || map == null || hasEnoughMountainMethod == null)
+                return true;
+            __result = (bool)hasEnoughMountainMethod(__instance, map);
+            return false;
+        }
+
+        private static bool PreHasEnoughSeaCheck(object __instance, Map map, ref bool __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || map == null || hasEnoughSeaMethod == null)
+                return true;
+            __result = (bool)hasEnoughSeaMethod(__instance, map);
+            return false;
+        }
+
+        private static void ClearCache()
+        {
+            mapPawnsAnimalListField()?.Clear();
+            var allThoughts = DefDatabase<RimWorld.ThoughtDef>.AllDefsListForReading;
+            if (allThoughts == null)
+                return;
+            for (int i = 0; i < allThoughts.Count; i++)
+            {
+                var worker = allThoughts[i]?.workerInt;
+                if (worker == null) continue;
+                if (childOfMountainType != null && childOfMountainChecksField != null && childOfMountainType.IsInstanceOfType(worker))
+                    (childOfMountainChecksField.GetValue(worker) as IDictionary)?.Clear();
+                else if (childOfSeaType != null && childOfSeaChecksField != null && childOfSeaType.IsInstanceOfType(worker))
+                    (childOfSeaChecksField.GetValue(worker) as IDictionary)?.Clear();
+            }
+        }
 
         private static bool IsPawnDictionary(Type type)
             => typeof(IDictionary).IsAssignableFrom(type) && type.IsGenericType && type.GetGenericArguments()[0] == typeof(Pawn);

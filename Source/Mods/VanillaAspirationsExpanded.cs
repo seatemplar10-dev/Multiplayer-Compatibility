@@ -111,13 +111,25 @@ public class VanillaAspirationsExpanded
     #region Seed aspiration generation RNG
 
     // The letter tries to generate the options when opened. Make the picks seeded, so all players will get the same ones.
+    // Wall 3 (Vlad scanner): use MpCompatFinalizer so an exception inside TrySetAspirationChoices never leaks Rand state.
     [MpCompatPrefix("VAspirE.ChoiceLetter_GrowthMoment_Aspirations", "TrySetAspirationChoices")]
-    private static void PreTrySetAspirationChoices(ChoiceLetter_GrowthMoment __instance)
-        => Rand.PushState(Gen.HashCombineInt(__instance.pawn.thingIDNumber, __instance.arrivalTick));
+    private static void PreTrySetAspirationChoices(ChoiceLetter_GrowthMoment __instance, out bool __state)
+    {
+        if (__instance?.pawn == null)
+        {
+            __state = false;
+            return;
+        }
+        Rand.PushState(Gen.HashCombineInt(__instance.pawn.thingIDNumber, __instance.arrivalTick));
+        __state = true;
+    }
 
-    [MpCompatPostfix("VAspirE.ChoiceLetter_GrowthMoment_Aspirations", "TrySetAspirationChoices")]
-    private static void PostTrySetAspirationChoices()
-        => Rand.PopState();
+    [MpCompatFinalizer("VAspirE.ChoiceLetter_GrowthMoment_Aspirations", "TrySetAspirationChoices")]
+    private static void PostTrySetAspirationChoices(bool __state)
+    {
+        if (__state)
+            Rand.PopState();
+    }
 
     #endregion
 

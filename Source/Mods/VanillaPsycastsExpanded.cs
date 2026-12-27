@@ -538,8 +538,14 @@ namespace Multiplayer.Compat
         private static void ThrowSmokeRandSafe(Vector3 loc, Map map, float size)
         {
             Rand.PushState();
-            FleckMaker.ThrowSmoke(loc, map, size);
-            Rand.PopState();
+            try
+            {
+                FleckMaker.ThrowSmoke(loc, map, size);
+            }
+            finally
+            {
+                Rand.PopState();
+            }
         }
 
         private static void PatchITab()

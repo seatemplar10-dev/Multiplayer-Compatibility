@@ -140,6 +140,7 @@ namespace Multiplayer.Compat
             PatchAutoPregnancyToggle();
             PatchDeterministicSchedules();
             PatchDelayedUpdateFaction();
+            PatchWaveB1Fixes();
             // lab switch row 420 (17 Nov): off = old behaviour
             if (!LabOff.Row(420))
                 PatchPagePawnTick();
@@ -1133,7 +1134,200 @@ namespace Multiplayer.Compat
             codes[idx].opcode = OpCodes.Call;
             codes[idx].operand = helper;
             codes[idx + 1].opcode = codes[idx + 1].opcode == OpCodes.Beq_S ? OpCodes.Brtrue_S : OpCodes.Brtrue;
+
+            // Wave B1: also replace Pawn.get_IsColonist and Pawn.get_IsPrisonerOfColony in DelayedUpdate so
+            // multifaction GameComponentTick (Spectator) drops rather than destroys player weapons/apparel.
+            var getIsColonist = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.IsColonist));
+            var getIsPrisoner = AccessTools.PropertyGetter(typeof(Pawn), nameof(Pawn.IsPrisonerOfColony));
+            var helperColonist = AccessTools.DeclaredMethod(typeof(BigAndSmall), nameof(IsRealPlayerColonistOrLocal), new[] { typeof(Pawn) });
+            var helperPrisoner = AccessTools.DeclaredMethod(typeof(BigAndSmall), nameof(IsRealPlayerPrisonerOrLocal), new[] { typeof(Pawn) });
+            int colReplaced = 0;
+            int prisReplaced = 0;
+            for (int i = 0; i < codes.Count; i++)
+            {
+                if (getIsColonist != null && helperColonist != null && codes[i].Calls(getIsColonist))
+                {
+                    codes[i].opcode = OpCodes.Call;
+                    codes[i].operand = helperColonist;
+                    colReplaced++;
+                }
+                else if (getIsPrisoner != null && helperPrisoner != null && codes[i].Calls(getIsPrisoner))
+                {
+                    codes[i].opcode = OpCodes.Call;
+                    codes[i].operand = helperPrisoner;
+                    prisReplaced++;
+                }
+            }
+            if (colReplaced == 0 || prisReplaced == 0)
+                Log.Warning($"{LogPrefix}Wave B1: DelayedUpdate replaced {colReplaced} IsColonist and {prisReplaced} IsPrisonerOfColony calls.");
             return codes;
+        }
+
+        public static bool IsRealPlayerColonistOrLocal(Pawn p)
+        {
+            if (!MP.IsInMultiplayer)
+                return p != null && p.IsColonist;
+            return p != null && Track2SMF.IsRealPlayerFaction(p.Faction) && p.RaceProps.Humanlike && !p.IsSlave;
+        }
+
+        public static bool IsRealPlayerPrisonerOrLocal(Pawn p)
+        {
+            if (!MP.IsInMultiplayer)
+                return p != null && p.IsPrisonerOfColony;
+            return p != null && p.IsPrisoner && Track2SMF.IsRealPlayerFaction(p.HostFaction);
+        }
+
+        // Wave B1 (Class 1 P0/P1 + Class 2 P0-19):
+        // - Piloted: reset static forcePilotableUpdate, guard ExposeData saving, keep CapMods_Postfix read-only in UI.
+        // - StatWorker_MaxNutritionFromSize.SetTemporaryStatCache: remove pawn entry instead of writing positive-tick raw value.
+        // - BSCache.SetPawnHeadAndBodyTextures: wrap entire method in Rand.PushState(pawnRNGSeed) so list2/3/4 never consume live Rand.
+        // - TickdownHediffComp.CompExposeData: scribe tickDown in MP so ProductionHediff does not fire on tick 1 after reload.
+        private static Type pilotedType;
+        private static FieldInfo pilotedForceUpdateField;
+        private static FieldInfo pilotedCachedCapModsField;
+        private static FieldInfo pilotedSeverityField;
+        private static FieldInfo statWorkerTempCacheField;
+        private static Type tickdownHediffCompType;
+        private static FieldInfo tickdownField;
+
+        private static void PatchWaveB1Fixes()
+        {
+            var me = typeof(BigAndSmall);
+            try
+            {
+                pilotedType = AccessTools.TypeByName("BigAndSmall.Piloted");
+                if (pilotedType != null)
+                {
+                    pilotedForceUpdateField = AccessTools.DeclaredField(pilotedType, "forcePilotableUpdate");
+                    pilotedCachedCapModsField = AccessTools.DeclaredField(pilotedType, "cachedCapMods");
+                    pilotedSeverityField = AccessTools.DeclaredField(pilotedType, "severity");
+                    if (pilotedForceUpdateField != null)
+                        Track2SMF.RegisterReset(() => pilotedForceUpdateField.SetValue(null, false));
+
+                    var pilotedExpose = AccessTools.DeclaredMethod(pilotedType, "ExposeData", Type.EmptyTypes);
+                    Track2SMF.Patch(pilotedExpose, me, prefix: nameof(PrePilotedExposeData), finalizer: nameof(FinPilotedExposeData), label: "BigAndSmall Piloted.ExposeData");
+
+                    var capModsPost = AccessTools.DeclaredMethod(pilotedType, "CapMods_Postfix");
+                    Track2SMF.Patch(capModsPost, me, prefix: nameof(PrePilotedCapModsUi), finalizer: nameof(FinPilotedCapModsUi), label: "BigAndSmall Piloted.CapMods_Postfix");
+                }
+
+                var maxNutType = AccessTools.TypeByName("BigAndSmall.StatWorker_MaxNutritionFromSize");
+                if (maxNutType != null)
+                {
+                    statWorkerTempCacheField = AccessTools.DeclaredField(typeof(StatWorker), "temporaryStatCache");
+                    var setTempM = AccessTools.DeclaredMethod(maxNutType, "SetTemporaryStatCache", new[] { typeof(Pawn), typeof(float) });
+                    Track2SMF.Patch(setTempM, me, prefix: nameof(PreSetMaxNutritionTempCache), label: "BigAndSmall StatWorker_MaxNutritionFromSize.SetTemporaryStatCache");
+                }
+
+                var bsCacheType = AccessTools.TypeByName("BigAndSmall.BSCache");
+                if (bsCacheType != null)
+                {
+                    var setTexM = AccessTools.DeclaredMethod(bsCacheType, "SetPawnHeadAndBodyTextures");
+                    if (setTexM != null)
+                        Track2SMF.Patch(setTexM, me, prefix: nameof(PreSetTexturesRand), finalizer: nameof(FinSetTexturesRand), label: "BigAndSmall BSCache.SetPawnHeadAndBodyTextures");
+                }
+
+                tickdownHediffCompType = AccessTools.TypeByName("BigAndSmall.TickdownHediffComp");
+                if (tickdownHediffCompType != null)
+                {
+                    tickdownField = AccessTools.DeclaredField(tickdownHediffCompType, "tickDown");
+                    var compExpose = AccessTools.DeclaredMethod(typeof(HediffComp), nameof(HediffComp.CompExposeData), Type.EmptyTypes);
+                    if (tickdownField != null && compExpose != null)
+                        Track2SMF.Patch(compExpose, me, postfix: nameof(PostTickdownHediffCompExposeData), label: "BigAndSmall TickdownHediffComp.CompExposeData");
+                }
+
+                Log.Message($"{LogPrefix}Wave B1: Piloted, StatWorker_MaxNutritionFromSize, BSCache texture Rand, and TickdownHediffComp patches active.");
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}Wave B1 init failed: {e}");
+            }
+        }
+
+        private struct PilotedSaveState
+        {
+            public bool Restore;
+            public bool PrevForce;
+        }
+
+        private static void PrePilotedExposeData(out PilotedSaveState __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Saving || pilotedForceUpdateField == null)
+                return;
+            __state.Restore = true;
+            __state.PrevForce = (bool)pilotedForceUpdateField.GetValue(null);
+        }
+
+        private static void FinPilotedExposeData(PilotedSaveState __state)
+        {
+            if (__state.Restore && pilotedForceUpdateField != null)
+                pilotedForceUpdateField.SetValue(null, __state.PrevForce);
+        }
+
+        private struct PilotedUiState
+        {
+            public bool Restore;
+            public bool PrevForce;
+            public object PrevCached;
+            public float PrevSeverity;
+        }
+
+        private static void PrePilotedCapModsUi(Hediff __0, out PilotedUiState __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || !MP.InInterface || __0 == null || pilotedType == null || !pilotedType.IsInstanceOfType(__0))
+                return;
+            __state.Restore = true;
+            if (pilotedForceUpdateField != null)
+                __state.PrevForce = (bool)pilotedForceUpdateField.GetValue(null);
+            if (pilotedCachedCapModsField != null)
+                __state.PrevCached = pilotedCachedCapModsField.GetValue(__0);
+            if (pilotedSeverityField != null)
+                __state.PrevSeverity = (float)pilotedSeverityField.GetValue(__0);
+        }
+
+        private static void FinPilotedCapModsUi(Hediff __0, PilotedUiState __state)
+        {
+            if (!__state.Restore || __0 == null)
+                return;
+            if (pilotedForceUpdateField != null)
+                pilotedForceUpdateField.SetValue(null, __state.PrevForce);
+            if (pilotedCachedCapModsField != null)
+                pilotedCachedCapModsField.SetValue(__0, __state.PrevCached);
+            if (pilotedSeverityField != null)
+                pilotedSeverityField.SetValue(__0, __state.PrevSeverity);
+        }
+
+        private static bool PreSetMaxNutritionTempCache(StatWorker __instance, Pawn pawn)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            if (__instance != null && pawn != null && statWorkerTempCacheField?.GetValue(__instance) is IDictionary dict)
+                dict.Remove(pawn);
+            return false;
+        }
+
+        private static void PreSetTexturesRand(int __2, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer)
+                return;
+            Rand.PushState(__2);
+            __state = true;
+        }
+
+        private static void FinSetTexturesRand(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
+        }
+
+        private static void PostTickdownHediffCompExposeData(HediffComp __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || tickdownHediffCompType == null || !tickdownHediffCompType.IsInstanceOfType(__instance))
+                return;
+            FieldV2NewModsUtil.ExposeIntField(__instance, tickdownField, "mp_bs_tickDown", 0);
         }
 
         #endregion

@@ -127,7 +127,7 @@ namespace Multiplayer.Compat
 
             MpCompat.harmony.Patch(AccessTools.Method(typeof(Window_NeuralMatrixManagement), nameof(Window_NeuralMatrixManagement.DrawRightPanel)),
                 prefix: new HarmonyMethod(typeof(Window_NeuralMatrixManagementDrawRightPanel_Patch), nameof(Window_NeuralMatrixManagementDrawRightPanel_Patch.Prefix)),
-                postfix: new HarmonyMethod(typeof(Window_NeuralMatrixManagementDrawRightPanel_Patch), nameof(Window_NeuralMatrixManagementDrawRightPanel_Patch.Finalizer)));
+                finalizer: new HarmonyMethod(typeof(Window_NeuralMatrixManagementDrawRightPanel_Patch), nameof(Window_NeuralMatrixManagementDrawRightPanel_Patch.Finalizer)));
 
             MpCompat.harmony.Patch(AccessTools.Method(typeof(Window_NeuralMatrixManagement), nameof(Window_NeuralMatrixManagement.DrawStackEntry)),
                 prefix: new HarmonyMethod(typeof(Window_NeuralMatrixManagementDrawStackEntry_Patch), nameof(Window_NeuralMatrixManagementDrawStackEntry_Patch.Prefix))
@@ -144,10 +144,10 @@ namespace Multiplayer.Compat
                 );
             MpCompat.harmony.Patch(AccessTools.Method(typeof(Window_StackEditor), nameof(Window_StackEditor.DoWindowContents)),
                 prefix: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.PreDoWindowContents)),
-                postfix: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.FinalizerDoWindowContents)));
+                finalizer: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.FinalizerDoWindowContents)));
             MpCompat.harmony.Patch(AccessTools.Method(typeof(Window_StackEditor), nameof(Window_StackEditor.DrawAcceptCancelButtons)),
                 prefix: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.PreDrawAcceptCancelButtons)),
-                postfix: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.FinalizerDrawAcceptCancelButtons)));
+                finalizer: new HarmonyMethod(typeof(Window_StackEditor_Draw_Patch), nameof(Window_StackEditor_Draw_Patch.FinalizerDrawAcceptCancelButtons)));
 
             FieldNeuralDataNeuralDataRewritten = MP.RegisterSyncField(AccessTools.Field(typeof(NeuralData), nameof(NeuralData.neuralDataRewritten)));
             FieldNeuralDataEditTime = MP.RegisterSyncField(AccessTools.Field(typeof(NeuralData), nameof(NeuralData.editTime)));
@@ -159,7 +159,7 @@ namespace Multiplayer.Compat
 
             MpCompat.harmony.Patch(AccessTools.Method(typeof(NeuralData), nameof(NeuralData.RefreshDummyPawn)),
                 prefix: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.Prefix)),
-                postfix: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.Finalizer)));
+                finalizer: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.Finalizer)));
         }
         static class Window_StackEditor_ResetIndices_Patch
         {

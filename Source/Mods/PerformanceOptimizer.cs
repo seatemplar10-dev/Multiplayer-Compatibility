@@ -365,6 +365,8 @@ namespace Multiplayer.Compat
         // did not -> different mood totals, mental break thresholds, ... -> "Wrong random state".
         private static bool IsSimulation()
         {
+            if (!UnityData.IsInMainThread)
+                return false;
             if (!MP.IsInMultiplayer)
                 return true;
             if (MP.IsExecutingSyncCommand)

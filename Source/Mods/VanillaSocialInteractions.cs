@@ -1,7 +1,10 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection.Emit;
 using HarmonyLib;
+using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -29,6 +32,7 @@ namespace Multiplayer.Compat
         private static AccessTools.FieldRef<IDictionary> averageOpinionCacheField;
         private static AccessTools.FieldRef<object> socialInteractionsManagerField;
         private static AccessTools.FieldRef<IDictionary> checkedPawnsField;
+        private static FastInvokeHandler averageOpinionOfMethod;
 
         // Waylith lane VSIE
         private static Type managerType;
@@ -90,6 +94,69 @@ namespace Multiplayer.Compat
                 AccessTools.DeclaredMethod("VanillaSocialInteractionsExpanded.Workers:TryCauseGroupFights"));
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(managerType, "GameComponentTick"),
                 prefix: new HarmonyMethod(typeof(VanillaSocialInteractions), nameof(PreGameComponentTick)));
+
+            // Wave B1 (Class 1 P0): keep VSIE_Utils.GetAverageOpinionOf read-only in UI (no 3600-tick sim cache pollution)
+            // and fix TryRegisterNewColonist multifaction Faction.OfPlayer check.
+            var vsieUtilsType = AccessTools.TypeByName("VanillaSocialInteractionsExpanded.VSIE_Utils");
+            if (vsieUtilsType != null)
+            {
+                var avgMethod = AccessTools.DeclaredMethod(vsieUtilsType, "AverageOpinionOf", new[] { typeof(Pawn) });
+                var getAvgMethod = AccessTools.DeclaredMethod(vsieUtilsType, "GetAverageOpinionOf", new[] { typeof(Pawn) });
+                if (avgMethod != null && getAvgMethod != null)
+                {
+                    averageOpinionOfMethod = MethodInvoker.GetHandler(avgMethod);
+                    Track2SMF.Patch(getAvgMethod, typeof(VanillaSocialInteractions), prefix: nameof(PreGetAverageOpinionOf), label: "VSIE VSIE_Utils.GetAverageOpinionOf");
+                }
+
+                var tryRegMethod = AccessTools.DeclaredMethod(vsieUtilsType, "TryRegisterNewColonist", new[] { typeof(Pawn), typeof(Faction) });
+                Track2SMF.Patch(tryRegMethod, typeof(VanillaSocialInteractions), transpiler: nameof(TranspileTryRegisterNewColonist), label: "VSIE VSIE_Utils.TryRegisterNewColonist");
+            }
+        }
+
+        private static bool PreGetAverageOpinionOf(Pawn pawn, ref float __result)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || pawn == null || averageOpinionOfMethod == null)
+                return true;
+            __result = (float)averageOpinionOfMethod(null, pawn);
+            return false;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileTryRegisterNewColonist(IEnumerable<CodeInstruction> instructions)
+        {
+            var getOfPlayer = AccessTools.PropertyGetter(typeof(Faction), nameof(Faction.OfPlayer));
+            var isRealPlayer = AccessTools.Method(typeof(FieldV2NewModsUtil), nameof(FieldV2NewModsUtil.IsAnyRealPlayerFaction), new[] { typeof(Faction) });
+            var list = new List<CodeInstruction>(instructions);
+            int replaced = 0;
+            for (int i = 0; i < list.Count - 1; i++)
+            {
+                if (!list[i].Calls(getOfPlayer)) continue;
+                var next = list[i + 1];
+                if (next.opcode == OpCodes.Bne_Un || next.opcode == OpCodes.Bne_Un_S)
+                {
+                    list[i].opcode = OpCodes.Call;
+                    list[i].operand = isRealPlayer;
+                    next.opcode = next.opcode == OpCodes.Bne_Un ? OpCodes.Brfalse : OpCodes.Brfalse_S;
+                    replaced++;
+                }
+                else if (next.opcode == OpCodes.Beq || next.opcode == OpCodes.Beq_S)
+                {
+                    list[i].opcode = OpCodes.Call;
+                    list[i].operand = isRealPlayer;
+                    next.opcode = next.opcode == OpCodes.Beq ? OpCodes.Brtrue : OpCodes.Brtrue_S;
+                    replaced++;
+                }
+                else if (next.opcode == OpCodes.Ceq)
+                {
+                    list[i].opcode = OpCodes.Call;
+                    list[i].operand = isRealPlayer;
+                    next.opcode = OpCodes.Nop;
+                    next.operand = null;
+                    replaced++;
+                }
+            }
+            if (replaced == 0)
+                Log.Warning("[MPCompat - VSIE] VSIE_Utils.TryRegisterNewColonist: 0 Faction.OfPlayer checks replaced.");
+            return list;
         }
 
         private static void ClearCache()

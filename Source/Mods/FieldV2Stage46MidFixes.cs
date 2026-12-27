@@ -897,9 +897,7 @@ namespace Multiplayer.Compat
     internal class FieldV2Wave3bReGrowthCore
     {
         private static readonly MethodInfo MCameraJump1 = AccessTools.Method(typeof(CameraJumper), nameof(CameraJumper.TryJump), new[] { typeof(GlobalTargetInfo), typeof(CameraJumper.MovementMode) });
-        private static readonly MethodInfo MCameraJump2 = AccessTools.Method(typeof(CameraJumper), nameof(CameraJumper.TryJumpAndSelect), new[] { typeof(GlobalTargetInfo), typeof(CameraJumper.MovementMode) });
         private static readonly MethodInfo MJumpIfOwner = AccessTools.Method(typeof(FieldV2Wave3bReGrowthCore), nameof(JumpIfOwner));
-        private static readonly MethodInfo MJumpAndSelectIfOwner = AccessTools.Method(typeof(FieldV2Wave3bReGrowthCore), nameof(JumpAndSelectIfOwner));
         private static Faction activeVisitFaction;
 
         public FieldV2Wave3bReGrowthCore(ModContentPack mod)
@@ -962,15 +960,9 @@ namespace Multiplayer.Compat
             CameraJumper.TryJump(target, mode);
         }
 
-        private static void JumpAndSelectIfOwner(GlobalTargetInfo target, CameraJumper.MovementMode mode)
-        {
-            if (MP.IsInMultiplayer && activeVisitFaction != null && MP.RealPlayerFaction != activeVisitFaction)
-                return;
-            CameraJumper.TryJumpAndSelect(target, mode);
-        }
-
         private static IEnumerable<CodeInstruction> TranspileGateCameraJump(IEnumerable<CodeInstruction> instructions)
         {
+            int n = 0;
             foreach (var ci in instructions)
             {
                 if (MCameraJump1 != null && ci.Calls(MCameraJump1))
@@ -979,18 +971,13 @@ namespace Multiplayer.Compat
                     repl.labels.AddRange(ci.labels);
                     repl.blocks.AddRange(ci.blocks);
                     yield return repl;
-                    continue;
-                }
-                if (MCameraJump2 != null && ci.Calls(MCameraJump2))
-                {
-                    var repl = new CodeInstruction(OpCodes.Call, MJumpAndSelectIfOwner);
-                    repl.labels.AddRange(ci.labels);
-                    repl.blocks.AddRange(ci.blocks);
-                    yield return repl;
+                    n++;
                     continue;
                 }
                 yield return ci;
             }
+            if (n == 0)
+                Log.Warning("[MPCompat - ReGrowthCore] AbandonedCamp.Visit lambda: 0 CameraJumper.TryJump calls replaced.");
         }
 
         private static bool PreIgniteOrder(LocalTargetInfo __0)

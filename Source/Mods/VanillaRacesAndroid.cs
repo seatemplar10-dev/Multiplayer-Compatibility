@@ -230,7 +230,7 @@ namespace Multiplayer.Compat
                 trySetChoicesMethod = MethodInvoker.GetHandler(method);
                 MpCompat.harmony.Patch(method,
                     prefix: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PreSetChoices)),
-                    postfix: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PostSetChoices)));
+                    finalizer: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PostSetChoices)));
 
                 passionChoiceCountField = AccessTools.FieldRefAccess<int>(type, "passionChoiceCount");
                 passionGainsCountField = AccessTools.FieldRefAccess<int>(type, "passionGainsCount");
@@ -243,7 +243,7 @@ namespace Multiplayer.Compat
                 type = AccessTools.TypeByName("VREAndroids.Dialog_AndroidAwakenedChoices");
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(type, nameof(Window.DoWindowContents)),
                     prefix: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PreAwakeningDraw)),
-                    postfix: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PostAwakeningDraw)));
+                    finalizer: new HarmonyMethod(typeof(VanillaRacesAndroid), nameof(PostAwakeningDraw)));
 
                 type = typeof(LetterStack);
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(type, nameof(LetterStack.RemoveLetter)),
@@ -415,11 +415,22 @@ namespace Multiplayer.Compat
 
         #region Choice letter
 
-        private static void PreSetChoices(Thing ___pawn, Letter __instance)
-            => Rand.PushState(Gen.HashCombineInt(___pawn.thingIDNumber, __instance.arrivalTick));
+        private static void PreSetChoices(Thing ___pawn, Letter __instance, out bool __state)
+        {
+            if (___pawn == null || __instance == null)
+            {
+                __state = false;
+                return;
+            }
+            Rand.PushState(Gen.HashCombineInt(___pawn.thingIDNumber, __instance.arrivalTick));
+            __state = true;
+        }
 
-        private static void PostSetChoices()
-            => Rand.PopState();
+        private static void PostSetChoices(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
+        }
 
         private static void DefaultDialogSelection(ChoiceLetter letter)
         {

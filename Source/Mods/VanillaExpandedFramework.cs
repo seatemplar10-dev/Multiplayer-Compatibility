@@ -1743,12 +1743,40 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(newFactionSpawningDialogType, "Ignore");
             MP.RegisterSyncWorker<Window>(SyncFactionDiscoveryDialog, newFactionSpawningDialogType);
 
-            // This will only open the dialog for host only on game load, but will
-            // allow other players to access it from the mod settings.
+            // Class 4 P0-16 + C1: keep LoadedGame.OnGameLoaded running on BOTH Host and Joiner so
+            // NewFactionSpawningUtility.SpawnFactions(forcedFactions) executes symmetrically on both peers,
+            // under a canonical LowestRealPlayer faction push. Suppress only Dialog_NewFactionSpawning.OpenDialog
+            // on non-host while inside OnGameLoaded, preserving access from mod settings for non-host players.
             var type = AccessTools.TypeByName("VEF.Factions.VanillaExpandedFramework_GameComponentUtility_LoadedGame_Patch");
             type = AccessTools.Inner(type, "LoadedGame");
             MpCompat.harmony.Patch(AccessTools.Method(type, "OnGameLoaded"),
-                new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(HostOnlyNewFactionDialog)));
+                prefix: new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(PreOnGameLoadedTrack)),
+                finalizer: new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(FinalOnGameLoadedTrack)));
+            MpCompat.harmony.Patch(
+                AccessTools.Method(newFactionSpawningDialogType, "OpenDialog", new[] { typeof(IEnumerator<FactionDef>), typeof(FactionDef) }),
+                prefix: new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(HostOnlyNewFactionDialogOnLoad)));
+
+            // Multifaction safety for NewFactionSpawningUtility (forced spawns on load AND dialog-triggered spawns):
+            // 1. IsFarEnoughFromPlayer checks all real player settlements, not just local Faction.OfPlayer.
+            // 2. InitializeFaction applies ScenPartUtility.startingGoodwillRangeCache to all real player factions in loadID order.
+            var spawningUtilType = AccessTools.TypeByName("VEF.Factions.NewFactionSpawningUtility");
+            if (spawningUtilType != null)
+            {
+                var isFarEnoughM = MpMethodUtil.GetLocalFunc(spawningUtilType, "CreateSettlements", localFunc: "IsFarEnoughFromPlayer");
+                if (isFarEnoughM != null)
+                {
+                    MpCompat.harmony.Patch(isFarEnoughM,
+                        transpiler: new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(TranspileIsFarEnoughFromPlayer)));
+                }
+                var initFactionM = AccessTools.DeclaredMethod(spawningUtilType, "InitializeFaction", new[] { typeof(Faction), typeof(FactionRelationKind) });
+                var scenPartUtilType = AccessTools.TypeByName("VEF.Factions.ScenPartUtility");
+                startingGoodwillCacheField = scenPartUtilType == null ? null : AccessTools.DeclaredField(scenPartUtilType, "startingGoodwillRangeCache");
+                if (initFactionM != null && startingGoodwillCacheField != null)
+                {
+                    MpCompat.harmony.Patch(initFactionM,
+                        prefix: new HarmonyMethod(typeof(VanillaExpandedFramework), nameof(PreInitializeNewFaction)));
+                }
+            }
         }
 
         private static void SyncFactionDiscoveryDialog(SyncWorker sync, ref Window window)
@@ -1780,7 +1808,86 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static bool HostOnlyNewFactionDialog() => !MP.IsInMultiplayer || MP.IsHosting;
+        private static bool inOnGameLoadedFactionDiscovery;
+        private static FieldInfo startingGoodwillCacheField;
+
+        private struct OnGameLoadedTrackState
+        {
+            public bool PrevFlag;
+            public bool PushedFaction;
+        }
+
+        private static void PreOnGameLoadedTrack(out OnGameLoadedTrackState __state)
+        {
+            __state = new OnGameLoadedTrackState
+            {
+                PrevFlag = inOnGameLoadedFactionDiscovery,
+                PushedFaction = false
+            };
+            inOnGameLoadedFactionDiscovery = true;
+            if (MP.IsInMultiplayer)
+            {
+                var firstReal = FullCust3.LowestRealPlayer();
+                if (firstReal != null)
+                {
+                    FullCust3.Push(null, firstReal);
+                    __state.PushedFaction = true;
+                }
+            }
+        }
+
+        private static void FinalOnGameLoadedTrack(OnGameLoadedTrackState __state)
+        {
+            inOnGameLoadedFactionDiscovery = __state.PrevFlag;
+            if (__state.PushedFaction)
+                FullCust3.Pop(null);
+        }
+
+        private static bool HostOnlyNewFactionDialogOnLoad(IEnumerator<FactionDef> enumerator)
+        {
+            if (MP.IsInMultiplayer && !MP.IsHosting && inOnGameLoadedFactionDiscovery)
+            {
+                enumerator?.Dispose();
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PreInitializeNewFaction(Faction faction)
+        {
+            if (!MP.IsInMultiplayer || faction == null)
+                return true;
+            if (startingGoodwillCacheField?.GetValue(null) is Dictionary<FactionDef, IntRange> cache
+                && faction.def != null && cache.TryGetValue(faction.def, out var intRange))
+            {
+                var realPlayers = Track2SMF.RealPlayerFactions();
+                realPlayers.Sort((a, b) => a.loadID.CompareTo(b.loadID));
+                for (int i = 0; i < realPlayers.Count; i++)
+                {
+                    var pf = realPlayers[i];
+                    if (pf != null && pf != faction)
+                    {
+                        faction.TryAffectGoodwillWith(
+                            pf,
+                            intRange.RandomInRange - faction.GoodwillWith(pf),
+                            canSendMessage: false,
+                            canSendHostilityLetter: false);
+                    }
+                }
+            }
+            Find.FactionManager.Add(faction);
+            return false;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileIsFarEnoughFromPlayer(IEnumerable<CodeInstruction> instructions)
+        {
+            var list = new List<CodeInstruction>(instructions);
+            int replaced = FieldV2C4Util.RewriteOfPlayerComparisons(
+                list, FieldV2C4Util.MOfPlayerGetter, FieldV2C4Util.MIsRealPlayerOrOfPlayer);
+            if (replaced == 0)
+                Log.Warning("[MPCompat - VEF] TranspileIsFarEnoughFromPlayer matched 0 Faction.get_OfPlayer comparisons.");
+            return list;
+        }
 
         #endregion
 
