@@ -828,7 +828,7 @@ namespace Multiplayer.Compat
         }
     }
 
-    // 16. zal.animalcages — CageUtility.Reachable Find.CurrentMap -> pawn.MapHeld + sync Building_Cage.SetForPrisoners
+    // 16. zal.animalcages — sync Building_Cage.SetForPrisoners (CageUtility.Reachable already uses pawn.MapHeld in 1.7)
     [MpCompatFor("zal.animalcages")]
     internal class Track2AnimalCages
     {
@@ -836,17 +836,6 @@ namespace Multiplayer.Compat
         {
             Track2SimHelpers.TryPatch("AnimalCages", () =>
             {
-                var reachable = AccessTools.DeclaredMethod("AnimalCage.CageUtility:Reachable");
-                if (reachable != null)
-                {
-                    MpCompat.harmony.Patch(reachable, prefix: new HarmonyMethod(typeof(Track2AnimalCages), nameof(PreReachable)));
-                    Track2SimHelpers.PatchCurrentMapWithArgHelper("AnimalCages", reachable, 3,
-                        AccessTools.Method(typeof(Track2AnimalCages), nameof(TraverseParmsMap)));
-                    Log.Message($"{Track2SimHelpers.Tag} AnimalCages: CageUtility.Reachable Find.CurrentMap -> pawn.MapHeld");
-                }
-                else
-                    Log.Warning($"{Track2SimHelpers.Tag} AnimalCages: AnimalCage.CageUtility:Reachable not found");
-
                 var setForPrisoners = AccessTools.DeclaredMethod("AnimalCage.Building_Cage:SetForPrisoners");
                 if (setForPrisoners != null)
                 {
@@ -857,19 +846,6 @@ namespace Multiplayer.Compat
                     Log.Warning($"{Track2SimHelpers.Tag} AnimalCages: AnimalCage.Building_Cage:SetForPrisoners not found");
             });
         }
-
-        private static bool PreReachable(TraverseParms traverseParams, ref bool __result)
-        {
-            if (MP.IsInMultiplayer && (traverseParams.pawn == null || traverseParams.pawn.MapHeld == null))
-            {
-                __result = false;
-                return false;
-            }
-            return true;
-        }
-
-        private static Map TraverseParmsMap(TraverseParms traverseParams)
-            => MP.IsInMultiplayer ? (traverseParams.pawn?.MapHeld ?? Track2SimHelpers.DeterministicHomeMap()) : Find.CurrentMap;
     }
 
     // 17. oels.vehiclemapframework — SetTile sync + 4 Find.CurrentMap sim sites + CompPipeConnector / DBH / RF gizmos

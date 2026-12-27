@@ -32,6 +32,13 @@ namespace Multiplayer.Compat
         private static FieldInfo linkTargetChannelField;
         private static FieldInfo linkTargetCategoryIndexField;
         private static MethodInfo updateColorsMethod;
+        private static FieldInfo fixGenderPostSpawnField;
+        private static Type thingDefAlienRaceType;
+        private static FieldInfo alienRaceField;
+        private static FieldInfo generalSettingsField;
+        private static FieldInfo maleGenderProbField;
+        private static Type alienInfoType;
+        private static FieldInfo infoMaleGenderProbField;
 
         public AlienRace(ModContentPack mod)
         {
@@ -77,6 +84,16 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(AlienRace), nameof(OnAcceptPrefix)),
                 postfix: new HarmonyMethod(typeof(AlienRace), nameof(OnAcceptPostfix)));
 
+            // Resolve fixGenderPostSpawn fields so SpawnSetupPostfix resolves gender & name deterministically on all peers
+            // (including headless/off-screen peers) instead of inside camera-gated AlienRenderTreePatches.TrySetupGraphIfNeededPrefix.
+            fixGenderPostSpawnField = AccessTools.DeclaredField(alienCompType, "fixGenderPostSpawn");
+            thingDefAlienRaceType = AccessTools.TypeByName("AlienRace.ThingDef_AlienRace");
+            alienRaceField = thingDefAlienRaceType == null ? null : AccessTools.DeclaredField(thingDefAlienRaceType, "alienRace");
+            generalSettingsField = alienRaceField == null ? null : AccessTools.DeclaredField(alienRaceField.FieldType, "generalSettings");
+            maleGenderProbField = generalSettingsField == null ? null : AccessTools.DeclaredField(generalSettingsField.FieldType, "maleGenderProbability");
+            alienInfoType = AccessTools.TypeByName("AlienRace.Info");
+            infoMaleGenderProbField = alienInfoType == null ? null : AccessTools.DeclaredField(alienInfoType, "maleGenderProbability");
+
             // FIXES row 111 (HAR 1.6 decompile, 14 Nov 2026). AlienComp.UpdateColors fills the favorite, ideo and mech colour channels
             // (saved in colorChannels, and Faction.mechColor through AllegianceColor). It is only called from the render tree setup,
             // so a PC that never draws the pawn (the headless arbiter) saves them empty. UpdateColors uses no Rand and only
@@ -86,7 +103,7 @@ namespace Multiplayer.Compat
             updateColorsMethod = AccessTools.DeclaredMethod(alienCompType, "UpdateColors");
             if (updateColorsMethod == null)
                 Log.Error("[MPCompat] Humanoid Alien Races: AlienComp.UpdateColors not found, favorite/ideo/mech colours stay per PC");
-            else if (!LabOff.Row(111)) // lab switch row 111 (wave 2, 17 Nov): off = old behaviour
+            if ((updateColorsMethod != null && !LabOff.Row(111)) || fixGenderPostSpawnField != null)
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Pawn), nameof(Pawn.SpawnSetup)),
                     postfix: new HarmonyMethod(typeof(AlienRace), nameof(SpawnSetupPostfix)));
 
@@ -121,10 +138,61 @@ namespace Multiplayer.Compat
             var comp = __instance.AllComps.FirstOrDefault(c => c.GetType() == alienCompType);
             if (comp == null) return;
 
-            Rand.PushState(Gen.HashCombineInt(__instance.thingIDNumber, 1114112));
-            try { updateColorsMethod.Invoke(comp, null); }
-            catch (Exception e) { Log.Warning($"[MPCompat] Humanoid Alien Races: UpdateColors failed for {__instance}: {e.InnerException ?? e}"); }
-            finally { Rand.PopState(); }
+            if (fixGenderPostSpawnField != null && __instance.story != null
+                && thingDefAlienRaceType != null && thingDefAlienRaceType.IsInstanceOfType(__instance.def)
+                && (bool)fixGenderPostSpawnField.GetValue(comp))
+            {
+                Rand.PushState(Gen.HashCombineInt(__instance.thingIDNumber, 1114113));
+                try
+                {
+                    float? maleProb = null;
+                    if (alienInfoType != null && infoMaleGenderProbField != null && __instance.kindDef?.modExtensions != null)
+                    {
+                        for (int i = 0; i < __instance.kindDef.modExtensions.Count; i++)
+                        {
+                            var ext = __instance.kindDef.modExtensions[i];
+                            if (ext != null && alienInfoType.IsInstanceOfType(ext))
+                            {
+                                maleProb = (float)infoMaleGenderProbField.GetValue(ext);
+                                break;
+                            }
+                        }
+                    }
+                    if (!maleProb.HasValue && alienRaceField != null && generalSettingsField != null && maleGenderProbField != null)
+                    {
+                        var alienRaceObj = alienRaceField.GetValue(__instance.def);
+                        var genSettingsObj = alienRaceObj == null ? null : generalSettingsField.GetValue(alienRaceObj);
+                        if (genSettingsObj != null)
+                            maleProb = (float)maleGenderProbField.GetValue(genSettingsObj);
+                    }
+                    if (maleProb.HasValue)
+                    {
+                        Gender gender = !(Rand.Value >= maleProb.Value) ? Gender.Male : Gender.Female;
+                        if (__instance.gender != gender)
+                        {
+                            __instance.gender = gender;
+                            __instance.Name = PawnBioAndNameGenerator.GeneratePawnName(__instance);
+                        }
+                    }
+                    fixGenderPostSpawnField.SetValue(comp, false);
+                }
+                catch (Exception e)
+                {
+                    Log.Warning($"[MPCompat] Humanoid Alien Races: fixGenderPostSpawn failed for {__instance}: {e.InnerException ?? e}");
+                }
+                finally
+                {
+                    Rand.PopState();
+                }
+            }
+
+            if (updateColorsMethod != null && !LabOff.Row(111))
+            {
+                Rand.PushState(Gen.HashCombineInt(__instance.thingIDNumber, 1114112));
+                try { updateColorsMethod.Invoke(comp, null); }
+                catch (Exception e) { Log.Warning($"[MPCompat] Humanoid Alien Races: UpdateColors failed for {__instance}: {e.InnerException ?? e}"); }
+                finally { Rand.PopState(); }
+            }
         }
 
         static void StylingStationCtorPrefix(Pawn pawn)

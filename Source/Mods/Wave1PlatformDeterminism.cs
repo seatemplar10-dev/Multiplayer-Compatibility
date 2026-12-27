@@ -124,6 +124,7 @@ namespace Multiplayer.Compat
             try
             {
                 int checkedCount = 0;
+                int repairedCount = 0;
                 int mismatchCount = 0;
                 int collisionCount = 0;
                 var perTypeCounts = new Dictionary<string, (int mismatches, int collisions)>();
@@ -141,6 +142,11 @@ namespace Multiplayer.Compat
                     {
                         var d = list[i] as Def;
                         if (d == null || d.defName == null) continue;
+                        if (d.defNameHash == 0 && !string.IsNullOrEmpty(d.defName))
+                        {
+                            d.ResolveDefNameHash();
+                            repairedCount++;
+                        }
                         checkedCount++;
                         int expected = GenText.StableStringHash(d.defName);
                         if (d.defNameHash != expected)
@@ -167,7 +173,7 @@ namespace Multiplayer.Compat
                 }
                 if (mismatchCount == 0 && collisionCount == 0)
                 {
-                    Log.Message($"{Tag}Def hash self-check OK: {checkedCount} loaded+implied defs, 0 mismatches, 0 same-type collisions.");
+                    Log.Message($"{Tag}Def hash self-check OK: {checkedCount} loaded+implied defs (repaired {repairedCount} hash-0 defs), 0 mismatches, 0 same-type collisions.");
                 }
                 else
                 {

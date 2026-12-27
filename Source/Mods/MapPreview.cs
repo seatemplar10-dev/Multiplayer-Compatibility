@@ -30,8 +30,10 @@ namespace Multiplayer.Compat
         private static MethodInfo getFor;
         private static MethodInfo commit3;
         private static MethodInfo reset2;
+        private static PropertyInfo requestPromiseProp;
+        private static MethodInfo promiseRejectMethod;
 
-        public MapPreviewCompat(ModContentPack mod) => Patch();
+        public MapPreviewCompat(ModContentPack mod) => LongEventHandler.ExecuteWhenFinished(Patch);
 
         internal static void Patch()
         {
@@ -45,7 +47,8 @@ namespace Multiplayer.Compat
             commit3 = dataType == null ? null : AccessTools.DeclaredMethod(dataType, "Commit", new[] { typeof(int), typeof(int), typeof(bool) });
             reset2 = dataType == null ? null : AccessTools.DeclaredMethod(dataType, "Reset", new[] { typeof(int), typeof(bool) });
             var tryGet = dataType == null ? null : AccessTools.DeclaredMethod(dataType, "TryGet");
-            var work = AccessTools.Method("MapPreview.MapPreviewGenerator:DoThreadWork");
+            var genType = AccessTools.TypeByName("MapPreview.MapPreviewGenerator");
+            var work = genType == null ? null : AccessTools.DeclaredMethod(genType, "DoThreadWork");
             if (commit3 == null || reset2 == null || tryGet == null || getFor == null || work == null)
             {
                 Log.Warning(LogPrefix + "row 513: a Map Preview method was not found, nothing patched");
@@ -57,6 +60,38 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(reset2, prefix: new HarmonyMethod(typeof(MapPreviewCompat), nameof(PreReset)));
             MpCompat.harmony.Patch(tryGet, prefix: new HarmonyMethod(typeof(MapPreviewCompat), nameof(PreTryGet)));
             MpCompat.harmony.Patch(work, prefix: new HarmonyMethod(typeof(MapPreviewCompat), nameof(PreWorker)));
+
+            var queuePreview = AccessTools.DeclaredMethod(genType, "QueuePreviewRequest");
+            var reqType = AccessTools.TypeByName("MapPreview.MapPreviewRequest");
+            requestPromiseProp = reqType == null ? null : AccessTools.Property(reqType, "Promise");
+            promiseRejectMethod = requestPromiseProp?.PropertyType == null
+                ? null
+                : AccessTools.Method(requestPromiseProp.PropertyType, "Reject", new[] { typeof(Exception) });
+            if (queuePreview != null)
+            {
+                MpCompat.harmony.Patch(queuePreview,
+                    prefix: new HarmonyMethod(typeof(MapPreviewCompat), nameof(PreQueuePreviewRequest)) { priority = Priority.First });
+            }
+            else
+            {
+                Log.Warning(LogPrefix + "MapPreviewGenerator.QueuePreviewRequest not found");
+            }
+
+            var clearForcePause = new HarmonyMethod(typeof(MapPreviewCompat), nameof(PostClearForcePauseInMp));
+            foreach (var winName in new[] { "MapPreview.MapSeedRerollWindow", "MapPreview.MapSeedRerollWindow+GoToWindow" })
+            {
+                var wt = AccessTools.TypeByName(winName);
+                if (wt == null)
+                {
+                    Log.Warning(LogPrefix + winName + " not found");
+                    continue;
+                }
+                foreach (var ctor in AccessTools.GetDeclaredConstructors(wt, searchForStatic: false))
+                    MpCompat.harmony.Patch(ctor, postfix: clearForcePause);
+            }
+
+            Track2SMF.RegisterReset(ResetOverlay);
+
             var pause = AccessTools.DeclaredMethod(typeof(TickManager), nameof(TickManager.Pause));
             var speedSet = AccessTools.PropertySetter(typeof(TickManager), nameof(TickManager.CurTimeSpeed));
             var removeAll = AccessTools.DeclaredMethod(typeof(TickManager), nameof(TickManager.RemoveAllFromMap));
@@ -64,7 +99,42 @@ namespace Multiplayer.Compat
             foreach (var m in new[] { pause, speedSet, removeAll, endAll })
                 if (m != null)
                     MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(MapPreviewCompat), nameof(SkipOnPreviewWorker)));
-            Log.Message(LogPrefix + "row 513: Map Preview seed reroll synced, preview worker kept off the live TickManager");
+            Log.Message(LogPrefix + "row 513: Map Preview seed reroll synced, live preview gated while unpaused in MP, forcePause cleared, overlay reset registered");
+        }
+
+        private static void ResetOverlay()
+        {
+            lock (overlay)
+                overlay.Clear();
+        }
+
+        private static bool PreQueuePreviewRequest(object request, ref object __result)
+        {
+            if (!MP.IsInMultiplayer || request == null)
+                return true;
+            if (Current.ProgramState != ProgramState.Playing)
+                return true;
+            if ((Find.TickManager != null && !Find.TickManager.Paused) || MapGenerator.mapBeingGenerated != null)
+            {
+                var promise = requestPromiseProp?.GetValue(request);
+                if (promise != null)
+                {
+                    try
+                    {
+                        promiseRejectMethod?.Invoke(promise, new object[] { new NotSupportedException("Map preview requires paused game in multiplayer") });
+                    }
+                    catch { }
+                }
+                __result = promise;
+                return false;
+            }
+            return true;
+        }
+
+        private static void PostClearForcePauseInMp(Window __instance)
+        {
+            if (MP.IsInMultiplayer && __instance != null)
+                __instance.forcePause = false;
         }
 
         private static bool PreWorker()

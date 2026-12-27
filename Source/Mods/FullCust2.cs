@@ -11,7 +11,7 @@ using Verse.AI;
 
 namespace Multiplayer.Compat
 {
-    /// <summary>FULL1127 CU2 (P3CUST group B2): Perspective Shift, Vehicle Map Framework, Force Do Job (the Force Do Job part is called from FullForceDoJob in FullKE.cs).</summary>
+    /// <summary>FULL1127 CU2 (P3CUST group B2): Perspective Shift, Vehicle Map Framework (Force Do Job consolidated into FieldV2ForceDoJob in FieldV2GoreClockFixes.cs).</summary>
     internal static class FullCust2
     {
         private const string Tag = "[MPCompat - FULL1127 CU]";
@@ -69,68 +69,7 @@ namespace Multiplayer.Compat
         }
 
         // ---------- Force Do Job ----------
-        private static FieldInfo choicesField;
-        private static FieldInfo selfTendTimerField;
-        private static FieldInfo allowAllJobsField;
-        private static FieldInfo allowSelfTendField;
-
-        public static void ClearChoices() { if (choicesField != null) choicesField.SetValue(null, null); }
-
-        // Float menu prefix of the mod, MP version: set the UI-only static, send the self-tend write (selfTend + timer) as one synced call.
-        private static bool FloatMenuPrefix(List<Pawn> selectedPawns)
-        {
-            if (!MP.IsInMultiplayer) return true;
-            var pawn = selectedPawns != null && selectedPawns.Count > 0 ? selectedPawns[0] : null;
-            choicesField.SetValue(null, pawn);
-            if (pawn != null && pawn.playerSettings != null && !pawn.playerSettings.selfTend && (bool)allowSelfTendField.GetValue(null))
-            {
-                // the value is computed here, from this PC's settings, and sent: the other PC applies the same bool
-                var value = (bool)allowAllJobsField.GetValue(null) || (pawn.story != null && !pawn.WorkTypeIsDisabled(WorkTypeDefOf.Doctor));
-                SyncedSelfTend(pawn, value);
-            }
-            return false;
-        }
-
-        [SyncMethod]
-        public static void SyncedSelfTend(Pawn pawn, bool value)
-        {
-            if (pawn?.playerSettings == null) return;
-            var timer = (Dictionary<Pawn, long>)selfTendTimerField.GetValue(null);
-            timer[pawn] = Find.TickManager.TicksGame * (10000000L / 60L); // same units as the KE transpiler
-            pawn.playerSettings.selfTend = value;
-        }
-
-        public static void ForceDoJobFinalizer() => ClearChoices();
-        public static void ForceDoJobTickPrefix() => ClearChoices();
-
-        public static int PatchForceDoJob()
-        {
-            var main = AccessTools.TypeByName("ForceDoJob.Main");
-            var settings = AccessTools.TypeByName("ForceDoJob.Settings");
-            var prefixM = AccessTools.Method("ForceDoJob.Patch_FloatMenuMakerMap_ChoicesAtFor:Prefix");
-            var getOptions = AccessTools.Method(typeof(FloatMenuMakerMap), nameof(FloatMenuMakerMap.GetOptions));
-            if (main == null || settings == null || prefixM == null || getOptions == null)
-            {
-                Log.Error($"{Tag} Force Do Job: member not found (Main {main != null}, Settings {settings != null}, Prefix {prefixM != null}, GetOptions {getOptions != null})");
-                return 0;
-            }
-            choicesField = AccessTools.Field(main, "ChoicesForPawn");
-            selfTendTimerField = AccessTools.Field(main, "SelfTendTimer");
-            allowAllJobsField = AccessTools.Field(settings, "allowPawnsToDoAllJobs");
-            allowSelfTendField = AccessTools.Field(settings, "allowPawnsToSelfTend");
-            if (choicesField == null || selfTendTimerField == null || allowAllJobsField == null || allowSelfTendField == null)
-            {
-                Log.Error($"{Tag} Force Do Job: static field not found");
-                return 0;
-            }
-            var tick = AccessTools.Method(typeof(TickManager), nameof(TickManager.DoSingleTick));
-            MpCompat.harmony.Patch(prefixM, prefix: new HarmonyMethod(typeof(FullCust2), nameof(FloatMenuPrefix)));
-            MpCompat.harmony.Patch(getOptions, finalizer: new HarmonyMethod(typeof(FullCust2), nameof(ForceDoJobFinalizer)));
-            MpCompat.harmony.Patch(tick, prefix: new HarmonyMethod(typeof(FullCust2), nameof(ForceDoJobTickPrefix)));
-            MP.RegisterSyncMethod(typeof(FullCust2), nameof(SyncedSelfTend));
-            Log.Message($"{Tag} Force Do Job: ChoicesForPawn cleared on exit/tick, self-tend write synced, registered");
-            return 3;
-        }
+        // Consolidated into FieldV2ForceDoJob in FieldV2GoreClockFixes.cs.
 
         // ---------- Perspective Shift ----------
         // Avatar input handlers call pawn.jobs.StartJob / EndCurrentJob on the clicking PC only. Each call site in the mod's Avatar type goes through a shim that

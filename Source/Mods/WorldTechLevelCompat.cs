@@ -63,9 +63,14 @@ namespace Multiplayer.Compat
         internal static FieldInfo allSelectableTechLevelsField;
         internal static MethodInfo selectionLabelMethod;
         internal static FieldInfo wtlSettingsField;
+        internal static MethodInfo applyChangesIfDirtyMethod;
         internal static MethodInfo applyLevelsMethod;
         internal static MethodInfo applyFiltersMethod;
         internal static FieldInfo questRetryStatsField;
+        internal static Type questRetryEntryType;
+        internal static ConstructorInfo questRetryEntryCtor;
+        internal static FieldInfo questRetryEntryCountField;
+        internal static FieldInfo questRetryEntryLastTryTickField;
 
         internal static readonly string[] SyncedFilterFieldNames =
         {
@@ -87,6 +92,7 @@ namespace Multiplayer.Compat
 
         private static WtlSettingsSnapshot localSettingsBackup;
         private static bool sessionSettingsApplied;
+        [ThreadStatic] private static bool applyingFromCompat;
         [ThreadStatic] private static bool inSettingsWindow;
         [ThreadStatic] private static WtlSettingsSnapshot preDrawLocalSnapshot;
 
@@ -146,10 +152,15 @@ namespace Multiplayer.Compat
             allSelectableTechLevelsField = AccessTools.Field(techLevelUtilityType, "AllSelectableTechLevels");
             selectionLabelMethod = AccessTools.Method(techLevelUtilityType, "SelectionLabel", new[] { typeof(TechLevel) });
             wtlSettingsField = AccessTools.Field(wtlModType, "Settings");
+            applyChangesIfDirtyMethod = settingsType != null ? AccessTools.Method(settingsType, "ApplyChangesIfDirty") : null;
             applyLevelsMethod = settingsType != null ? AccessTools.Method(settingsType, "ApplyLevels") : null;
             applyFiltersMethod = settingsType != null ? AccessTools.Method(settingsType, "ApplyFilters") : null;
             var retryType = AccessTools.TypeByName("WorldTechLevel.QuestRetrySafeguard");
             questRetryStatsField = retryType != null ? AccessTools.Field(retryType, "_retryStats") : null;
+            questRetryEntryType = retryType != null ? AccessTools.Inner(retryType, "Entry") : null;
+            questRetryEntryCtor = questRetryEntryType != null ? AccessTools.Constructor(questRetryEntryType, new[] { typeof(int), typeof(int) }) : null;
+            questRetryEntryCountField = questRetryEntryType != null ? AccessTools.Field(questRetryEntryType, "count") : null;
+            questRetryEntryLastTryTickField = questRetryEntryType != null ? AccessTools.Field(questRetryEntryType, "lastTryTick") : null;
 
             // Optional VFE Tribals handles.
             vfetCompType = AccessTools.TypeByName("VFETribals.GameComponent_Tribals");
@@ -229,6 +240,11 @@ namespace Multiplayer.Compat
                     writeSettings,
                     postfix: new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PostWriteSettings)));
             }
+
+            var blockApply = new HarmonyMethod(typeof(WorldTechLevelCompat), nameof(PreBlockUnsyncedSettingsApply)) { priority = Priority.First };
+            if (applyChangesIfDirtyMethod != null) MpCompat.harmony.Patch(applyChangesIfDirtyMethod, prefix: blockApply);
+            if (applyLevelsMethod != null) MpCompat.harmony.Patch(applyLevelsMethod, prefix: blockApply);
+            if (applyFiltersMethod != null) MpCompat.harmony.Patch(applyFiltersMethod, prefix: blockApply);
 
             // 3) Subscribe to MpLifecycleBridge.OnFactionContextChanged with Late priority
             //    so TribalsEraStore (Early) swaps first and we read its updated era.
@@ -559,7 +575,10 @@ namespace Multiplayer.Compat
             }
 
             if (before.alwaysAllowOffworld != snap.alwaysAllowOffworld)
+            {
                 WriteEntryValue(GetEntryObj(settings, "AlwaysAllowOffworld"), snap.alwaysAllowOffworld);
+                levelsChanged = true;
+            }
 
             if (ReadEntryValue(GetEntryObj(settings, "Overrides")) is Dictionary<string, TechLevel> liveOv)
             {
@@ -582,14 +601,32 @@ namespace Multiplayer.Compat
 
             if (ReadEntryValue(GetEntryObj(settings, "FactionsExcluded")) is List<string> liveEx)
             {
-                liveEx.Clear();
-                liveEx.AddRange(snap.factionsExcluded);
+                bool exDiff = liveEx.Count != snap.factionsExcluded.Count;
+                if (!exDiff)
+                {
+                    for (int i = 0; i < liveEx.Count; i++)
+                    {
+                        if (!string.Equals(liveEx[i], snap.factionsExcluded[i], StringComparison.Ordinal))
+                        {
+                            exDiff = true;
+                            break;
+                        }
+                    }
+                }
+                if (exDiff)
+                {
+                    liveEx.Clear();
+                    liveEx.AddRange(snap.factionsExcluded);
+                    levelsChanged = true;
+                }
             }
 
             if (isSessionApply) sessionSettingsApplied = true;
 
             if (rebuildCaches)
             {
+                bool prevApplying = applyingFromCompat;
+                applyingFromCompat = true;
                 try
                 {
                     if (levelsChanged || forceRebuild) applyLevelsMethod?.Invoke(settings, null);
@@ -599,7 +636,18 @@ namespace Multiplayer.Compat
                 {
                     LogOnce("ApplySettingsSnapshot refresh failed: " + e.Message);
                 }
+                finally
+                {
+                    applyingFromCompat = prevApplying;
+                }
             }
+        }
+
+        private static bool PreBlockUnsyncedSettingsApply()
+        {
+            if (MP.IsInMultiplayer && sessionSettingsApplied && !applyingFromCompat)
+                return false;
+            return true;
         }
 
         private static void RestoreLocalSettings()
@@ -1481,6 +1529,39 @@ namespace Multiplayer.Compat
             Scribe_Collections.Look(ref syncedOverrideValues, "wtlOverrideValues", LookMode.Value);
             Scribe_Collections.Look(ref syncedFactionsExcluded, "wtlFactionsExcluded", LookMode.Value);
 
+            List<string> retryKeys = null;
+            List<int> retryCounts = null;
+            List<int> retryTicks = null;
+            if (Scribe.mode == LoadSaveMode.Saving)
+            {
+                if (WorldTechLevelCompat.questRetryStatsField?.GetValue(null) is IDictionary retryDict
+                    && retryDict.Count > 0
+                    && WorldTechLevelCompat.questRetryEntryCountField != null
+                    && WorldTechLevelCompat.questRetryEntryLastTryTickField != null)
+                {
+                    var pairs = new List<KeyValuePair<string, object>>(retryDict.Count);
+                    foreach (DictionaryEntry de in retryDict)
+                    {
+                        if (de.Key is string key && de.Value != null)
+                            pairs.Add(new KeyValuePair<string, object>(key, de.Value));
+                    }
+                    pairs.Sort((a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+                    retryKeys = new List<string>(pairs.Count);
+                    retryCounts = new List<int>(pairs.Count);
+                    retryTicks = new List<int>(pairs.Count);
+                    for (int i = 0; i < pairs.Count; i++)
+                    {
+                        retryKeys.Add(pairs[i].Key);
+                        retryCounts.Add((int)WorldTechLevelCompat.questRetryEntryCountField.GetValue(pairs[i].Value));
+                        retryTicks.Add((int)WorldTechLevelCompat.questRetryEntryLastTryTickField.GetValue(pairs[i].Value));
+                    }
+                }
+            }
+
+            Scribe_Collections.Look(ref retryKeys, "wtlRetryKeys", LookMode.Value);
+            Scribe_Collections.Look(ref retryCounts, "wtlRetryCounts", LookMode.Value);
+            Scribe_Collections.Look(ref retryTicks, "wtlRetryTicks", LookMode.Value);
+
             if (Scribe.mode == LoadSaveMode.LoadingVars)
             {
                 var rebuilt = new SortedDictionary<int, WtlFactionEraRecord>();
@@ -1494,6 +1575,21 @@ namespace Multiplayer.Compat
                     }
                 }
                 records = rebuilt;
+
+                if (WorldTechLevelCompat.questRetryStatsField?.GetValue(null) is IDictionary retryDict
+                    && WorldTechLevelCompat.questRetryEntryCtor != null)
+                {
+                    retryDict.Clear();
+                    if (retryKeys != null && retryCounts != null && retryTicks != null)
+                    {
+                        int n = Math.Min(retryKeys.Count, Math.Min(retryCounts.Count, retryTicks.Count));
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (!retryKeys[i].NullOrEmpty())
+                                retryDict[retryKeys[i]] = WorldTechLevelCompat.questRetryEntryCtor.Invoke(new object[] { retryCounts[i], retryTicks[i] });
+                        }
+                    }
+                }
             }
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)

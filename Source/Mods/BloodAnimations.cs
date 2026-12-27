@@ -53,7 +53,24 @@ namespace Multiplayer.Compat
             MpCompat.harmony.Patch(AccessTools.Method(typeof(FilthMaker), nameof(FilthMaker.TryMakeFilth),
                     new[] { typeof(IntVec3), typeof(Map), typeof(ThingDef), typeof(int), typeof(FilthSourceFlags), typeof(bool) }),
                 prefix: new HarmonyMethod(typeof(BloodAnimations), nameof(PreTryMakeFilth)));
+
+            // Phase 3 Fix Wave 1: skip camera-gated ThingMaker.MakeThing casing motes in MP.
+            var skipInMp = new HarmonyMethod(typeof(BloodAnimations), nameof(SkipInMp)) { priority = Priority.First };
+            foreach (var casingMethod in new[]
+                     {
+                         "BloodAnimations.Verb_TryCastNextBurstShot:ThrowCasing",
+                         "BloodAnimations.Verb_TryCastNextBurstShot:ThrowCasingTurret",
+                     })
+            {
+                var m = AccessTools.DeclaredMethod(casingMethod);
+                if (m != null)
+                    MpCompat.harmony.Patch(m, prefix: skipInMp);
+                else
+                    Log.Warning("[MPCompat - BloodAnimations] Method not found: " + casingMethod);
+            }
         }
+
+        private static bool SkipInMp() => !MP.IsInMultiplayer;
 
         private static void EnterVisual() => visualDepth++;
 

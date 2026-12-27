@@ -83,8 +83,10 @@ namespace Multiplayer.Compat
                     installed++;
                 if (InstallColonistBarCompatFix())
                     installed++;
+                if (InstallSinkerMoteGuard())
+                    installed++;
 
-                Log.Message($"{Tag}installed {installed}/2 groups (CrossMapMapPawnsCache UI/sim split + sparse key, ColonistBar transpiler compat).");
+                Log.Message($"{Tag}installed {installed}/3 groups (CrossMapMapPawnsCache UI/sim split + sparse key, ColonistBar transpiler compat, sinker mote MP guard).");
             }
             catch (Exception ex)
             {
@@ -478,5 +480,32 @@ namespace Multiplayer.Compat
             }
             return filtered;
         }
+
+        private static bool InstallSinkerMoteGuard()
+        {
+            var skipInMp = new HarmonyMethod(typeof(FieldV2VehicleMapFramework), nameof(SkipSinkerMoteInMp)) { priority = Priority.First };
+            int patched = 0;
+            var subTrigger = AccessTools.DeclaredMethod("VehicleMapFramework.SubEffector_SpawnSinkerMote:SubTrigger");
+            if (subTrigger != null)
+            {
+                MpCompat.harmony.Patch(subTrigger, prefix: skipInMp);
+                patched++;
+            }
+            else
+                Log.Warning(Tag + "VehicleMapFramework.SubEffector_SpawnSinkerMote:SubTrigger not found.");
+
+            var spawnMote = AccessTools.DeclaredMethod("VehicleMapFramework.Reactor_Sink:SpawnMote");
+            if (spawnMote != null)
+            {
+                MpCompat.harmony.Patch(spawnMote, prefix: skipInMp);
+                patched++;
+            }
+            else
+                Log.Warning(Tag + "VehicleMapFramework.Reactor_Sink:SpawnMote not found.");
+
+            return patched == 2;
+        }
+
+        private static bool SkipSinkerMoteInMp() => !MP.IsInMultiplayer;
     }
 }

@@ -316,21 +316,8 @@ namespace Multiplayer.Compat
         }
     }
 
-    /// <summary>Force Do Job: the self-tend timer used DateTime.Now; now TicksGame. The timer is written in the float menu prefix, so both ends are patched.</summary>
-    [MpCompatFor("forcedojob.kv.rw")]
-    class FullForceDoJob
-    {
-        private static readonly string[] Methods =
-        {
-            "ForceDoJob.WorldComp:WorldComponentTick",
-            "ForceDoJob.Patch_FloatMenuMakerMap_ChoicesAtFor:Prefix",
-        };
-        public FullForceDoJob(ModContentPack mod)
-        {
-            FullKE.PatchTranspiler("Force Do Job", Methods, nameof(FullKE.DateTimeTicksTranspiler));
-            FullCust2.PatchForceDoJob(); // P3CUST: ChoicesForPawn static + synced self-tend write
-        }
-    }
+    // Force Do Job (forcedojob.kv.rw) consolidated into FieldV2ForceDoJob in FieldV2GoreClockFixes.cs
+    // (single-domain AsyncWorldTimeComp.worldTicks timer, synced selfTend, ExposeData scribe, ChoicesForPawn cleanup).
 
     /// <summary>Cash Register by Orion: IsActive and HasToWork cached on Time.realtimeSinceStartup.</summary>
     [MpCompatFor("orion.cashregister")]

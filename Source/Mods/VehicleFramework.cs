@@ -270,7 +270,40 @@ namespace Multiplayer.Compat
             {
                 Log.Error($"{LogPrefix}step 13 (native memory leak fixes) not installed: {e}");
             }
+
+            // 14. Phase 3 Fix Wave 1: skip camera-gated vehicle exhaust/fishing mote spawns in MP
+            //     (CompFueledTravel.DrawMotes + MoteGenerator.ThrowMote called by DrawMotes & JobDriver_IdleVehicle).
+            try
+            {
+                var skipInMp = new HarmonyMethod(typeof(VehicleFramework), nameof(SkipMotesInMp)) { priority = Priority.First };
+                int motePatched = 0;
+                var drawMotes = AccessTools.DeclaredMethod("Vehicles.CompFueledTravel:DrawMotes");
+                if (drawMotes != null)
+                {
+                    MpCompat.harmony.Patch(drawMotes, prefix: skipInMp);
+                    motePatched++;
+                }
+                else
+                    Log.Warning(LogPrefix + "step 14: Vehicles.CompFueledTravel:DrawMotes not found");
+
+                var throwMote = AccessTools.DeclaredMethod("Vehicles.MoteGenerator:ThrowMote");
+                if (throwMote != null)
+                {
+                    MpCompat.harmony.Patch(throwMote, prefix: skipInMp);
+                    motePatched++;
+                }
+                else
+                    Log.Warning(LogPrefix + "step 14: Vehicles.MoteGenerator:ThrowMote not found");
+
+                Log.Message($"{LogPrefix}step 14: skipped camera-gated vehicle motes in MP ({motePatched}/2 targets).");
+            }
+            catch (Exception e)
+            {
+                Log.Error($"{LogPrefix}step 14 (skip vehicle motes in MP) not installed: {e}");
+            }
         }
+
+        private static bool SkipMotesInMp() => !MP.IsInMultiplayer;
 
         // Row 493 (27 Nov 2026): Vehicles.CellFinderExtended keeps a static List<IntVec3> mapEdgeCells (+ mapEdgeCellsSize).
         // CacheAndShuffleMapEdgeCells builds it only when empty or the map size changed, then shuffles it in place with Rand;
