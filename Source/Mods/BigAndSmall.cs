@@ -2,9 +2,12 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
+using RimWorld;
 using Verse;
 
 namespace Multiplayer.Compat
@@ -135,6 +138,8 @@ namespace Multiplayer.Compat
             PatchGeneSaveHook();
             PatchSettlePages();
             PatchAutoPregnancyToggle();
+            PatchDeterministicSchedules();
+            PatchDelayedUpdateFaction();
             // lab switch row 420 (17 Nov): off = old behaviour
             if (!LabOff.Row(420))
                 PatchPagePawnTick();
@@ -984,6 +989,154 @@ namespace Multiplayer.Compat
             }
             MpCompat.harmony.Patch(restore, prefix: new HarmonyMethod(typeof(BigAndSmall), nameof(PreRestoreGameStateAfterPages)));
         }
+
+        #region Deterministic schedules & multifaction DelayedUpdate (Field v2)
+
+        private static Func<object, int> bsHashSetCountFn;
+        private static Action<object> bsHashSetClearFn;
+        private static Func<object, object, bool> bsHashSetAddFn;
+
+        private static void PatchDeterministicSchedules()
+        {
+            try
+            {
+                var bsType = FindType("BigAndSmall.BS");
+                var cacheType = FindType("BigAndSmall.BigAndSmallCache");
+                var bsCacheType = FindType("BigAndSmall.BSCache");
+
+                internalTickField ??= GetStaticField(bsType, "internalTick", typeof(int));
+                schedulePostUpdateField ??= GetStaticField(cacheType, "schedulePostUpdate", null);
+                scheduleFullUpdateField ??= GetStaticField(cacheType, "scheduleFullUpdate", null);
+                bsCachePawnField ??= AccessTools.Field(bsCacheType, "pawn");
+                bsCacheIdField ??= AccessTools.Field(bsCacheType, "id");
+
+                if (bsCachePawnField == null || bsCacheIdField == null)
+                {
+                    Log.Warning($"{LogPrefix}Field v2: BSCache.pawn or BSCache.id missing, deterministic schedule sort skipped");
+                    return;
+                }
+
+                var setType = typeof(HashSet<>).MakeGenericType(bsCacheType);
+                var countGetter = AccessTools.PropertyGetter(setType, "Count");
+                var clearMethod = AccessTools.DeclaredMethod(setType, "Clear", Type.EmptyTypes);
+                var addMethod = AccessTools.DeclaredMethod(setType, "Add", new[] { bsCacheType });
+                if (countGetter == null || clearMethod == null || addMethod == null)
+                {
+                    Log.Warning($"{LogPrefix}Field v2: HashSet<BSCache> Count/Clear/Add missing, deterministic schedule sort skipped");
+                    return;
+                }
+
+                var pSet = Expression.Parameter(typeof(object), "set");
+                var castSet = Expression.Convert(pSet, setType);
+                bsHashSetCountFn = Expression.Lambda<Func<object, int>>(
+                    Expression.Call(castSet, countGetter), pSet).Compile();
+                bsHashSetClearFn = Expression.Lambda<Action<object>>(
+                    Expression.Call(castSet, clearMethod), pSet).Compile();
+                var pItem = Expression.Parameter(typeof(object), "item");
+                bsHashSetAddFn = Expression.Lambda<Func<object, object, bool>>(
+                    Expression.Call(castSet, addMethod, Expression.Convert(pItem, bsCacheType)), pSet, pItem).Compile();
+
+                var tickMethod = GetDeclaredMethod(cacheType, nameof(GameComponent.GameComponentTick));
+                MpCompat.harmony.Patch(tickMethod,
+                    prefix: new HarmonyMethod(typeof(BigAndSmall), nameof(PreBsTickSortSchedules)) { priority = Priority.First });
+                Log.Message($"{LogPrefix}Field v2: deterministic schedulePostUpdate/scheduleFullUpdate ordering active");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"{LogPrefix}Field v2: deterministic schedule sort patch failed: {e}");
+            }
+        }
+
+        private static void PreBsTickSortSchedules()
+        {
+            if (!MP.IsInMultiplayer || internalTickField == null)
+                return;
+
+            int cur = (int)internalTickField.GetValue(null);
+            int nextTick = cur == int.MaxValue ? 1 : cur + 1;
+
+            SortScheduleBucket(schedulePostUpdateField?.GetValue(null) as IDictionary, nextTick);
+            SortScheduleBucket(scheduleFullUpdateField?.GetValue(null) as IDictionary, nextTick);
+        }
+
+        private static void SortScheduleBucket(IDictionary dict, int tick)
+        {
+            if (dict == null || dict.Count == 0 || !dict.Contains(tick))
+                return;
+
+            var set = dict[tick];
+            if (set == null || bsHashSetCountFn(set) <= 1)
+                return;
+
+            var sorted = ((IEnumerable)set)
+                .Cast<object>()
+                .OrderBy(c => c == null ? int.MinValue : (bsCachePawnField.GetValue(c) as Pawn)?.thingIDNumber ?? int.MinValue)
+                .ThenBy(c => c == null ? null : bsCacheIdField.GetValue(c) as string, StringComparer.Ordinal)
+                .ToList();
+
+            bsHashSetClearFn(set);
+            for (int i = 0; i < sorted.Count; i++)
+                bsHashSetAddFn(set, sorted[i]);
+        }
+
+        private static void PatchDelayedUpdateFaction()
+        {
+            try
+            {
+                var bsCacheType = FindType("BigAndSmall.BSCache");
+                var delayedUpdate = GetDeclaredMethod(bsCacheType, "DelayedUpdate");
+                MpCompat.harmony.Patch(delayedUpdate,
+                    transpiler: new HarmonyMethod(typeof(BigAndSmall), nameof(TranspileDelayedUpdateFaction)));
+                Log.Message($"{LogPrefix}Field v2: BSCache.DelayedUpdate multifaction apparel-drop transpiler applied");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"{LogPrefix}Field v2: BSCache.DelayedUpdate faction transpiler failed: {e}");
+            }
+        }
+
+        public static bool IsAnyRealPlayerFactionOrLocal(Faction f)
+        {
+            if (MP.IsInMultiplayer)
+                return Track2SMF.IsRealPlayerFaction(f);
+            return f == Faction.OfPlayerSilentFail;
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileDelayedUpdateFaction(IEnumerable<CodeInstruction> instructions)
+        {
+            var codes = instructions.ToList();
+            var ofPlayerSilentFail = AccessTools.PropertyGetter(typeof(Faction), nameof(Faction.OfPlayerSilentFail));
+            var helper = AccessTools.DeclaredMethod(typeof(BigAndSmall), nameof(IsAnyRealPlayerFactionOrLocal), new[] { typeof(Faction) });
+            if (ofPlayerSilentFail == null || helper == null)
+            {
+                Log.Warning($"{LogPrefix}Field v2: DelayedUpdate faction transpiler could not resolve OfPlayerSilentFail or helper; leaving original IL");
+                return codes;
+            }
+
+            var matches = new List<int>();
+            for (int i = 0; i < codes.Count - 1; i++)
+            {
+                if (codes[i].Calls(ofPlayerSilentFail)
+                    && (codes[i + 1].opcode == OpCodes.Beq || codes[i + 1].opcode == OpCodes.Beq_S))
+                {
+                    matches.Add(i);
+                }
+            }
+
+            if (matches.Count != 1)
+            {
+                Log.Warning($"{LogPrefix}Field v2: BSCache.DelayedUpdate expected 1 OfPlayerSilentFail+beq match, found {matches.Count}; keeping original instructions");
+                return codes;
+            }
+
+            int idx = matches[0];
+            codes[idx].opcode = OpCodes.Call;
+            codes[idx].operand = helper;
+            codes[idx + 1].opcode = codes[idx + 1].opcode == OpCodes.Beq_S ? OpCodes.Brtrue_S : OpCodes.Brtrue;
+            return codes;
+        }
+
+        #endregion
 
         private static void PreRestoreGameStateAfterPages()
         {

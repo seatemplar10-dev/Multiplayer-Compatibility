@@ -133,7 +133,32 @@ namespace Multiplayer.Compat
                 }
                 else Log.Error("Couldn't find PerformanceOptimizerSettings:overviewLetterSent or Map:FinalizeInit, a Performance Optimizer config without the flag will make a letter on one PC only and desync.");
             }
+
+            // Field v2: prevent Optimization_ForbidUtility_IsForbidden.checkCurrentToilEndOrFailIsRunning from sticking true after exceptions or reloads
+            {
+                forbidCheckRunningField = AccessTools.DeclaredField("PerformanceOptimizer.Optimization_ForbidUtility_IsForbidden:checkCurrentToilEndOrFailIsRunning");
+                var checkToilEndOrFail = AccessTools.DeclaredMethod(typeof(Verse.AI.JobDriver), nameof(Verse.AI.JobDriver.CheckCurrentToilEndOrFail));
+                if (forbidCheckRunningField != null && forbidCheckRunningField.FieldType == typeof(bool))
+                {
+                    if (checkToilEndOrFail != null)
+                    {
+                        MpCompat.harmony.Patch(checkToilEndOrFail,
+                            finalizer: new HarmonyMethod(typeof(PerformanceOptimizer), nameof(FinalCheckCurrentToilEndOrFail)) { priority = Priority.Last });
+                    }
+                    Track2SMF.RegisterReset(ResetForbidCheckRunning);
+                }
+            }
         }
+
+        private static FieldInfo forbidCheckRunningField;
+
+        private static void FinalCheckCurrentToilEndOrFail(Exception __exception)
+        {
+            if (__exception != null)
+                forbidCheckRunningField?.SetValue(null, false);
+        }
+
+        private static void ResetForbidCheckRunning() => forbidCheckRunningField?.SetValue(null, false);
 
         #region Overview letter
 
@@ -192,8 +217,8 @@ namespace Multiplayer.Compat
                         var (prefixName, postfixName) = type.Name switch
                         {
                             // Exceptions to default:
-                            // May seem pointless, but let's not risk issues
-                            "Optimization_InspectGizmoGrid_DrawInspectGizmoGridFor" => ("GetGizmosFast", null),
+                            // ResetSelectable clears IsForbidden/BuildCopy/ReverseDesignation/InspectGizmo cachedResults from UI clicks
+                            "Optimization_InspectGizmoGrid_DrawInspectGizmoGridFor" => ("GetGizmosFast", "ResetSelectable"),
                             // No postfix method
                             "Optimization_Precept_RoleMulti_RecacheActivity" => ("Prefix", null),
                             "Optimization_Precept_RoleSingle_RecacheActivity" => ("Prefix", null),

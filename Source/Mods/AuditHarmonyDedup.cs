@@ -52,6 +52,39 @@ namespace Multiplayer.Compat
         private static bool earlyInstalled;
         private static int canonicalizedAtPatchTime;
         private static int collapsedAtPatchTime;
+        private static readonly object fallbackLocker = new object();
+        private static object cachedHarmonyLocker;
+        private static bool harmonyLockerResolved;
+
+        private static object GetHarmonyLocker()
+        {
+            if (harmonyLockerResolved)
+                return cachedHarmonyLocker ?? fallbackLocker;
+            harmonyLockerResolved = true;
+            try
+            {
+                // Harmony 1.7 (Lib.Harmony 2.4/3.x) changed PatchProcessor.locker from a static field to a static property.
+                var prop = AccessTools.Property(typeof(PatchProcessor), "locker");
+                if (prop != null)
+                {
+                    cachedHarmonyLocker = prop.GetValue(null);
+                    if (cachedHarmonyLocker != null)
+                        return cachedHarmonyLocker;
+                }
+                var field = AccessTools.Field(typeof(PatchProcessor), "locker");
+                if (field != null)
+                {
+                    cachedHarmonyLocker = field.GetValue(null);
+                    if (cachedHarmonyLocker != null)
+                        return cachedHarmonyLocker;
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"[MPCompat - HarmonyDedup] PatchProcessor.locker reflection failed, using fallback lock: {e.Message}");
+            }
+            return fallbackLocker;
+        }
 
         public static void InstallEarly(Harmony harmony)
         {
@@ -145,7 +178,7 @@ namespace Multiplayer.Compat
             {
                 try
                 {
-                    lock (PatchProcessor.locker)
+                    lock (GetHarmonyLocker())
                     {
                         PatchInfo patchInfo = HarmonySharedState.GetPatchInfo(original);
                         if (patchInfo == null)
