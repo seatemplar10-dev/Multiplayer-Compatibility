@@ -2304,6 +2304,23 @@ namespace Multiplayer.Compat
         private static Type specialTerrainInstanceType;
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MapComponent, System.Runtime.CompilerServices.StrongBox<int>> loadedSpecialTerrainIndex = new();
 
+        private struct VefScalingRegenState
+        {
+            public float prevHealthMult;
+            public bool wasComputed;
+        }
+
+        private static FieldInfo vefCacheCanBeRecalculatedField;
+        private static Func<object, Pawn> vefGetScalingPawn;
+        private static Func<object, float> vefGetScalingHealthMult;
+        private static Func<object, bool> vefGetScalingComputed;
+        private static Func<Pawn, bool, bool, object> vefGetPawnDataCacheFn;
+        private static MethodInfo vefGetPawnDataCacheMethod;
+        private static AccessTools.FieldRef<HediffSet, float> hediffSetCachedBleedRateRef;
+        private static Type vefOutpostType;
+        private static PropertyInfo vefOutpostAllPawnsProp;
+        private static FieldInfo vefDirtySpawnedField;
+
         private static void PatchWave2AVefFixes()
         {
             var self = typeof(VanillaExpandedFramework);
@@ -2472,7 +2489,398 @@ namespace Multiplayer.Compat
                 label: "VEF Outposts.Outpost.Deliver_PackAnimal"))
                 patched++;
 
-            Log.Message($"[MPCompat - VEF Wave2A] patched {patched} VEF-1..VEF-12 sites.");
+            // VEF-13: AestheticScaling CachedPawnData post-load & re-entrancy pain/consciousness cache parity.
+            // During Game.LoadGame or re-entrant GetStatValue calls (cacheCanBeRecalculated == false),
+            // CachedPawnData.RegenerateCache returns false leaving healthMultiplier == 1f; HediffSet.PainTotal and
+            // PawnCapacitiesHandler can cache wrong pain/consciousness permanently unless invalidated when
+            // healthMultiplier resolves and deterministically refreshed after Game.LoadGame.
+            var cachedPawnDataT = AccessTools.TypeByName("VEF.AestheticScaling.CachedPawnData");
+            var pawnDataCacheT = AccessTools.TypeByName("VEF.AestheticScaling.PawnDataCache");
+            if (cachedPawnDataT != null && pawnDataCacheT != null)
+            {
+                vefCacheCanBeRecalculatedField = AccessTools.Field(cachedPawnDataT, "cacheCanBeRecalculated");
+                var pawnF = AccessTools.Field(cachedPawnDataT, "pawn");
+                var healthMultF = AccessTools.Field(cachedPawnDataT, "healthMultiplier");
+                var computedF = AccessTools.Field(cachedPawnDataT, "computed");
+                var regenM = AccessTools.DeclaredMethod(cachedPawnDataT, "RegenerateCache", Type.EmptyTypes);
+                var markDirtyM = AccessTools.DeclaredMethod(cachedPawnDataT, "MarkDirty", Type.EmptyTypes);
+                var slowUpdateT = AccessTools.TypeByName("VEF.AestheticScaling.CachedPawnDataSlowUpdate");
+                var slowUpdateM = slowUpdateT == null ? null : AccessTools.DeclaredMethod(slowUpdateT, "GameComponentUpdate", Type.EmptyTypes);
+                var slowTickM = slowUpdateT == null ? null : AccessTools.DeclaredMethod(slowUpdateT, "GameComponentTick", Type.EmptyTypes);
+                vefDirtySpawnedField = slowUpdateT == null ? null : AccessTools.Field(slowUpdateT, "dirtySpawned");
+                vefOutpostType = AccessTools.TypeByName("Outposts.Outpost");
+                vefOutpostAllPawnsProp = vefOutpostType == null ? null : AccessTools.Property(vefOutpostType, "AllPawns");
+                vefGetPawnDataCacheMethod = AccessTools.DeclaredMethod(pawnDataCacheT, "GetPawnDataCache",
+                    new[] { typeof(Pawn), typeof(bool), typeof(bool) });
+                var bleedF = AccessTools.DeclaredField(typeof(HediffSet), "cachedBleedRate");
+                if (bleedF != null)
+                    hediffSetCachedBleedRateRef = AccessTools.FieldRefAccess<HediffSet, float>(bleedF);
+
+                if (pawnF != null && healthMultF != null && computedF != null && regenM != null && vefGetPawnDataCacheMethod != null)
+                {
+                    vefGetScalingPawn = BuildFieldGetter<Pawn>(cachedPawnDataT, pawnF);
+                    vefGetScalingHealthMult = BuildFieldGetter<float>(cachedPawnDataT, healthMultF);
+                    vefGetScalingComputed = BuildFieldGetter<bool>(cachedPawnDataT, computedF);
+                    try
+                    {
+                        vefGetPawnDataCacheFn = (Func<Pawn, bool, bool, object>)Delegate.CreateDelegate(
+                            typeof(Func<Pawn, bool, bool, object>), vefGetPawnDataCacheMethod);
+                    }
+                    catch
+                    {
+                        vefGetPawnDataCacheFn = null;
+                    }
+
+                    if (Track2SMF.Patch(regenM, self, prefix: nameof(PreVefRegenerateCache),
+                        postfix: nameof(PostVefRegenerateCache), label: "VEF CachedPawnData.RegenerateCache"))
+                        patched++;
+
+                    if (markDirtyM != null && Track2SMF.Patch(markDirtyM, self,
+                        postfix: nameof(PostVefScalingMarkDirty), label: "VEF CachedPawnData.MarkDirty"))
+                        patched++;
+
+                    if (slowUpdateM != null && Track2SMF.Patch(slowUpdateM, self,
+                        prefix: nameof(PreSkipVefSlowUpdateInMp), label: "VEF CachedPawnDataSlowUpdate.GameComponentUpdate"))
+                        patched++;
+
+                    if (slowTickM != null && vefDirtySpawnedField != null && Track2SMF.Patch(slowTickM, self,
+                        prefix: nameof(PreVefSlowTickDrainDirty), label: "VEF CachedPawnDataSlowUpdate.GameComponentTick"))
+                        patched++;
+
+                    var loadGameM = AccessTools.DeclaredMethod(typeof(Game), nameof(Game.LoadGame), Type.EmptyTypes);
+                    if (Track2SMF.Patch(loadGameM, self, postfix: nameof(PostGameLoadRefreshVefScaling),
+                        label: "VEF Game.LoadGame CachedPawnData refresh"))
+                        patched++;
+                }
+            }
+
+            Log.Message($"[MPCompat - VEF Wave2A] patched {patched} VEF-1..VEF-13 sites.");
+        }
+
+        private static Func<object, T> BuildFieldGetter<T>(Type ownerType, FieldInfo field)
+        {
+            var objParam = System.Linq.Expressions.Expression.Parameter(typeof(object), "o");
+            var cast = System.Linq.Expressions.Expression.Convert(objParam, ownerType);
+            var access = System.Linq.Expressions.Expression.Field(cast, field);
+            var result = typeof(T) == field.FieldType
+                ? (System.Linq.Expressions.Expression)access
+                : System.Linq.Expressions.Expression.Convert(access, typeof(T));
+            return System.Linq.Expressions.Expression.Lambda<Func<object, T>>(result, objParam).Compile();
+        }
+
+        private static void InvalidateVefScalingHealthCaches(Pawn pawn)
+        {
+            var health = pawn?.health;
+            var hediffSet = health?.hediffSet;
+            if (hediffSet == null)
+                return;
+            hediffSet.DirtyPainCache();
+            if (hediffSetCachedBleedRateRef != null)
+                hediffSetCachedBleedRateRef(hediffSet) = -1f;
+            health.capacities?.Notify_CapacityLevelsDirty();
+            health.summaryHealth?.Notify_HealthChanged();
+        }
+
+        private static bool PreSkipVefSlowUpdateInMp()
+        {
+            // Skip frame-rate-dependent GameComponentUpdate() draining in MP so peers never consume
+            // dirtySpawned -> computed=true transitions on different frame boundaries; GameComponentTick drains deterministically.
+            return !MP.IsInMultiplayer;
+        }
+
+        private static void PreVefSlowTickDrainDirty()
+        {
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive || vefDirtySpawnedField == null)
+                return;
+            if (vefDirtySpawnedField.GetValue(null) is not HashSet<Pawn> dirty || dirty.Count == 0)
+                return;
+
+            var ordered = new List<Pawn>(dirty.Count);
+            foreach (var p in dirty)
+            {
+                if (p != null)
+                    ordered.Add(p);
+            }
+            dirty.Clear();
+            ordered.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var pawn = ordered[i];
+                if (pawn.Discarded || pawn.Destroyed)
+                    continue;
+                if (vefGetPawnDataCacheFn != null)
+                    vefGetPawnDataCacheFn(pawn, false, true);
+                else
+                    vefGetPawnDataCacheMethod?.Invoke(null, new object[] { pawn, false, true });
+            }
+        }
+
+        private static void PostVefScalingMarkDirty(object __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.InInterface || Scribe.mode != LoadSaveMode.Inactive || __instance == null || vefGetScalingPawn == null)
+                return;
+            InvalidateVefScalingHealthCaches(vefGetScalingPawn(__instance));
+        }
+
+        private static void PreVefRegenerateCache(object __instance, out VefScalingRegenState __state)
+        {
+            if (__instance == null || vefGetScalingHealthMult == null || vefGetScalingComputed == null)
+            {
+                __state = default;
+                return;
+            }
+            __state = new VefScalingRegenState
+            {
+                prevHealthMult = vefGetScalingHealthMult(__instance),
+                wasComputed = vefGetScalingComputed(__instance),
+            };
+        }
+
+        private static void PostVefRegenerateCache(object __instance, bool __result, VefScalingRegenState __state)
+        {
+            // Never mutate simulation health caches from render/UI (MP.InInterface) or mid-Scribe load;
+            // GameComponentUpdate is skipped in MP and drained deterministically in GameComponentTick.
+            if (!__result || !MP.IsInMultiplayer || MP.InInterface || Scribe.mode != LoadSaveMode.Inactive || __instance == null || vefGetScalingHealthMult == null || vefGetScalingPawn == null)
+                return;
+            float newMult = vefGetScalingHealthMult(__instance);
+            if (!__state.wasComputed || Math.Abs(newMult - __state.prevHealthMult) > 1e-6f)
+            {
+                InvalidateVefScalingHealthCaches(vefGetScalingPawn(__instance));
+            }
+        }
+
+        private static void PostGameLoadRefreshVefScaling()
+        {
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive || Current.Game == null)
+                return;
+            if (vefGetPawnDataCacheFn == null && vefGetPawnDataCacheMethod == null)
+                return;
+
+            // Root_Play.Start loads initial MP joins/replays via QueueLongEvent(..., doAsynchronously: true)
+            // where UnityData.IsInMainThread is false, causing VEF's PawnScaling.ScalingData() and
+            // PawnDataCache.GetPawnDataCache() to skip RegenerateCache() and leave healthMultiplier == 1f.
+            // Dispatch onto the main thread via ExecuteWhenFinished (runs before Loader.PostLoad and before tick 1).
+            if (!UnityData.IsInMainThread)
+            {
+                LongEventHandler.ExecuteWhenFinished(RunPostLoadRefreshVefScaling);
+                return;
+            }
+            RunPostLoadRefreshVefScaling();
+        }
+
+        private static void RunPostLoadRefreshVefScaling()
+        {
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive || Current.Game == null)
+                return;
+            if (vefGetPawnDataCacheFn == null && vefGetPawnDataCacheMethod == null)
+                return;
+
+            var seen = new HashSet<Pawn>();
+            var pawns = new List<Pawn>();
+            void AddPawn(Pawn p)
+            {
+                if (p != null && seen.Add(p))
+                    pawns.Add(p);
+            }
+
+            var maps = Find.Maps;
+            if (maps != null)
+            {
+                var tmpMapPawns = new List<Pawn>();
+                for (int i = 0; i < maps.Count; i++)
+                {
+                    var map = maps[i];
+                    if (map == null) continue;
+                    var allMapPawns = map.mapPawns?.AllPawns;
+                    if (allMapPawns != null)
+                    {
+                        for (int j = 0; j < allMapPawns.Count; j++)
+                            AddPawn(allMapPawns[j]);
+                    }
+                    tmpMapPawns.Clear();
+                    ThingOwnerUtility.GetAllThingsRecursively(map, ThingRequest.ForGroup(ThingRequestGroup.Pawn),
+                        tmpMapPawns, allowUnreal: true);
+                    for (int j = 0; j < tmpMapPawns.Count; j++)
+                        AddPawn(tmpMapPawns[j]);
+                    var corpses = map.listerThings?.ThingsInGroup(ThingRequestGroup.Corpse);
+                    if (corpses != null)
+                    {
+                        for (int j = 0; j < corpses.Count; j++)
+                        {
+                            if (corpses[j] is Corpse c && c.InnerPawn != null)
+                                AddPawn(c.InnerPawn);
+                        }
+                    }
+                }
+            }
+
+            var worldPawns = Find.WorldPawns?.AllPawnsAliveOrDead;
+            if (worldPawns != null)
+            {
+                for (int i = 0; i < worldPawns.Count; i++)
+                    AddPawn(worldPawns[i]);
+            }
+
+            var caravans = Find.WorldObjects?.Caravans;
+            if (caravans != null)
+            {
+                for (int i = 0; i < caravans.Count; i++)
+                {
+                    var cp = caravans[i]?.PawnsListForReading;
+                    if (cp == null) continue;
+                    for (int j = 0; j < cp.Count; j++)
+                        AddPawn(cp[j]);
+                }
+            }
+
+            // Cover boarded VehicleCaravan passengers, AerialVehicleInFlight, TravellingTransporters,
+            // StashedVehicle, Settlement_TraderTracker, DownedRefugeeComp, PrisonerWillingToJoinComp, SitePart.things.
+            var world = Find.World;
+            if (world != null)
+            {
+                try
+                {
+                    var tmpWorldThings = new List<Thing>();
+                    ThingOwnerUtility.GetAllThingsRecursively(world, tmpWorldThings, allowUnreal: true);
+                    for (int i = 0; i < tmpWorldThings.Count; i++)
+                    {
+                        if (tmpWorldThings[i] is Pawn wp)
+                            AddPawn(wp);
+                        else if (tmpWorldThings[i] is Corpse wc && wc.InnerPawn != null)
+                            AddPawn(wc.InnerPawn);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[MPCompat - VEF-13] World recursive pawn scan skipped due to modded holder error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            // Cover in-flight Odyssey Gravship pawns.
+            try
+            {
+                var gravshipPawns = Find.CurrentGravship?.Pawns;
+                if (gravshipPawns != null)
+                {
+                    foreach (var gp in gravshipPawns)
+                        AddPawn(gp);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[MPCompat - VEF-13] Gravship pawn scan skipped: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            // Cover temporary world/quest pawns.
+            var tempPawns = PawnsFinder.Temporary;
+            if (tempPawns != null)
+            {
+                for (int i = 0; i < tempPawns.Count; i++)
+                    AddPawn(tempPawns[i]);
+            }
+
+            // Cover VEF Outposts.Outpost occupants (removed from WorldPawns and stored in private List<Pawn>).
+            var allWorldObjects = Find.WorldObjects?.AllWorldObjects;
+            if (allWorldObjects != null && vefOutpostType != null && vefOutpostAllPawnsProp != null)
+            {
+                for (int i = 0; i < allWorldObjects.Count; i++)
+                {
+                    var wo = allWorldObjects[i];
+                    if (wo == null || !vefOutpostType.IsInstanceOfType(wo))
+                        continue;
+                    try
+                    {
+                        if (vefOutpostAllPawnsProp.GetValue(wo) is IEnumerable<Pawn> opPawns)
+                        {
+                            foreach (var op in opPawns)
+                                AddPawn(op);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"[MPCompat - VEF-13] Outpost pawn scan skipped for {wo}: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+
+            if (pawns.Count == 0)
+                return;
+
+            pawns.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
+
+            if (vefCacheCanBeRecalculatedField != null)
+                vefCacheCanBeRecalculatedField.SetValue(null, true);
+
+            int refreshed = 0;
+            int scaledCount = 0;
+            int dirtyCount = 0;
+            int errorCount = 0;
+            var woundedSamples = new List<string>(4);
+            Rand.PushState(0x56454653);
+            try
+            {
+                for (int i = 0; i < pawns.Count; i++)
+                {
+                    var pawn = pawns[i];
+                    if (pawn.Destroyed || pawn.def == null || pawn.RaceProps == null || pawn.ageTracker == null)
+                        continue;
+                    if (pawn.needs == null && !pawn.Dead)
+                        continue;
+
+                    try
+                    {
+                        object data = vefGetPawnDataCacheFn != null
+                            ? vefGetPawnDataCacheFn(pawn, true, true)
+                            : vefGetPawnDataCacheMethod.Invoke(null, new object[] { pawn, true, true });
+                        refreshed++;
+                        float mult = (data != null && vefGetScalingHealthMult != null) ? vefGetScalingHealthMult(data) : 1f;
+                        bool isScaled = Math.Abs(mult - 1f) > 1e-6f;
+                        if (isScaled)
+                            scaledCount++;
+
+                        var hediffSet = pawn.health?.hediffSet;
+                        if (hediffSet?.hediffs != null && hediffSet.hediffs.Count > 0)
+                        {
+                            InvalidateVefScalingHealthCaches(pawn);
+                            dirtyCount++;
+                            if (isScaled && !pawn.Dead && woundedSamples.Count < 4)
+                            {
+                                bool hasInjury = false;
+                                for (int h = 0; h < hediffSet.hediffs.Count; h++)
+                                {
+                                    if (hediffSet.hediffs[h] is Hediff_Injury)
+                                    {
+                                        hasInjury = true;
+                                        break;
+                                    }
+                                }
+                                if (hasInjury)
+                                {
+                                    float pain = hediffSet.PainTotal;
+                                    float consc = pawn.health.capacities != null
+                                        ? pawn.health.capacities.GetLevel(PawnCapacityDefOf.Consciousness)
+                                        : -1f;
+                                    int mapId = pawn.Map != null ? pawn.Map.uniqueID : -1;
+                                    woundedSamples.Add($"id={pawn.thingIDNumber}(map={mapId} mult={mult:F4} pain={pain:F4} consc={consc:F4})");
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errorCount++;
+                        if (errorCount <= 3)
+                            Log.Warning($"[MPCompat - VEF-13] Refresh skipped for pawn {pawn.thingIDNumber}: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                Rand.PopState();
+            }
+            string sampleStr = woundedSamples.Count > 0 ? " wounded_scaled=[" + string.Join(", ", woundedSamples) + "]" : "";
+            Log.Message($"[MPCompat - VEF-13] Post-load scaling refresh: {refreshed} pawns refreshed ({scaledCount} scaled, {dirtyCount} health caches invalidated, errors={errorCount}).{sampleStr}");
         }
 
         internal static bool RegisterVefAutoDoorLockable()

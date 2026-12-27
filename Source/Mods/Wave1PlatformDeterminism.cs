@@ -98,6 +98,35 @@ namespace Multiplayer.Compat
                 if (fishTick != null && Track2SMF.PatchPushPopRandMp(fishTick, "FishShadowComponent.MapComponentTick"))
                     Log.Message(Tag + "Isolated MP Rand in Verse.FishShadowComponent.MapComponentTick (S4-01).");
 
+                // Load-time deterministic per-pawn RNG alignment (prevents windowed-vs-headless or UI-cache load Rand shifts
+                // from drifting Pawn_AgeTracker.ageReversalDemandedAtAgeTicks or Pawn_PsychicEntropyTracker.currentPsyfocus).
+                int loadRandPatched = 0;
+                var resetAgeRevM = AccessTools.DeclaredMethod(typeof(Pawn_AgeTracker), nameof(Pawn_AgeTracker.ResetAgeReversalDemand));
+                if (resetAgeRevM != null)
+                {
+                    harmony.Patch(resetAgeRevM,
+                        prefix: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(PreLoadSeedAgeReversalDemand)),
+                        finalizer: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(FinPopLoadSeed)));
+                    loadRandPatched++;
+                }
+                var initPsyfocusM = AccessTools.DeclaredMethod(typeof(RimWorld.Pawn_PsychicEntropyTracker), nameof(RimWorld.Pawn_PsychicEntropyTracker.SetInitialPsyfocusLevel), Type.EmptyTypes);
+                if (initPsyfocusM != null)
+                {
+                    harmony.Patch(initPsyfocusM,
+                        prefix: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(PreLoadSeedInitialPsyfocus)),
+                        finalizer: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(FinPopLoadSeed)));
+                    loadRandPatched++;
+                }
+                var simGrowthM = AccessTools.DeclaredMethod(typeof(Pawn_AgeTracker), nameof(Pawn_AgeTracker.TrySimulateGrowthPoints), Type.EmptyTypes);
+                if (simGrowthM != null)
+                {
+                    harmony.Patch(simGrowthM,
+                        prefix: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(PreLoadSeedGrowthPoints)),
+                        finalizer: new HarmonyMethod(typeof(Wave1PlatformDeterminism), nameof(FinPopLoadSeed)));
+                    loadRandPatched++;
+                }
+                Log.Message($"{Tag}Installed load-time per-pawn RNG seeding on {loadRandPatched}/3 vanilla Scribe init hooks.");
+
                 // Post-load self-check over all loaded DefDatabases (including implied Blueprint_*/Frame_*/Corpse_*/Meat_* defs).
                 LongEventHandler.ExecuteWhenFinished(VerifyDefHashesPostLoad);
             }
@@ -105,6 +134,39 @@ namespace Multiplayer.Compat
             {
                 Log.Error(Tag + "InstallMpEngineHooks failed: " + ex);
             }
+        }
+
+        private static void PreLoadSeedAgeReversalDemand(Pawn ___pawn, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || Scribe.mode == LoadSaveMode.Inactive || ___pawn == null)
+                return;
+            Rand.PushState(Gen.HashCombineInt(___pawn.thingIDNumber, 0x4A6E5256));
+            __state = true;
+        }
+
+        private static void PreLoadSeedInitialPsyfocus(Pawn ___pawn, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || Scribe.mode == LoadSaveMode.Inactive || ___pawn == null)
+                return;
+            Rand.PushState(Gen.HashCombineInt(___pawn.thingIDNumber, 0x50737946));
+            __state = true;
+        }
+
+        private static void PreLoadSeedGrowthPoints(Pawn ___pawn, out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || Scribe.mode == LoadSaveMode.Inactive || ___pawn == null)
+                return;
+            Rand.PushState(Gen.HashCombineInt(___pawn.thingIDNumber, 0x47726F77));
+            __state = true;
+        }
+
+        private static void FinPopLoadSeed(bool __state)
+        {
+            if (__state)
+                Rand.PopState();
         }
 
         private static bool PreResolveDefNameHash(Def __instance)

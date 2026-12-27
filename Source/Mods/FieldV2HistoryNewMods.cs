@@ -645,6 +645,11 @@ namespace Multiplayer.Compat
         {
             base.ExposeData();
             if (!FieldV2EraQuestRewards.Active) return;
+            if (Scribe.mode == LoadSaveMode.Saving && !captured && MP.IsInMultiplayer && MP.IsHosting)
+            {
+                hostSettings = FieldV2EraQuestRewards.CloneLiveSettings();
+                captured = hostSettings != null;
+            }
             Scribe_Values.Look(ref captured, "eqrMpCaptured", false);
             if (captured && (Scribe.mode == LoadSaveMode.Saving || Scribe.mode == LoadSaveMode.LoadingVars))
             {
@@ -937,6 +942,11 @@ namespace Multiplayer.Compat
         {
             base.ExposeData();
             if (!FieldV2MimPsycast.Active) return;
+            if (Scribe.mode == LoadSaveMode.Saving && !captured && MP.IsInMultiplayer && MP.IsHosting)
+            {
+                FieldV2MimPsycast.ReadSettings(out perilsEnabled, out perilsUnmarked);
+                captured = true;
+            }
             Scribe_Values.Look(ref captured, "mimPsyMpCaptured", false);
             Scribe_Values.Look(ref perilsEnabled, "mimPsyPerils", true);
             Scribe_Values.Look(ref perilsUnmarked, "mimPsyPerilsUnmarked", true);

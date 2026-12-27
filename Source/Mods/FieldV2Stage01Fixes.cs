@@ -1317,6 +1317,63 @@ namespace Multiplayer.Compat
         }
     }
 
+    // ReplaceLib (3417393194): Startup calls Utils.ProcessReplacerDefs() at boot, while Game_FinalizeInit_Patch
+    // additionally runs Utils.ProcessRecipes() removing duplicate RecipeDefs only after a game starts/loads.
+    // A client joining from MainMenu therefore has +10 RecipeDefs compared to an in-game host (RecipeDef: Count_Diff).
+    // Run the idempotent, Game-independent ProcessReplacerDefs + ProcessRecipes pass once before MainMenu on every PC.
+    [MpCompatFor("ferny.ReplaceLib")]
+    internal class FieldV2ReplaceLib
+    {
+        private const string Tag = "[MPCompat - ReplaceLib] ";
+        private static MethodInfo mProcessReplacerDefs;
+        private static MethodInfo mProcessRecipes;
+
+        public FieldV2ReplaceLib(ModContentPack mod)
+        {
+            try
+            {
+                var utilsT = AccessTools.TypeByName("ReplaceLib.Utils");
+                if (utilsT == null)
+                {
+                    Log.Warning(Tag + "ReplaceLib.Utils not found; skipped.");
+                    return;
+                }
+
+                mProcessReplacerDefs = AccessTools.DeclaredMethod(utilsT, "ProcessReplacerDefs", Type.EmptyTypes);
+                mProcessRecipes = AccessTools.DeclaredMethod(utilsT, "ProcessRecipes", Type.EmptyTypes);
+                if (mProcessRecipes == null)
+                {
+                    Log.Warning(Tag + "ReplaceLib.Utils.ProcessRecipes not found; skipped.");
+                    return;
+                }
+
+                // Double-nest ExecuteWhenFinished so it runs after StaticConstructorOnStartup & CherryPicker second pass, before MainMenu.
+                LongEventHandler.ExecuteWhenFinished(() => LongEventHandler.ExecuteWhenFinished(RunPreMenuRecipeDedup));
+                Log.Message(Tag + "Scheduled pre-MainMenu ReplaceLib.Utils.ProcessRecipes() for RecipeDef handshake parity.");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "init failed: " + ex);
+            }
+        }
+
+        private static void RunPreMenuRecipeDedup()
+        {
+            try
+            {
+                int before = DefDatabase<RecipeDef>.DefCount;
+                mProcessReplacerDefs?.Invoke(null, null);
+                mProcessRecipes?.Invoke(null, null);
+                int after = DefDatabase<RecipeDef>.DefCount;
+                Log.Message($"{Tag}Pre-MainMenu ProcessRecipes complete: RecipeDef count {before} -> {after} (removed {before - after}).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "RunPreMenuRecipeDedup failed: " + ex);
+            }
+        }
+    }
+
     [MpCompatFor("m00nl1ght.geologicallandforms")]
     internal class FieldV2GeologicalLandforms
     {
