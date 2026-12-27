@@ -2021,13 +2021,17 @@ namespace Multiplayer.Compat
                 getAurasCheckAt = FastField.MakeGetter<int>(AccessTools.DeclaredField(t, "aurasCheckAt"));
                 setAurasCheckAt = FastField.MakeSetter<int>(AccessTools.DeclaredField(t, "aurasCheckAt"));
 
-                // Mark all PS_AscensionGlow_* ThingDefs saveable so glower gets a deterministic
-                // positive thingIDNumber and persists across saves/joins without breaking
-                // ListCheckpoint (SyncedList.AllThings) or GlowGrid hash order.
-                LongEventHandler.ExecuteWhenFinished(MarkAscensionGlowDefsSaveable);
+                // Council MPC-H2: only set PS_AscensionGlow_* ThingDefs saveable while in MP so SP saves
+                // never write orphan glow things (whose HediffComp_AscensionFx reference is only scribed in MP).
+                var mMapExpose = AccessTools.DeclaredMethod(typeof(Map), nameof(Map.ExposeData), Type.EmptyTypes);
+                Track2SMF.Patch(mMapExpose, typeof(FieldV2C2TailPsycastSynergies),
+                    prefix: nameof(PreMapExposeSetAscensionGlowSaveable),
+                    prefixPriority: Priority.First,
+                    label: "WaveC2-Tail PsycastSynergies Map.ExposeData MP-only saveable glowers");
+                Track2SMF.RegisterReset(() => SetAscensionGlowSaveable(false));
 
                 FieldV2C2Dispatcher.RegisterHediffComp(t, ExposeAscensionFx);
-                Log.Message(FieldV2C2TailScribe.Tag + "astryl.psycasts: HediffComp_AscensionFx active (saveable glowers + full state scribe)");
+                Log.Message(FieldV2C2TailScribe.Tag + "astryl.psycasts: HediffComp_AscensionFx active (MP-only saveable glowers + full state scribe)");
             }
             catch (Exception e)
             {
@@ -2035,22 +2039,33 @@ namespace Multiplayer.Compat
             }
         }
 
-        private static void MarkAscensionGlowDefsSaveable()
+        private static bool lastGlowSaveableSynced;
+        private static bool lastGlowSaveableValue;
+
+        private static void PreMapExposeSetAscensionGlowSaveable()
         {
-            int marked = 0;
+            SetAscensionGlowSaveable(MP.IsInMultiplayer);
+        }
+
+        private static void SetAscensionGlowSaveable(bool saveable)
+        {
+            if (lastGlowSaveableSynced && lastGlowSaveableValue == saveable)
+                return;
+            int updated = 0;
             for (int i = 0; i < AscensionGlowDefNames.Length; i++)
             {
                 var def = DefDatabase<ThingDef>.GetNamedSilentFail(AscensionGlowDefNames[i]);
                 if (def != null)
                 {
-                    def.isSaveable = true;
-                    marked++;
+                    def.isSaveable = saveable;
+                    updated++;
                 }
             }
-            if (marked != AscensionGlowDefNames.Length)
-                Log.Warning(FieldV2C2TailScribe.Tag + "astryl.psycasts: marked " + marked + "/" + AscensionGlowDefNames.Length + " PS_AscensionGlow_* defs saveable");
-            else
-                Log.Message(FieldV2C2TailScribe.Tag + "astryl.psycasts: marked " + marked + "/" + AscensionGlowDefNames.Length + " PS_AscensionGlow_* defs saveable");
+            if (updated > 0)
+            {
+                lastGlowSaveableSynced = true;
+                lastGlowSaveableValue = saveable;
+            }
         }
 
         private static Thing GetSaveableGlower(object inst)

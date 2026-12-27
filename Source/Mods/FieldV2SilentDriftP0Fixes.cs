@@ -2095,7 +2095,8 @@ namespace Multiplayer.Compat
                 if (handler == null)
                     continue;
                 int handlerId = (int)fHandlerUniqueId.GetValue(handler);
-                opt.action = () => SyncBoardSeat(seatParent, selPawn, handlerId);
+                int selPawnId = selPawn.thingIDNumber;
+                opt.action = () => SyncBoardSeat(seatParent, selPawnId, handlerId);
             }
             return list;
         }
@@ -2122,14 +2123,19 @@ namespace Multiplayer.Compat
             return list;
         }
 
-        private static void SyncBoardSeat(Thing seatParent, Pawn selPawn, int handlerUniqueId)
+        private static void SyncBoardSeat(Thing seatParent, int selPawnId, int handlerUniqueId)
         {
-            if (seatParent == null || seatParent.Destroyed || !seatParent.Spawned || selPawn == null || selPawn.Destroyed || !selPawn.Spawned)
-                return;
-            if (selPawn.Map != seatParent.Map)
+            if (seatParent == null || seatParent.Destroyed || !seatParent.Spawned || selPawnId < 0)
                 return;
             var vehicle = ResolveVehicleFromMap(seatParent.Map);
             if (vehicle == null)
+                return;
+            // Council Seat 2 MEDIUM: locate selPawn by thingIDNumber across both interior (seatParent.Map)
+            // and exterior (vehicle.Map) maps so cross-map boarding from the ground never throws SyncMethod map mismatch.
+            Pawn selPawn = FindSpawnedPawnById(seatParent.Map, selPawnId);
+            if (selPawn == null && vehicle is Thing vThing && vThing.Map != null && vThing.Map != seatParent.Map)
+                selPawn = FindSpawnedPawnById(vThing.Map, selPawnId);
+            if (selPawn == null || selPawn.Destroyed || !selPawn.Spawned)
                 return;
             var handlers = fVehicleHandlers?.GetValue(vehicle) as IList;
             if (handlers == null)
@@ -2159,6 +2165,20 @@ namespace Multiplayer.Compat
                 if (resMgr != null && selPawn.CurJob != null)
                     mReserveHandler.Invoke(resMgr, new object[] { vehicle, selPawn, selPawn.CurJob, matchedHandler });
             }
+        }
+
+        private static Pawn FindSpawnedPawnById(Map map, int pawnId)
+        {
+            var list = map?.mapPawns?.AllPawnsSpawned;
+            if (list == null)
+                return null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var p = list[i];
+                if (p != null && !p.Destroyed && p.thingIDNumber == pawnId)
+                    return p;
+            }
+            return null;
         }
 
         private static void SyncDisembarkSeatPawn(Thing seatParent, int pawnThingId)

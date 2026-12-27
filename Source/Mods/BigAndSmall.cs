@@ -1186,7 +1186,6 @@ namespace Multiplayer.Compat
         private static FieldInfo pilotedForceUpdateField;
         private static FieldInfo pilotedCachedCapModsField;
         private static FieldInfo pilotedSeverityField;
-        private static FieldInfo statWorkerTempCacheField;
         private static Type tickdownHediffCompType;
         private static FieldInfo tickdownField;
 
@@ -1214,7 +1213,6 @@ namespace Multiplayer.Compat
                 var maxNutType = AccessTools.TypeByName("BigAndSmall.StatWorker_MaxNutritionFromSize");
                 if (maxNutType != null)
                 {
-                    statWorkerTempCacheField = AccessTools.DeclaredField(typeof(StatWorker), "temporaryStatCache");
                     var setTempM = AccessTools.DeclaredMethod(maxNutType, "SetTemporaryStatCache", new[] { typeof(Pawn), typeof(float) });
                     Track2SMF.Patch(setTempM, me, prefix: nameof(PreSetMaxNutritionTempCache), label: "BigAndSmall StatWorker_MaxNutritionFromSize.SetTemporaryStatCache");
                 }
@@ -1303,8 +1301,9 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer)
                 return true;
-            if (__instance != null && pawn != null && statWorkerTempCacheField?.GetValue(__instance) is IDictionary dict)
-                dict.Remove(pawn);
+            // Council MPC-H1: only clear stat caches from main-thread simulation (never UI or Waylith off-thread workers).
+            if (UnityData.IsInMainThread && !MP.InInterface && __instance != null && pawn != null)
+                __instance.ClearCacheForThing(pawn);
             return false;
         }
 
