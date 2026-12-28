@@ -63,6 +63,14 @@ namespace Multiplayer.Compat
         private static FastInvokeHandler relCacheTryUpdateMethod;
         private static FieldInfo relCacheSetLastUpdateTickField;
 
+        private sealed class UiRelThrottle
+        {
+            public bool HasRefreshed;
+            public int LastUiTick;
+        }
+
+        private static readonly ConditionalWeakTable<object, UiRelThrottle> uiRelThrottles = new();
+
         private static FieldInfo compGuestLastBedCheckField;
         private static FieldInfo compGuestLastFoodCheckField;
         private static FieldInfo compGuestSentAwayField;
@@ -203,7 +211,8 @@ namespace Multiplayer.Compat
                     Track2SMF.Patch(cacheResM, me, prefix: nameof(PreThoughtCacheStore), label: "Hospitality ThoughtResultCache.CacheThoughtResult");
                 }
 
-                // 5. RelationsCache & RelationsCacheSet: isolate UI from advancing sim TTL, force fresh recompute in sim,
+                // 5. RelationsCache & RelationsCacheSet: always recompute fresh in simulation (zero stale/joinpoint/AsyncTime drift),
+                // skip off-thread mutations, throttle UI refreshes to 50 ticks with lastUpdateTick restored in Finalizer,
                 // and push Map.ParentFaction around UpdateColonistsFromBase.
                 var relCacheType = AccessTools.TypeByName("Hospitality.Utilities.RelationsCache");
                 if (relCacheType != null)
@@ -416,21 +425,33 @@ namespace Multiplayer.Compat
             public int PrevTick;
         }
 
-        private static void PreRelCacheTryUpdate(object __instance, ref bool force, out RelTickState __state)
+        private static bool PreRelCacheTryUpdate(object __instance, ref bool force, out RelTickState __state)
         {
             __state = default;
             if (!MP.IsInMultiplayer || __instance == null)
-                return;
+                return true;
+            if (!UnityData.IsInMainThread)
+                return false;
             if (!MP.InInterface)
             {
                 force = true;
-                return;
+                return true;
             }
+            // UI path: allow immediate first refresh (so new maps/guests show accurate friendsRequired/friends),
+            // throttle repeat UI recomputes to 50 ticks, and restore lastUpdateTick in Finalizer.
+            int now = Current.Game?.tickManager?.TicksGame ?? 0;
+            var throttle = uiRelThrottles.GetOrCreateValue(__instance);
+            if (!force && throttle.HasRefreshed && Math.Abs(now - throttle.LastUiTick) < 50)
+                return false;
+            throttle.HasRefreshed = true;
+            throttle.LastUiTick = now;
             if (relCacheLastUpdateTickField != null)
             {
                 __state.Restore = true;
                 __state.PrevTick = (int)relCacheLastUpdateTickField.GetValue(__instance);
             }
+            force = true;
+            return true;
         }
 
         private static void FinRelCacheTryUpdate(object __instance, RelTickState __state)
@@ -439,21 +460,31 @@ namespace Multiplayer.Compat
                 relCacheLastUpdateTickField.SetValue(__instance, __state.PrevTick);
         }
 
-        private static void PreRelCacheSetTryUpdate(object __instance, ref bool force, out RelTickState __state)
+        private static bool PreRelCacheSetTryUpdate(object __instance, ref bool force, out RelTickState __state)
         {
             __state = default;
             if (!MP.IsInMultiplayer || __instance == null)
-                return;
+                return true;
+            if (!UnityData.IsInMainThread)
+                return false;
             if (!MP.InInterface)
             {
                 force = true;
-                return;
+                return true;
             }
+            int now = Current.Game?.tickManager?.TicksGame ?? 0;
+            var throttle = uiRelThrottles.GetOrCreateValue(__instance);
+            if (!force && throttle.HasRefreshed && Math.Abs(now - throttle.LastUiTick) < 50)
+                return false;
+            throttle.HasRefreshed = true;
+            throttle.LastUiTick = now;
             if (relCacheSetLastUpdateTickField != null)
             {
                 __state.Restore = true;
                 __state.PrevTick = (int)relCacheSetLastUpdateTickField.GetValue(__instance);
             }
+            force = true;
+            return true;
         }
 
         private static void FinRelCacheSetTryUpdate(object __instance, RelTickState __state)
@@ -464,12 +495,12 @@ namespace Multiplayer.Compat
 
         private static void PreFriendsRequired(Map map)
         {
-            if (!MP.IsInMultiplayer || MP.InInterface || map == null || hospMapCompType == null || hospRelationsCachePropGetter == null || relCacheTryUpdateMethod == null)
+            if (!MP.IsInMultiplayer || !UnityData.IsInMainThread || map == null || hospMapCompType == null || hospRelationsCachePropGetter == null || relCacheTryUpdateMethod == null)
                 return;
             var comp = map.GetComponent(hospMapCompType);
             var rc = comp == null ? null : hospRelationsCachePropGetter(comp);
             if (rc != null)
-                relCacheTryUpdateMethod(rc, true);
+                relCacheTryUpdateMethod(rc, !MP.InInterface);
         }
 
         private static bool PreGuestIsRelated(Pawn pawn, Pawn guest, ref bool __result)

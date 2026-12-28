@@ -67,15 +67,38 @@ namespace Multiplayer.Compat
             {
                 Action<object> combined = null;
                 if (Exact.TryGetValue(type, out var exact))
-                    combined = exact;
+                    combined = WrapWithScope(type, exact);
                 for (int i = 0; i < Bases.Count; i++)
                 {
                     if (Bases[i].BaseType.IsAssignableFrom(type))
-                        combined = combined == null ? Bases[i].Handler : combined + Bases[i].Handler;
+                    {
+                        var wrapped = WrapWithScope(Bases[i].BaseType, Bases[i].Handler);
+                        combined = combined == null ? wrapped : combined + wrapped;
+                    }
                 }
                 return combined;
             }
+
+            private static Action<object> WrapWithScope(Type regType, Action<object> handler)
+            {
+                return inst =>
+                {
+                    var prev = CurrentDispatchType;
+                    CurrentDispatchType = regType;
+                    try
+                    {
+                        handler(inst);
+                    }
+                    finally
+                    {
+                        CurrentDispatchType = prev;
+                    }
+                };
+            }
         }
+
+        [ThreadStatic]
+        internal static Type CurrentDispatchType;
 
         private static readonly Bucket ThingCompBucket = new Bucket();
         private static readonly Bucket HediffCompBucket = new Bucket();
@@ -167,11 +190,58 @@ namespace Multiplayer.Compat
 
     internal static class FieldV2C2Scribe
     {
+        // Vlad note #7 + Council M2/L11: HediffWithComps.ExposeData() and ThingWithComps.ExposeData() expose all comps
+        // into the same parent XML node in def.comps order. Disambiguate ONLY among comps sharing the same registered
+        // handler/base type using ReferenceEquals so:
+        // - Single-instance comps (ordinal == 0) stay unsuffixed (backwards compatible with d4290da saves and immune to
+        //   BigAndSmall RaceMorpher shuffling unrelated pawn comps).
+        // - 2nd+ comps of the same handler/base class (e.g. EBSG SetterBase/ExplosionBase, CVN HediffOnCondition,
+        //   FunnelBit) get deterministic _1, _2 suffixes without XML tag collision.
+        public static string ResolveTag(object inst, string label, Type scopeType = null)
+        {
+            if (inst == null) return label;
+            var matchType = scopeType ?? FieldV2C2Dispatcher.CurrentDispatchType ?? inst.GetType();
+            if (inst is HediffComp hc)
+            {
+                var comps = hc.parent?.comps;
+                if (comps != null && comps.Count > 1)
+                {
+                    int ordinal = 0;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (ReferenceEquals(c, hc))
+                            return ordinal > 0 ? label + "_" + ordinal : label;
+                        if (c != null && matchType.IsInstanceOfType(c))
+                            ordinal++;
+                    }
+                }
+            }
+            else if (inst is ThingComp tc)
+            {
+                var comps = tc.parent?.AllComps;
+                if (comps != null && comps.Count > 1)
+                {
+                    int ordinal = 0;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (ReferenceEquals(c, tc))
+                            return ordinal > 0 ? label + "_" + ordinal : label;
+                        if (c != null && matchType.IsInstanceOfType(c))
+                            ordinal++;
+                    }
+                }
+            }
+            return label;
+        }
+
         public static void LookInt(object inst, Func<object, int> get, Action<object, int> set, string label, int defaultValue = 0)
         {
             if (get == null || set == null) return;
+            string tag = ResolveTag(inst, label);
             int val = get(inst);
-            Scribe_Values.Look(ref val, label, defaultValue);
+            Scribe_Values.Look(ref val, tag, defaultValue);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -179,8 +249,9 @@ namespace Multiplayer.Compat
         public static void LookFloat(object inst, Func<object, float> get, Action<object, float> set, string label, float defaultValue = 0f)
         {
             if (get == null || set == null) return;
+            string tag = ResolveTag(inst, label);
             float val = get(inst);
-            Scribe_Values.Look(ref val, label, defaultValue);
+            Scribe_Values.Look(ref val, tag, defaultValue);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -188,8 +259,9 @@ namespace Multiplayer.Compat
         public static void LookBool(object inst, Func<object, bool> get, Action<object, bool> set, string label, bool defaultValue = false)
         {
             if (get == null || set == null) return;
+            string tag = ResolveTag(inst, label);
             bool val = get(inst);
-            Scribe_Values.Look(ref val, label, defaultValue);
+            Scribe_Values.Look(ref val, tag, defaultValue);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -197,8 +269,9 @@ namespace Multiplayer.Compat
         public static void LookIntVec3(object inst, Func<object, IntVec3> get, Action<object, IntVec3> set, string label, IntVec3 defaultValue)
         {
             if (get == null || set == null) return;
+            string tag = ResolveTag(inst, label);
             IntVec3 val = get(inst);
-            Scribe_Values.Look(ref val, label, defaultValue);
+            Scribe_Values.Look(ref val, tag, defaultValue);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -206,8 +279,9 @@ namespace Multiplayer.Compat
         public static void LookVector3(object inst, Func<object, Vector3> get, Action<object, Vector3> set, string label, Vector3 defaultValue)
         {
             if (get == null || set == null) return;
+            string tag = ResolveTag(inst, label);
             Vector3 val = get(inst);
-            Scribe_Values.Look(ref val, label, defaultValue);
+            Scribe_Values.Look(ref val, tag, defaultValue);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -692,7 +766,7 @@ namespace Multiplayer.Compat
                 if (cur != null)
                     idx = list.IndexOf(cur);
             }
-            Scribe_Values.Look(ref idx, acc.IndexTag, -1);
+            Scribe_Values.Look(ref idx, FieldV2C2Scribe.ResolveTag(inst, acc.IndexTag), -1);
             if (Scribe.mode == LoadSaveMode.LoadingVars && list != null && idx >= 0 && idx < list.Count)
                 acc.SetCurInfo(inst, list[idx]);
         }
@@ -733,7 +807,7 @@ namespace Multiplayer.Compat
             if (getShieldHp != null && setShieldHp != null)
             {
                 float hp = getShieldHp(inst);
-                Scribe_Values.Look(ref hp, "mp_c2_cvn_shieldHp", -1f);
+                Scribe_Values.Look(ref hp, FieldV2C2Scribe.ResolveTag(inst, "mp_c2_cvn_shieldHp"), -1f);
                 if (Scribe.mode == LoadSaveMode.LoadingVars)
                     setShieldHp(inst, hp);
             }
@@ -772,7 +846,7 @@ namespace Multiplayer.Compat
                 if (arr != null)
                     list = new List<int>(arr);
             }
-            Scribe_Collections.Look(ref list, tag, LookMode.Value);
+            Scribe_Collections.Look(ref list, FieldV2C2Scribe.ResolveTag(inst, tag), LookMode.Value);
             if (Scribe.mode == LoadSaveMode.LoadingVars && list != null)
                 set(inst, list.ToArray());
         }
@@ -1218,9 +1292,9 @@ namespace Multiplayer.Compat
                 }
             }
 
-            Scribe_Values.Look(ref box.hasSaved, "mp_c2_tyr_blSaved", false);
-            Scribe_Values.Look(ref box.nextPrepareTick, "mp_c2_tyr_blNextPrep", -1);
-            Scribe_Collections.Look(ref box.preparedPawns, "mp_c2_tyr_blPrepPawns", LookMode.Deep);
+            Scribe_Values.Look(ref box.hasSaved, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_tyr_blSaved"), false);
+            Scribe_Values.Look(ref box.nextPrepareTick, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_tyr_blNextPrep"), -1);
+            Scribe_Collections.Look(ref box.preparedPawns, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_tyr_blPrepPawns"), LookMode.Deep);
 
             if (Scribe.mode == LoadSaveMode.Saving)
             {
@@ -1643,10 +1717,10 @@ namespace Multiplayer.Compat
                 }
             }
 
-            Scribe_Values.Look(ref box.hasSaved, "mp_c2_ce_tacSaved", false);
-            Scribe_Collections.Look(ref box.targetedByCache, "mp_c2_ce_tgtByCache", LookMode.Reference);
-            Scribe_Collections.Look(ref box.targetedByEnemyCache, "mp_c2_ce_tgtEnemyCache", LookMode.Reference);
-            Scribe_Collections.Look(ref box.targetedByWeakPawns, "mp_c2_ce_tgtByWeak", LookMode.Reference);
+            Scribe_Values.Look(ref box.hasSaved, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_ce_tacSaved"), false);
+            Scribe_Collections.Look(ref box.targetedByCache, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_ce_tgtByCache"), LookMode.Reference);
+            Scribe_Collections.Look(ref box.targetedByEnemyCache, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_ce_tgtEnemyCache"), LookMode.Reference);
+            Scribe_Collections.Look(ref box.targetedByWeakPawns, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_ce_tgtByWeak"), LookMode.Reference);
 
             if (Scribe.mode == LoadSaveMode.Saving)
             {
@@ -2299,7 +2373,7 @@ namespace Multiplayer.Compat
                 if (live != null)
                     copy = new List<int>(live);
             }
-            Scribe_Collections.Look(ref copy, "mp_c2_seg_fireTicks", LookMode.Value);
+            Scribe_Collections.Look(ref copy, FieldV2C2Scribe.ResolveTag(inst, "mp_c2_seg_fireTicks"), LookMode.Value);
             if (Scribe.mode == LoadSaveMode.LoadingVars && copy != null)
                 setRecentFireTicks(inst, copy);
         }
@@ -2463,9 +2537,9 @@ namespace Multiplayer.Compat
                 box.hurt = FieldV2C2Scribe.CopyLivePawns(getGhodHurt?.Invoke(__instance));
             }
 
-            Scribe_Values.Look(ref box.hasSaved, "mp_c2_mim_ghodSaved", false);
-            Scribe_Values.Look(ref box.lastDamageTick, "mp_c2_mim_ghodLastDmg", -1);
-            Scribe_Collections.Look(ref box.hurt, "mp_c2_mim_ghodHurt", LookMode.Reference);
+            Scribe_Values.Look(ref box.hasSaved, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_mim_ghodSaved"), false);
+            Scribe_Values.Look(ref box.lastDamageTick, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_mim_ghodLastDmg"), -1);
+            Scribe_Collections.Look(ref box.hurt, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2_mim_ghodHurt"), LookMode.Reference);
 
             if (Scribe.mode == LoadSaveMode.Saving)
             {

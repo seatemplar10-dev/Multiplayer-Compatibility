@@ -1759,6 +1759,7 @@ namespace Multiplayer.Compat
                 kept[i] = true;
             }
 
+            var added = new List<object>();
             var single = (IList)Activator.CreateInstance(origList.GetType());
             inPerItemTick = true;
             try
@@ -1783,7 +1784,21 @@ namespace Multiplayer.Compat
                     finally
                     {
                         FieldV2NewModsUtil.SafePop(pushed, pushedMap);
-                        kept[i] = single.Count > 0;
+                        bool stillThere = false;
+                        for (int j = 0; j < single.Count; j++)
+                        {
+                            var elem = single[j];
+                            if (!stillThere && (ReferenceEquals(elem, item)
+                                || (item != null && item.GetType().IsValueType && item.Equals(elem))))
+                            {
+                                stillThere = true;
+                            }
+                            else
+                            {
+                                added.Add(elem);
+                            }
+                        }
+                        kept[i] = stillThere;
                     }
 
                     if (wasCurrentNull && fCurrent.GetValue(inst) != null)
@@ -1797,6 +1812,10 @@ namespace Multiplayer.Compat
                 {
                     if (kept[i])
                         origList.Add(snapshot[i]);
+                }
+                for (int i = 0; i < added.Count; i++)
+                {
+                    origList.Add(added[i]);
                 }
                 fList.SetValue(inst, origList);
                 inPerItemTick = false;

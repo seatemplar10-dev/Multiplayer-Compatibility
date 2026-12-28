@@ -757,14 +757,36 @@ namespace Multiplayer.Compat
     }
 
     // =========================================================================
-    // 9. chezhou.chezhoulib.lib — HealthMultiplierCache.GetMultiplier bypass
-    //    in MP (preserving ThreadStatic recursion guard) + Clear() reset
+    // 9. chezhou.chezhoulib.lib — HealthMultiplierCache.GetMultiplier MP-safe
+    //    sim same-tick cache + isolated UI 60-tick cache + Invalidate/Clear reset
     // =========================================================================
     [MpCompatFor("chezhou.chezhoulib.lib")]
     public class FieldV2SilentDriftChezhouLib
     {
+        private struct UiCacheEntry
+        {
+            public float Multiplier;
+            public int Tick;
+        }
+
         private static FieldInfo fHealthMultiplierStat;
         private static MethodInfo mClear;
+        private static Func<bool> getSimGuardsInSim;
+
+        // Lock-free cross-thread clear generation (Council H3): InvokeClear() may run on LongEventHandler.eventThread
+        // during async Joiner ClearAllMapsAndWorld, so worker threads only bump mpClearVersion and never touch Dictionaries.
+        private static int mpClearVersion;
+        private static int mpObservedClearVersion;
+
+        // Sim-only same-tick cache (main thread, positive SimGuards.InSim gate, ProgramState.Playing):
+        // cleared on clear version bump, every tick change, and HealthMultiplierCache.Invalidate(pawn).
+        private static int mpSimCacheTick = int.MinValue;
+        private static readonly Dictionary<Pawn, float> mpSimTickCache =
+            new Dictionary<Pawn, float>(ReferenceEqualityComparer.Instance);
+
+        // UI-only 60-tick cache (main thread, MP.InInterface): never read by simulation.
+        private static readonly Dictionary<Pawn, UiCacheEntry> mpUiCache =
+            new Dictionary<Pawn, UiCacheEntry>(ReferenceEqualityComparer.Instance);
 
         [ThreadStatic]
         private static HashSet<Pawn> mpCalculatingPawns;
@@ -773,6 +795,11 @@ namespace Multiplayer.Compat
         {
             try
             {
+                var simGuardsType = AccessTools.TypeByName("Multiplayer.Client.Patches.SimGuards");
+                var mInSim = simGuardsType == null ? null : AccessTools.PropertyGetter(simGuardsType, "InSim");
+                if (mInSim != null)
+                    getSimGuardsInSim = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), mInSim);
+
                 int patched = 0;
                 var cacheType = AccessTools.TypeByName("ChezhouLib.Utils.HealthMultiplierCache");
                 var defOfType = AccessTools.TypeByName("ChezhouLib.Utils.ClDefof");
@@ -781,9 +808,16 @@ namespace Multiplayer.Compat
                     fHealthMultiplierStat = AccessTools.DeclaredField(defOfType, "HealthMultiplier");
                     mClear = AccessTools.DeclaredMethod(cacheType, "Clear", Type.EmptyTypes);
                     var mGet = AccessTools.DeclaredMethod(cacheType, "GetMultiplier", new[] { typeof(Pawn) });
+                    var mInv = AccessTools.DeclaredMethod(cacheType, "Invalidate", new[] { typeof(Pawn) });
                     if (fHealthMultiplierStat != null && Track2SMF.Patch(mGet, typeof(FieldV2SilentDriftChezhouLib),
                         prefix: nameof(PreGetMultiplier), prefixPriority: Priority.First,
-                        label: "ChezhouLib HealthMultiplierCache.GetMultiplier MP bypass"))
+                        label: "ChezhouLib HealthMultiplierCache.GetMultiplier MP cache"))
+                    {
+                        patched++;
+                    }
+                    if (mInv != null && Track2SMF.Patch(mInv, typeof(FieldV2SilentDriftChezhouLib),
+                        postfix: nameof(PostInvalidate),
+                        label: "ChezhouLib HealthMultiplierCache.Invalidate MP cache"))
                     {
                         patched++;
                     }
@@ -793,7 +827,7 @@ namespace Multiplayer.Compat
                         patched++;
                     }
                 }
-                Log.Message($"{FieldV2SilentDriftUtil.Tag}chezhou.chezhoulib.lib: patched {patched}/2 targets.");
+                Log.Message($"{FieldV2SilentDriftUtil.Tag}chezhou.chezhoulib.lib: patched {patched}/3 targets.");
             }
             catch (Exception ex)
             {
@@ -804,6 +838,31 @@ namespace Multiplayer.Compat
         private static void InvokeClear()
         {
             mClear?.Invoke(null, null);
+            System.Threading.Interlocked.Increment(ref mpClearVersion);
+        }
+
+        private static void FlushMainThreadCachesIfCleared()
+        {
+            int ver = System.Threading.Volatile.Read(ref mpClearVersion);
+            if (mpObservedClearVersion != ver)
+            {
+                mpSimTickCache.Clear();
+                mpSimCacheTick = int.MinValue;
+                mpUiCache.Clear();
+                mpObservedClearVersion = ver;
+            }
+        }
+
+        private static bool IsTrueSimulation()
+            => getSimGuardsInSim != null ? getSimGuardsInSim() : FullCust3.InSimulation();
+
+        private static void PostInvalidate(Pawn pawn)
+        {
+            if (!MP.IsInMultiplayer || pawn == null || !UnityData.IsInMainThread)
+                return;
+            FlushMainThreadCachesIfCleared();
+            mpSimTickCache.Remove(pawn);
+            mpUiCache.Remove(pawn);
         }
 
         private static bool PreGetMultiplier(Pawn pawn, ref float __result)
@@ -826,12 +885,54 @@ namespace Multiplayer.Compat
                 __result = 1f;
                 return false;
             }
+
+            bool mainThread = UnityData.IsInMainThread;
+            if (mainThread)
+                FlushMainThreadCachesIfCleared();
+            var tm = mainThread ? Find.TickManager : null;
+            bool canSimCache = tm != null && Current.ProgramState == ProgramState.Playing && IsTrueSimulation();
+            bool canUiCache = tm != null && !canSimCache && MP.InInterface;
+            int tick = tm != null ? tm.TicksGame : 0;
+
+            if (canSimCache)
+            {
+                if (tick != mpSimCacheTick)
+                {
+                    mpSimTickCache.Clear();
+                    mpSimCacheTick = tick;
+                }
+                else if (mpSimTickCache.TryGetValue(pawn, out float cached))
+                {
+                    __result = cached;
+                    return false;
+                }
+            }
+            else if (canUiCache)
+            {
+                if (mpUiCache.TryGetValue(pawn, out var entry) && Math.Abs(tick - entry.Tick) <= 60)
+                {
+                    __result = entry.Multiplier;
+                    return false;
+                }
+            }
+
             if (mpCalculatingPawns == null)
                 mpCalculatingPawns = new HashSet<Pawn>(ReferenceEqualityComparer.Instance);
             mpCalculatingPawns.Add(pawn);
             try
             {
-                __result = pawn.GetStatValue(stat);
+                float val = pawn.GetStatValue(stat);
+                __result = val;
+                if (canSimCache && Find.TickManager != null && Find.TickManager.TicksGame == mpSimCacheTick)
+                {
+                    mpSimTickCache[pawn] = val;
+                }
+                else if (canUiCache)
+                {
+                    if (mpUiCache.Count > 4096)
+                        mpUiCache.Clear();
+                    mpUiCache[pawn] = new UiCacheEntry { Multiplier = val, Tick = tick };
+                }
             }
             finally
             {
@@ -1074,19 +1175,46 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer)
                 return true;
             var list = new List<Pawn>();
-            var owner = __0?.ParentFaction;
-            if (owner != null && owner.IsPlayer && !FullCust3.IsSpectator(owner) && __1 != null)
+            if (__0?.mapPawns != null && __1 != null)
             {
-                var spawned = __0.mapPawns?.SpawnedPawnsInFaction(owner);
-                if (spawned != null)
+                if (__1.defName == "ST_PartyAnimal")
                 {
-                    for (int i = 0; i < spawned.Count; i++)
+                    // Council H4: keep party organizers scoped to the map's owning player faction so visiting
+                    // allies cannot start cross-faction parties that exclude and block the host's colonists.
+                    var owner = __0.ParentFaction;
+                    if (owner != null && owner.IsPlayer && !FullCust3.IsSpectator(owner))
                     {
-                        var p = spawned[i];
-                        if (p?.story?.traits != null && p.story.traits.HasTrait(__1))
-                            list.Add(p);
+                        var spawned = __0.mapPawns.SpawnedPawnsInFaction(owner);
+                        if (spawned != null)
+                        {
+                            for (int i = 0; i < spawned.Count; i++)
+                            {
+                                var p = spawned[i];
+                                if (p?.story?.traits != null && p.story.traits.HasTrait(__1))
+                                    list.Add(p);
+                            }
+                        }
                     }
                 }
+                else
+                {
+                    var allSpawned = __0.mapPawns.AllPawnsSpawned;
+                    if (allSpawned != null)
+                    {
+                        for (int i = 0; i < allSpawned.Count; i++)
+                        {
+                            var p = allSpawned[i];
+                            var f = p?.Faction;
+                            if (f != null && f.IsPlayer && !FullCust3.IsSpectator(f)
+                                && p.story?.traits != null && p.story.traits.HasTrait(__1))
+                            {
+                                list.Add(p);
+                            }
+                        }
+                    }
+                }
+                if (list.Count > 1)
+                    list.Sort((a, b) => a.thingIDNumber.CompareTo(b.thingIDNumber));
             }
             __result = list;
             return false;
@@ -3583,7 +3711,8 @@ namespace Multiplayer.Compat
 
     // =========================================================================
     // 26f. shunter.shipcrackerwarcasket — Ability_BreachJump.ReconcileSettings
-    //      skips base.cooldown mutation from UI GetGizmo() in MP
+    //      unconditionally skips base.cooldown clamp in MP (settingsGeneration
+    //      and Generation are unsaved per-PC state)
     // =========================================================================
     [MpCompatFor("shunter.shipcrackerwarcasket")]
     public class FieldV2SilentDriftShipcrackerWarcasket

@@ -42,8 +42,9 @@ namespace Multiplayer.Compat
         public static void LookDef<T>(object inst, Func<object, T> get, Action<object, T> set, string label) where T : Def, new()
         {
             if (!MP.IsInMultiplayer || inst == null || get == null || set == null) return;
+            string tag = FieldV2C2Scribe.ResolveTag(inst, label);
             T val = get(inst);
-            Scribe_Defs.Look(ref val, label);
+            Scribe_Defs.Look(ref val, tag);
             if (Scribe.mode == LoadSaveMode.LoadingVars)
                 set(inst, val);
         }
@@ -51,8 +52,9 @@ namespace Multiplayer.Compat
         public static void LookReference<T>(object inst, Func<object, T> get, Action<object, T> set, string label) where T : ILoadReferenceable
         {
             if (!MP.IsInMultiplayer || inst == null || get == null || set == null) return;
+            string tag = FieldV2C2Scribe.ResolveTag(inst, label);
             T val = get(inst);
-            Scribe_References.Look(ref val, label);
+            Scribe_References.Look(ref val, tag);
             if (Scribe.mode == LoadSaveMode.ResolvingCrossRefs)
                 set(inst, val);
         }
@@ -60,8 +62,9 @@ namespace Multiplayer.Compat
         public static void LookLocalTargetInfo(object inst, Func<object, LocalTargetInfo> get, Action<object, LocalTargetInfo> set, string label)
         {
             if (!MP.IsInMultiplayer || inst == null || get == null || set == null) return;
+            string tag = FieldV2C2Scribe.ResolveTag(inst, label);
             LocalTargetInfo val = get(inst);
-            Scribe_TargetInfo.Look(ref val, label);
+            Scribe_TargetInfo.Look(ref val, tag);
             if (Scribe.mode == LoadSaveMode.LoadingVars || Scribe.mode == LoadSaveMode.ResolvingCrossRefs)
                 set(inst, val);
         }
@@ -422,7 +425,7 @@ namespace Multiplayer.Compat
             if (getFullStamina != null && setFullStamina != null)
             {
                 int fullInt = getFullStamina(__instance) ? 1 : 0;
-                Scribe_Values.Look(ref fullInt, "mp_c2t_ancot_ps_fullStamina", -1);
+                Scribe_Values.Look(ref fullInt, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2t_ancot_ps_fullStamina"), -1);
                 if (Scribe.mode == LoadSaveMode.LoadingVars && fullInt >= 0)
                     setFullStamina(__instance, fullInt != 0);
             }
@@ -430,7 +433,7 @@ namespace Multiplayer.Compat
             if (tShieldStateEnum != null && getShieldStateNote != null && setShieldStateNote != null)
             {
                 int stateInt = Convert.ToInt32(getShieldStateNote(__instance));
-                Scribe_Values.Look(ref stateInt, "mp_c2t_ancot_ps_shieldStateNote", -1);
+                Scribe_Values.Look(ref stateInt, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2t_ancot_ps_shieldStateNote"), -1);
                 if (Scribe.mode == LoadSaveMode.LoadingVars && stateInt >= 0 && stateInt <= 255)
                     setShieldStateNote(__instance, Enum.ToObject(tShieldStateEnum, (byte)stateInt));
             }
@@ -676,7 +679,7 @@ namespace Multiplayer.Compat
             if (getRadius != null && setRadius != null)
             {
                 float r = getRadius(__instance);
-                Scribe_Values.Look(ref r, "mp_c2t_rimat_radius", -1f);
+                Scribe_Values.Look(ref r, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2t_rimat_radius"), -1f);
                 if (Scribe.mode == LoadSaveMode.LoadingVars && r >= 0f)
                     setRadius(__instance, r);
             }
@@ -897,7 +900,7 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || inst == null || getAffectCA == null || setAffectCA == null) return;
 
             int saved = getAffectCA(inst) ? 1 : 0;
-            Scribe_Values.Look(ref saved, "mp_c2t_vfef_affectCA", -1);
+            Scribe_Values.Look(ref saved, FieldV2C2Scribe.ResolveTag(inst, "mp_c2t_vfef_affectCA"), -1);
             if (Scribe.mode == LoadSaveMode.LoadingVars && saved >= 0)
                 setAffectCA(inst, saved != 0);
 
@@ -1077,7 +1080,7 @@ namespace Multiplayer.Compat
         {
             if (!MP.IsInMultiplayer || inst == null || getUnityTickOffset == null || setUnityTickOffset == null) return;
             int offset = getUnityTickOffset(inst);
-            Scribe_Values.Look(ref offset, "mp_c2t_apex_unityTickOffset", -1);
+            Scribe_Values.Look(ref offset, FieldV2C2Scribe.ResolveTag(inst, "mp_c2t_apex_unityTickOffset"), -1);
             if (Scribe.mode == LoadSaveMode.LoadingVars && offset >= 0)
             {
                 setUnityTickOffset(inst, offset);
@@ -1906,7 +1909,7 @@ namespace Multiplayer.Compat
                 }
             }
 
-            Scribe_Collections.Look(ref copy, "mp_c2t_pf_targetQualities", LookMode.Value, LookMode.Value);
+            Scribe_Collections.Look(ref copy, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2t_pf_targetQualities"), LookMode.Value, LookMode.Value);
 
             if (Scribe.mode == LoadSaveMode.LoadingVars && copy != null)
             {
@@ -2082,12 +2085,7 @@ namespace Multiplayer.Compat
             if (getGlower != null && setGlower != null)
                 FieldV2C2TailScribe.LookReference(inst, GetSaveableGlower, setGlower, "mp_c2t_ps_glower");
             if (getGlowCell != null && setGlowCell != null)
-            {
-                IntVec3 glowCell = getGlowCell(inst);
-                Scribe_Values.Look(ref glowCell, "mp_c2t_ps_glowCell", IntVec3.Invalid);
-                if (Scribe.mode == LoadSaveMode.LoadingVars)
-                    setGlowCell(inst, glowCell);
-            }
+                FieldV2C2Scribe.LookIntVec3(inst, getGlowCell, setGlowCell, "mp_c2t_ps_glowCell", IntVec3.Invalid);
             FieldV2C2Scribe.LookInt(inst, getLastTick, setLastTick, "mp_c2t_ps_lastTick", -1);
             FieldV2C2Scribe.LookBool(inst, getAurasOff, setAurasOff, "mp_c2t_ps_aurasOff", false);
             FieldV2C2Scribe.LookInt(inst, getAurasCheckAt, setAurasCheckAt, "mp_c2t_ps_aurasCheckAt", -1);
@@ -2444,7 +2442,7 @@ namespace Multiplayer.Compat
 
             if (getRecheck == null || setRecheck == null) return;
             int recheckInt = getRecheck(__instance) ? 1 : 0;
-            Scribe_Values.Look(ref recheckInt, "mp_c2t_lum_recheck", -1);
+            Scribe_Values.Look(ref recheckInt, FieldV2C2Scribe.ResolveTag(__instance, "mp_c2t_lum_recheck"), -1);
             if (Scribe.mode == LoadSaveMode.LoadingVars && recheckInt >= 0)
             {
                 bool val = recheckInt != 0;
