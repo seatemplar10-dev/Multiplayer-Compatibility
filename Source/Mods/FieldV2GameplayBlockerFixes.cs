@@ -1737,4 +1737,86 @@ namespace Multiplayer.Compat
             }
         }
     }
+
+    // ---- 16. ninagoblin.visitsettlements (Visit Settlements, 3535955435) ----
+    // Live Desync-24075 root cause (28 Dec 2026): VS_WorldComponent_SettlementEvents initializes
+    // `raidDaysCount = Randomize(raidDayMin, raidDayMax)` in its constructor (consuming Rand on LoadGame)
+    // and never scribes `raidDaysCount` in ExposeData(). Once a save passes raidDayMin days, a joining
+    // client rolls a different raidDaysCount and immediately splits the World Rand stream on the first tick.
+    [MpCompatFor("ninagoblin.visitsettlements")]
+    internal class FieldV2VisitSettlementsRaidDays
+    {
+        private const string Tag = "[MPCompat - VisitSettlements RaidDays] ";
+        private const int CtorRandSeed = 0x56535244; // "VSRD"
+        private static FieldInfo fRaidDaysCount;
+
+        public FieldV2VisitSettlementsRaidDays(ModContentPack mod)
+        {
+            try
+            {
+                var me = typeof(FieldV2VisitSettlementsRaidDays);
+                var tEvents = AccessTools.TypeByName("VS_WorldComponent_SettlementEvents");
+                if (tEvents == null)
+                {
+                    Log.Warning(Tag + "VS_WorldComponent_SettlementEvents not found; skipped.");
+                    return;
+                }
+
+                fRaidDaysCount = AccessTools.DeclaredField(tEvents, "raidDaysCount");
+                var ctor = AccessTools.DeclaredConstructor(tEvents, new[] { typeof(RimWorld.Planet.World) });
+                var mExpose = AccessTools.DeclaredMethod(tEvents, "ExposeData", Type.EmptyTypes);
+                int patched = 0;
+
+                if (ctor != null && Track2SMF.Patch(ctor, me,
+                    prefix: nameof(PreCtorPushRand),
+                    finalizer: nameof(FinCtorPopRand),
+                    prefixPriority: Priority.First,
+                    label: "VisitSettlements VS_WorldComponent_SettlementEvents..ctor"))
+                    patched++;
+
+                if (fRaidDaysCount != null && mExpose != null && Track2SMF.Patch(mExpose, me,
+                    postfix: nameof(PostExposeData),
+                    label: "VisitSettlements VS_WorldComponent_SettlementEvents.ExposeData"))
+                    patched++;
+
+                Log.Message($"{Tag}patched {patched}/2 targets (isolated ctor Rand + scribed raidDaysCount in ExposeData).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "init failed: " + ex);
+            }
+        }
+
+        private static void PreCtorPushRand(out bool __state)
+        {
+            if (!MP.IsInMultiplayer)
+            {
+                __state = false;
+                return;
+            }
+            Rand.PushState(CtorRandSeed);
+            __state = true;
+        }
+
+        private static Exception FinCtorPopRand(Exception __exception, bool __state)
+        {
+            if (__state)
+                Rand.PopState();
+            return __exception;
+        }
+
+        private static void PostExposeData(object __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || fRaidDaysCount == null)
+                return;
+
+            if (Scribe.mode == LoadSaveMode.Saving || Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                int val = (int)fRaidDaysCount.GetValue(__instance);
+                Scribe_Values.Look(ref val, "mp_vsRaidDaysCount", -1);
+                if (Scribe.mode == LoadSaveMode.LoadingVars && val >= 0)
+                    fRaidDaysCount.SetValue(__instance, val);
+            }
+        }
+    }
 }
