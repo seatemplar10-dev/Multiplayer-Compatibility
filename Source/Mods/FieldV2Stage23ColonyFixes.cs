@@ -948,6 +948,13 @@ namespace Multiplayer.Compat
     {
         private const string Tag = "[MPCompat - PawnEditor] ";
         private static FieldInfo fRepairedPawnIds;
+        private static FieldInfo fCompatSeedByThingId;
+        private static FieldInfo fGeneratorHediffs;
+        private static AccessTools.FieldRef<bool> fSaveLoadCurrentlyWorking;
+        private static PropertyInfo pPawnEditorHarm;
+        private static MethodInfo mPostLoadRegister;
+        private static MethodInfo mSaveLoadNotifyDeepSaved;
+        [ThreadStatic] private static int inMpAddPawnDepth;
         private static int lastRejectFrame = -1000;
 
         public FieldV2PawnEditor(ModContentPack mod)
@@ -955,13 +962,14 @@ namespace Multiplayer.Compat
             try
             {
                 var h = MpCompat.harmony;
+                var me = typeof(FieldV2PawnEditor);
                 int patched = 0;
 
                 var tDialogInGame = AccessTools.TypeByName("PawnEditor.Dialog_PawnEditor_InGame");
                 var mPreOpen = tDialogInGame != null ? AccessTools.DeclaredMethod(tDialogInGame, "PreOpen") : null;
                 if (mPreOpen != null)
                 {
-                    h.Patch(mPreOpen, prefix: new HarmonyMethod(typeof(FieldV2PawnEditor), nameof(PreDialogInGameOpen)));
+                    h.Patch(mPreOpen, prefix: new HarmonyMethod(me, nameof(PreDialogInGameOpen)));
                     patched++;
                 }
 
@@ -971,25 +979,130 @@ namespace Multiplayer.Compat
                     var mApplyPoints = AccessTools.DeclaredMethod(tEditor, "ApplyPoints");
                     if (mApplyPoints != null)
                     {
-                        h.Patch(mApplyPoints, prefix: new HarmonyMethod(typeof(FieldV2PawnEditor), nameof(BlockInMpPlaying)));
+                        h.Patch(mApplyPoints, prefix: new HarmonyMethod(me, nameof(BlockInMpPlaying)));
                         patched++;
                     }
                     var mTeleport = AccessTools.DeclaredMethod(tEditor, "TeleportSelectedPawnToMouseCell");
                     if (mTeleport != null)
                     {
-                        h.Patch(mTeleport, prefix: new HarmonyMethod(typeof(FieldV2PawnEditor), nameof(BlockInMpPlaying)));
+                        h.Patch(mTeleport, prefix: new HarmonyMethod(me, nameof(BlockInMpPlaying)));
                         patched++;
+                    }
+
+                    // Prevent AddPawnOfKind / AddBackerPawn from mutating live world pawns with relations on MP Settle.
+                    var mAddKind = AccessTools.DeclaredMethod(tEditor, "AddPawnOfKind");
+                    var mAddBacker = AccessTools.DeclaredMethod(tEditor, "AddBackerPawn");
+                    var mGenPawn = AccessTools.DeclaredMethod(typeof(PawnGenerator), nameof(PawnGenerator.GeneratePawn), new[] { typeof(PawnGenerationRequest) });
+                    if (mGenPawn != null && (mAddKind != null || mAddBacker != null))
+                    {
+                        if (mAddKind != null)
+                        {
+                            h.Patch(mAddKind, prefix: new HarmonyMethod(me, nameof(PreMpAddPawn)), finalizer: new HarmonyMethod(me, nameof(FinMpAddPawn)));
+                            patched++;
+                        }
+                        if (mAddBacker != null)
+                        {
+                            h.Patch(mAddBacker, prefix: new HarmonyMethod(me, nameof(PreMpAddPawn)), finalizer: new HarmonyMethod(me, nameof(FinMpAddPawn)));
+                            patched++;
+                        }
+                        h.Patch(mGenPawn, prefix: new HarmonyMethod(me, nameof(PreGeneratePawnStripRelationsInMpAdd)));
+                        patched++;
+                    }
+                }
+
+                // A & B: Fix broken Thing.thingIDNumber reassignment (SP + MP), startingPossessions hash rebuild,
+                // leaked PostLoadIniter unpatch, and compatibilitySeedByThingId isolation in MP.
+                var tSaveLoad = AccessTools.TypeByName("PawnEditor.SaveLoadUtility");
+                var tMod = AccessTools.TypeByName("PawnEditor.PawnEditorMod");
+                if (tSaveLoad != null)
+                {
+                    var fWorking = AccessTools.DeclaredField(tSaveLoad, "currentlyWorking");
+                    if (fWorking != null)
+                    {
+                        fSaveLoadCurrentlyWorking = AccessTools.StaticFieldRefAccess<bool>(fWorking);
+                        var mThingExpose = AccessTools.DeclaredMethod(typeof(Thing), nameof(Thing.ExposeData), Type.EmptyTypes);
+                        if (mThingExpose != null)
+                        {
+                            h.Patch(mThingExpose, postfix: new HarmonyMethod(me, nameof(PostThingExposeData)));
+                            patched++;
+                        }
+                    }
+
+                    pPawnEditorHarm = tMod != null ? AccessTools.Property(tMod, "Harm") : null;
+                    mPostLoadRegister = AccessTools.Method(typeof(PostLoadIniter), "RegisterForPostLoadInit");
+                    mSaveLoadNotifyDeepSaved = AccessTools.DeclaredMethod(tSaveLoad, "Notify_DeepSaved", new[] { typeof(object) });
+
+                    var mUnApply = AccessTools.DeclaredMethod(tSaveLoad, "UnApplyPatches", Type.EmptyTypes);
+                    if (mUnApply != null)
+                    {
+                        h.Patch(mUnApply, postfix: new HarmonyMethod(me, nameof(PostSaveLoadUnApplyPatches)));
+                        patched++;
+                    }
+
+                    fCompatSeedByThingId = AccessTools.DeclaredField(tSaveLoad, "compatibilitySeedByThingId");
+
+                    var mRegCompat = AccessTools.DeclaredMethod(tSaveLoad, "RegisterCompatibilitySeed", new[] { typeof(int), typeof(int) });
+                    if (mRegCompat != null)
+                    {
+                        h.Patch(mRegCompat, prefix: new HarmonyMethod(me, nameof(SkipInMp)));
+                        patched++;
+                    }
+
+                    var mGetCompat = AccessTools.DeclaredMethod(tSaveLoad, "GetCompatibilitySeedThingId", new[] { typeof(Thing) });
+                    if (mGetCompat != null)
+                    {
+                        h.Patch(mGetCompat, prefix: new HarmonyMethod(me, nameof(PreGetCompatibilitySeedThingId)));
+                        patched++;
+                    }
+                }
+
+                // C: Stop StartingThingsManager from mutating live Find.Scenario.parts on MP Settle.
+                var tStartingThings = AccessTools.TypeByName("PawnEditor.StartingThingsManager");
+                if (tStartingThings != null)
+                {
+                    var mEnsureScen = AccessTools.DeclaredMethod(tStartingThings, "EnsureScenarioProcessed", Type.EmptyTypes);
+                    if (mEnsureScen != null)
+                    {
+                        h.Patch(mEnsureScen, prefix: new HarmonyMethod(me, nameof(SkipInMp)));
+                        patched++;
+                    }
+                    var mProcScen = AccessTools.DeclaredMethod(tStartingThings, "ProcessScenario", Type.EmptyTypes);
+                    if (mProcScen != null)
+                    {
+                        h.Patch(mProcScen, prefix: new HarmonyMethod(me, nameof(SkipInMp)));
+                        patched++;
+                    }
+                }
+
+                // D: Stop PawnBlueprintSaveLoad from adding Ideos to live Find.IdeoManager or mutating live world/map pawns on MP Settle.
+                var tBlueprint = AccessTools.TypeByName("PawnEditor.PawnBlueprintSaveLoad");
+                if (tBlueprint != null)
+                {
+                    fGeneratorHediffs = AccessTools.DeclaredField(tBlueprint, "GeneratorHediffs");
+
+                    var mLoadIdeo = AccessTools.DeclaredMethod(tBlueprint, "LoadIdeoFromFile", new[] { typeof(string) });
+                    if (mLoadIdeo != null)
+                    {
+                        h.Patch(mLoadIdeo, prefix: new HarmonyMethod(me, nameof(PreLoadIdeoFromFile)));
+                        patched++;
+                    }
+                    foreach (var methodName in new[] { "LoadRelations", "LoadMaster", "LoadMechControl" })
+                    {
+                        var m = AccessTools.DeclaredMethod(tBlueprint, methodName);
+                        if (m != null)
+                        {
+                            h.Patch(m, prefix: new HarmonyMethod(me, nameof(SkipInMp)));
+                            patched++;
+                        }
                     }
                 }
 
                 var tProf = AccessTools.TypeByName("PawnEditor.ListingMenu_Proficiencies");
                 fRepairedPawnIds = tProf != null ? AccessTools.Field(tProf, "repairedPawnIds") : null;
-                if (fRepairedPawnIds != null)
-                {
-                    Track2SMF.RegisterReset(ResetStatics);
-                    MpLifecycleBridge.SubscribeBeforeClearAll(ResetStatics);
-                    patched++;
-                }
+
+                Track2SMF.RegisterReset(ResetStatics);
+                MpLifecycleBridge.SubscribeBeforeClearAll(ResetStatics);
+                patched++;
 
                 Log.Message(Tag + $"Patched {patched} PawnEditor targets.");
             }
@@ -997,6 +1110,152 @@ namespace Multiplayer.Compat
             {
                 Log.Error(Tag + $"Init failed: {ex}");
             }
+        }
+
+        private static bool SkipInMp() => !MP.IsInMultiplayer;
+
+        private static void PostThingExposeData(Thing __instance)
+        {
+            if (fSaveLoadCurrentlyWorking == null || !fSaveLoadCurrentlyWorking())
+                return;
+            if (Scribe.mode != LoadSaveMode.PostLoadInit)
+                return;
+            if (__instance?.def == null || !__instance.def.HasThingIDNumber)
+                return;
+            var uids = Find.UniqueIDsManager;
+            if (uids == null)
+                return;
+            if (!MP.IsInMultiplayer)
+                uids.wasLoaded = true;
+            __instance.thingIDNumber = uids.GetNextThingID();
+            RefreshThingVerbLoadIds(__instance);
+        }
+
+        private static readonly FieldInfo fVerbTrackerVerbs = AccessTools.Field(typeof(VerbTracker), "verbs");
+
+        private static void RefreshVerbTrackerLoadIds(VerbTracker vt)
+        {
+            if (vt == null || vt.directOwner == null || fVerbTrackerVerbs == null) return;
+            var verbs = fVerbTrackerVerbs.GetValue(vt) as List<Verb>;
+            if (verbs == null) return;
+            var verbProps = vt.directOwner.VerbProperties;
+            int propCursor = 0;
+            for (int j = 0; j < verbs.Count; j++)
+            {
+                var verb = verbs[j];
+                if (verb == null) continue;
+                if (verb.tool != null || verb.maneuver != null)
+                {
+                    verb.loadID = Verb.CalculateUniqueLoadID(vt.directOwner, verb.tool, verb.maneuver);
+                }
+                else if (verbProps != null && verbProps.Count > 0)
+                {
+                    int idx = (propCursor < verbProps.Count && ReferenceEquals(verb.verbProps, verbProps[propCursor]))
+                        ? propCursor++
+                        : verbProps.IndexOf(verb.verbProps);
+                    if (idx >= 0)
+                    {
+                        propCursor = idx + 1;
+                        verb.loadID = Verb.CalculateUniqueLoadID(vt.directOwner, idx);
+                    }
+                }
+            }
+        }
+
+        private static void RefreshThingVerbLoadIds(Thing t)
+        {
+            if (t == null) return;
+            if (t is Pawn pawn)
+            {
+                RefreshVerbTrackerLoadIds(pawn.verbTracker);
+                RefreshVerbTrackerLoadIds(pawn.meleeVerbs?.terrainVerbs?.VerbTracker);
+                if (pawn.abilities?.abilities is { } abilities)
+                    for (int i = 0; i < abilities.Count; i++)
+                        RefreshVerbTrackerLoadIds(abilities[i]?.verbTracker);
+                if (pawn.health?.hediffSet?.hediffs is { } hediffs)
+                    for (int i = 0; i < hediffs.Count; i++)
+                        if (hediffs[i] is HediffWithComps hwc && hwc.comps != null)
+                            for (int c = 0; c < hwc.comps.Count; c++)
+                                if (hwc.comps[c] is IVerbOwner vo)
+                                    RefreshVerbTrackerLoadIds(vo.VerbTracker);
+            }
+            if (t is ThingWithComps twc && twc.AllComps != null)
+            {
+                for (int i = 0; i < twc.AllComps.Count; i++)
+                    if (twc.AllComps[i] is IVerbOwner vo)
+                        RefreshVerbTrackerLoadIds(vo.VerbTracker);
+            }
+        }
+
+        private static void PostSaveLoadUnApplyPatches()
+        {
+            try
+            {
+                if (mPostLoadRegister != null && mSaveLoadNotifyDeepSaved != null && pPawnEditorHarm != null)
+                {
+                    var harm = pPawnEditorHarm.GetValue(null) as Harmony;
+                    harm?.Unpatch(mPostLoadRegister, mSaveLoadNotifyDeepSaved);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag + "Failed to unpatch PostLoadIniter.RegisterForPostLoadInit: " + ex.Message);
+            }
+
+            try
+            {
+                var oldDict = Find.GameInitData?.startingPossessions;
+                if (oldDict != null && oldDict.Count > 0)
+                {
+                    var rebuilt = new Dictionary<Pawn, List<ThingDefCount>>(oldDict.Count);
+                    foreach (var kv in oldDict)
+                    {
+                        if (kv.Key != null)
+                            rebuilt[kv.Key] = kv.Value;
+                    }
+                    Find.GameInitData.startingPossessions = rebuilt;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag + "Failed to rebuild startingPossessions: " + ex.Message);
+            }
+        }
+
+        private static bool PreGetCompatibilitySeedThingId(Thing thing, ref int __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            __result = thing?.thingIDNumber ?? -1;
+            return false;
+        }
+
+        private static bool PreLoadIdeoFromFile(ref Ideo __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+            __result = null;
+            return false;
+        }
+
+        private static void PreMpAddPawn(out bool __state)
+        {
+            __state = MP.IsInMultiplayer;
+            if (__state)
+                inMpAddPawnDepth++;
+        }
+
+        private static Exception FinMpAddPawn(bool __state, Exception __exception)
+        {
+            if (__state && inMpAddPawnDepth > 0)
+                inMpAddPawnDepth--;
+            return __exception;
+        }
+
+        private static void PreGeneratePawnStripRelationsInMpAdd(ref PawnGenerationRequest request)
+        {
+            if (inMpAddPawnDepth > 0 && MP.IsInMultiplayer)
+                request.CanGeneratePawnRelations = false;
         }
 
         private static bool PreDialogInGameOpen(Window __instance)
@@ -1035,6 +1294,10 @@ namespace Multiplayer.Compat
                 var set = fRepairedPawnIds?.GetValue(null);
                 if (set != null)
                     AccessTools.Method(set.GetType(), "Clear")?.Invoke(set, null);
+                if (fCompatSeedByThingId?.GetValue(null) is IDictionary compatDict)
+                    compatDict.Clear();
+                if (fGeneratorHediffs?.GetValue(null) is IList genHediffs)
+                    genHediffs.Clear();
             }
             catch (Exception ex)
             {

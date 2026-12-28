@@ -30,6 +30,7 @@ namespace Multiplayer.Compat
         private static PropertyInfo pCurrentLoadout;
         private static MethodInfo mLoadoutManagerRemove;
         private static MethodInfo mLoadoutManagerGetById;
+        private static MethodInfo mLoadoutManagerGetUniqueId;
         private static FieldInfo fLoadoutUniqueId;
         private static FieldInfo fLoadoutDropUndefined;
         private static FieldInfo fLoadoutAdHoc;
@@ -75,6 +76,13 @@ namespace Multiplayer.Compat
         private static Type psyRocketT;
         private static FieldInfo fPsyRocketDamage;
 
+        // CE SyncWorker + null-arg guards
+        private static Type compAmmoUserT;
+        private static Type compFireModesT;
+        private static FieldInfo fCompAmmoTurret;
+        private static PropertyInfo pTurretCompAmmo;
+        private static PropertyInfo pTurretCompFireModes;
+
         private struct LoadoutOptionsSnapshot
         {
             public bool Active;
@@ -114,6 +122,7 @@ namespace Multiplayer.Compat
                     pCurrentLoadout = AccessTools.Property(dialogManageLoadoutsT, "CurrentLoadout");
                     mLoadoutManagerRemove = AccessTools.DeclaredMethod(loadoutMgrT, "RemoveLoadout", new[] { loadoutT });
                     mLoadoutManagerGetById = AccessTools.DeclaredMethod(loadoutMgrT, "GetLoadoutById", new[] { typeof(int) });
+                    mLoadoutManagerGetUniqueId = AccessTools.DeclaredMethod(loadoutMgrT, "GetUniqueLoadoutID", Type.EmptyTypes);
                     fLoadoutUniqueId = AccessTools.Field(loadoutT, "uniqueID");
                     fLoadoutDropUndefined = AccessTools.Field(loadoutT, "dropUndefined");
                     fLoadoutAdHoc = AccessTools.Field(loadoutT, "adHoc");
@@ -205,6 +214,15 @@ namespace Multiplayer.Compat
                     if (Track2SMF.Patch(sortM, me, prefix: nameof(SkipInMpInterface), prefixPriority: Priority.First,
                         label: "CE LoadoutManager.SortLoadouts"))
                         patched++;
+
+                    // CE-4e: prevent duplicate Loadout.uniqueID collisions when AddLoadoutExpose executes in MP
+                    var addLoadoutExposeM = AccessTools.DeclaredMethod(dialogManageLoadoutsT, "AddLoadoutExpose", new[] { loadoutT });
+                    if (addLoadoutExposeM != null && fLoadoutUniqueId != null && mLoadoutManagerGetById != null && mLoadoutManagerGetUniqueId != null)
+                    {
+                        if (Track2SMF.Patch(addLoadoutExposeM, me, prefix: nameof(PreAddLoadoutExpose), prefixPriority: Priority.First,
+                            label: "CE Dialog_ManageLoadouts.AddLoadoutExpose"))
+                            patched++;
+                    }
                 }
 
                 // ---- CE-2: Building_TurretGunCE.TryAttackWorldTarget + Command_ArtilleryTarget.AttackWorldObject ----
@@ -301,14 +319,137 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                // ---- CE LOWs: Utility_HoldTracker._tickLastPurge reset + PsyBlastersCompat ExposeData ----
+                // ---- CE LOWs: Utility_HoldTracker._tickLastPurge deterministic alignment + skip saving purge + PsyBlastersCompat ExposeData ----
                 var holdTrackerT = AccessTools.TypeByName("CombatExtended.Utility_HoldTracker");
                 fHoldTrackerLastPurge = holdTrackerT == null ? null : AccessTools.Field(holdTrackerT, "_tickLastPurge");
                 if (fHoldTrackerLastPurge != null)
                 {
                     Track2SMF.RegisterReset(ResetHoldTracker);
                     patched++;
+
+                    var loadoutExposeM = loadoutMgrT == null ? null : AccessTools.DeclaredMethod(loadoutMgrT, "ExposeData", Type.EmptyTypes);
+                    if (Track2SMF.Patch(loadoutExposeM, me, postfix: nameof(PostLoadoutManagerExposeData),
+                        label: "CE LoadoutManager.ExposeData"))
+                        patched++;
+
+                    var mPurgeHold = loadoutMgrT == null ? null : AccessTools.DeclaredMethod(loadoutMgrT, "PurgeHoldTrackerRolls", Type.EmptyTypes);
+                    if (Track2SMF.Patch(mPurgeHold, me, prefix: nameof(PreCeSkipSavingPurge), prefixPriority: Priority.First,
+                        label: "CE LoadoutManager.PurgeHoldTrackerRolls"))
+                        patched++;
+
+                    var mPurgeLoadout = loadoutMgrT == null ? null : AccessTools.DeclaredMethod(loadoutMgrT, "PurgeLoadoutRolls", Type.EmptyTypes);
+                    if (Track2SMF.Patch(mPurgeLoadout, me, prefix: nameof(PreCeSkipSavingPurge), prefixPriority: Priority.First,
+                        label: "CE LoadoutManager.PurgeLoadoutRolls"))
+                        patched++;
                 }
+
+                // ---- CE SyncWorkers: safe CompAmmoUser (handles Building_AutoloaderCE + null turret) & CompFireModes ----
+                // Registered in Mod ctor BEFORE CE's MultiplayerCompat.SlowInit (QueueLongEvent), so SyncWorkerEntry runs ours first.
+                compAmmoUserT = AccessTools.TypeByName("CombatExtended.CompAmmoUser");
+                var compVarAmmoUserT = AccessTools.TypeByName("CombatExtended.CompVariableAmmoUser");
+                compFireModesT = AccessTools.TypeByName("CombatExtended.CompFireModes");
+                if (turretGunCeT != null)
+                {
+                    pTurretCompAmmo = AccessTools.Property(turretGunCeT, "CompAmmo");
+                    pTurretCompFireModes = AccessTools.Property(turretGunCeT, "CompFireModes");
+                }
+                if (compAmmoUserT != null)
+                {
+                    fCompAmmoTurret = AccessTools.Field(compAmmoUserT, "turret");
+                    MP.RegisterSyncWorker<ThingComp>(SyncCompAmmoUser, compAmmoUserT);
+                    patched++;
+                    if (compVarAmmoUserT != null)
+                    {
+                        MP.RegisterSyncWorker<ThingComp>(SyncCompAmmoUser, compVarAmmoUserT);
+                        patched++;
+                    }
+                }
+                if (compFireModesT != null)
+                {
+                    MP.RegisterSyncWorker<ThingComp>(SyncCompFireMode, compFireModesT);
+                    patched++;
+                }
+
+                // ---- CE Null-arg guards on synced commands (destroyed/despawned targets in flight) ----
+                var cmdReloadT = AccessTools.TypeByName("CombatExtended.Command_Reload");
+                if (cmdReloadT != null)
+                {
+                    var mSetAmmoType = AccessTools.DeclaredMethod(cmdReloadT, "SetAmmoType");
+                    if (Track2SMF.Patch(mSetAmmoType, me, prefix: nameof(PreCeFirstArgNonNull), prefixPriority: Priority.First,
+                        label: "CE Command_Reload.SetAmmoType"))
+                        patched++;
+
+                    var mTryUnload = AccessTools.DeclaredMethod(cmdReloadT, "SyncedTryUnload");
+                    if (Track2SMF.Patch(mTryUnload, me, prefix: nameof(PreCeUnloadAmmoUsers), prefixPriority: Priority.First,
+                        label: "CE Command_Reload.SyncedTryUnload"))
+                        patched++;
+                }
+
+                var pickupUtilT = AccessTools.TypeByName("CombatExtended.Pickup_Utility");
+                if (pickupUtilT != null)
+                {
+                    foreach (var name in new[] { "Pickup", "PickupAll", "PickupCount" })
+                    {
+                        var m = AccessTools.DeclaredMethod(pickupUtilT, name);
+                        if (Track2SMF.Patch(m, me, prefix: nameof(PreCePickupNullGuard), prefixPriority: Priority.First,
+                            label: "CE Pickup_Utility." + name))
+                            patched++;
+                    }
+                }
+
+                var stabUtilT = AccessTools.TypeByName("CombatExtended.Stabilization_Utility");
+                if (stabUtilT != null)
+                {
+                    var mStab = AccessTools.DeclaredMethod(stabUtilT, "Stabilize", new[] { typeof(Pawn), typeof(Pawn) });
+                    if (Track2SMF.Patch(mStab, me, prefix: nameof(PreCeStabilizeNullGuard), prefixPriority: Priority.First,
+                        label: "CE Stabilization_Utility.Stabilize"))
+                        patched++;
+                }
+
+                var itabInvT = AccessTools.TypeByName("CombatExtended.ITab_Inventory");
+                if (itabInvT != null)
+                {
+                    var mIngest = AccessTools.DeclaredMethod(itabInvT, "SyncedInterfaceIngest", new[] { typeof(Thing) });
+                    if (Track2SMF.Patch(mIngest, me, prefix: nameof(PreCeITabIngestGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedInterfaceIngest"))
+                        patched++;
+
+                    foreach (var name in new[] { "SyncedInterfaceDropHaul", "SyncedInterfaceDrop" })
+                    {
+                        var m = AccessTools.DeclaredMethod(itabInvT, name, new[] { typeof(Thing) });
+                        if (Track2SMF.Patch(m, me, prefix: nameof(PreCeITabDropGuard), prefixPriority: Priority.First,
+                            label: "CE ITab_Inventory." + name))
+                            patched++;
+                    }
+                    var mTransferEq = AccessTools.DeclaredMethod(itabInvT, "SyncedTryTransferEquipmentToContainer", new[] { typeof(Pawn) });
+                    if (Track2SMF.Patch(mTransferEq, me, prefix: nameof(PreCeTransferEquipmentGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedTryTransferEquipmentToContainer"))
+                        patched++;
+
+                    var mSwitchWep = AccessTools.DeclaredMethod(itabInvT, "SyncedTrySwitchToWeapon");
+                    if (Track2SMF.Patch(mSwitchWep, me, prefix: nameof(PreCeSwitchWeaponGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedTrySwitchToWeapon"))
+                        patched++;
+
+                    var mReloadApp = AccessTools.DeclaredMethod(itabInvT, "SyncedReloadApparel", new[] { typeof(Pawn), typeof(Apparel), typeof(Thing) });
+                    if (Track2SMF.Patch(mReloadApp, me, prefix: nameof(PreCeReloadApparelGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedReloadApparel"))
+                        patched++;
+
+                    var mHoldForget = AccessTools.DeclaredMethod(itabInvT, "SyncedHoldTrackerForget", new[] { typeof(Pawn), typeof(Thing) });
+                    if (Track2SMF.Patch(mHoldForget, me, prefix: nameof(PreCePawnThingGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedHoldTrackerForget"))
+                        patched++;
+
+                    var mAddLoadout = AccessTools.DeclaredMethod(itabInvT, "SyncedAddLoadout", new[] { typeof(Pawn) });
+                    if (Track2SMF.Patch(mAddLoadout, me, prefix: nameof(PreCePawnOnlyGuard), prefixPriority: Priority.First,
+                        label: "CE ITab_Inventory.SyncedAddLoadout"))
+                        patched++;
+                }
+
+                // ---- CE Shift-queue (SyncContext.QueueOrder_Down) after CE's SlowInit QueueLongEvent registers SyncMethods ----
+                LongEventHandler.ExecuteWhenFinished(() =>
+                    LongEventHandler.QueueLongEvent(ApplyCeQueueOrderFlags, "MpCompat_CeQueue", doAsynchronously: false, null));
 
                 psyBulletT = AccessTools.TypeByName("CombatExtended.Compatibility.PsyBlastersCompat.PsychicBlasterBulletCE");
                 psyRocketT = AccessTools.TypeByName("CombatExtended.Compatibility.PsyBlastersCompat.PsychicBlasterRocketCE");
@@ -817,6 +958,281 @@ namespace Multiplayer.Compat
         private static void ResetHoldTracker()
         {
             try { fHoldTrackerLastPurge?.SetValue(null, 0); } catch { }
+        }
+
+        private static bool PreCeSkipSavingPurge() =>
+            !(MP.IsInMultiplayer && Scribe.mode == LoadSaveMode.Saving);
+
+        private static void PostLoadoutManagerExposeData()
+        {
+            if (!MP.IsInMultiplayer || fHoldTrackerLastPurge == null)
+                return;
+            if (Scribe.mode == LoadSaveMode.Saving || Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                int tickLastPurge = (int)fHoldTrackerLastPurge.GetValue(null);
+                Scribe_Values.Look(ref tickLastPurge, "mp_holdTrackerTickLastPurge", 0);
+                if (Scribe.mode == LoadSaveMode.LoadingVars)
+                    fHoldTrackerLastPurge.SetValue(null, tickLastPurge);
+            }
+        }
+
+        private static void PreAddLoadoutExpose(object loadout)
+        {
+            if (!MP.IsInMultiplayer || !MP.IsExecutingSyncCommand || loadout == null
+                || fLoadoutUniqueId == null || mLoadoutManagerGetById == null || mLoadoutManagerGetUniqueId == null)
+                return;
+            int id = (int)fLoadoutUniqueId.GetValue(loadout);
+            if (mLoadoutManagerGetById.Invoke(null, new object[] { id }) != null)
+            {
+                int nextId = (int)mLoadoutManagerGetUniqueId.Invoke(null, null);
+                fLoadoutUniqueId.SetValue(loadout, nextId);
+            }
+        }
+
+        private static ThingComp FindCompByType(ThingWithComps thing, Type compType)
+        {
+            if (thing?.AllComps == null || compType == null)
+                return null;
+            var comps = thing.AllComps;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] != null && compType.IsInstanceOfType(comps[i]))
+                    return comps[i];
+            }
+            return null;
+        }
+
+        private static void SyncCompAmmoUser(SyncWorker sync, ref ThingComp comp)
+        {
+            if (sync.isWriting)
+            {
+                if (comp == null)
+                {
+                    sync.Write((byte)0);
+                    return;
+                }
+                var parent = comp.parent;
+                if (parent != null && autoloaderT != null && autoloaderT.IsInstanceOfType(parent))
+                {
+                    sync.Write((byte)2);
+                    sync.Write<Thing>(parent);
+                    return;
+                }
+                Thing caster = parent?.GetComp<CompEquippable>()?.PrimaryVerb?.Caster;
+                if (caster == null && fCompAmmoTurret != null)
+                    caster = fCompAmmoTurret.GetValue(comp) as Thing;
+                if (caster != null && turretGunCeT != null && turretGunCeT.IsInstanceOfType(caster))
+                {
+                    sync.Write((byte)1);
+                    sync.Write(caster);
+                }
+                else
+                {
+                    sync.Write((byte)3);
+                    sync.Write(comp);
+                }
+            }
+            else
+            {
+                byte mode = sync.Read<byte>();
+                if (mode == 1)
+                {
+                    var turret = sync.Read<Thing>();
+                    comp = turret != null && turretGunCeT != null && turretGunCeT.IsInstanceOfType(turret)
+                        ? pTurretCompAmmo?.GetValue(turret) as ThingComp
+                        : null;
+                }
+                else if (mode == 2)
+                {
+                    var loader = sync.Read<Thing>() as ThingWithComps;
+                    comp = FindCompByType(loader, compAmmoUserT);
+                }
+                else if (mode == 3)
+                {
+                    var tc = sync.Read<ThingComp>();
+                    comp = tc != null && compAmmoUserT != null && compAmmoUserT.IsInstanceOfType(tc) ? tc : null;
+                }
+                else
+                {
+                    comp = null;
+                }
+            }
+        }
+
+        private static void SyncCompFireMode(SyncWorker sync, ref ThingComp comp)
+        {
+            if (sync.isWriting)
+            {
+                if (comp == null)
+                {
+                    sync.Write((byte)0);
+                    return;
+                }
+                Thing caster = comp.parent?.GetComp<CompEquippable>()?.PrimaryVerb?.Caster;
+                if (caster != null && turretGunCeT != null && turretGunCeT.IsInstanceOfType(caster))
+                {
+                    sync.Write((byte)1);
+                    sync.Write(caster);
+                }
+                else
+                {
+                    sync.Write((byte)2);
+                    sync.Write(comp);
+                }
+            }
+            else
+            {
+                byte mode = sync.Read<byte>();
+                if (mode == 1)
+                {
+                    var turret = sync.Read<Thing>();
+                    comp = turret != null && turretGunCeT != null && turretGunCeT.IsInstanceOfType(turret)
+                        ? pTurretCompFireModes?.GetValue(turret) as ThingComp
+                        : null;
+                }
+                else if (mode == 2)
+                {
+                    var tc = sync.Read<ThingComp>();
+                    comp = tc != null && compFireModesT != null && compFireModesT.IsInstanceOfType(tc) ? tc : null;
+                }
+                else
+                {
+                    comp = null;
+                }
+            }
+        }
+
+        private static bool PreCeFirstArgNonNull(object __0) => !MP.IsInMultiplayer || __0 != null;
+
+        private static bool PreCeUnloadAmmoUsers(IList __0)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (__0 == null) return false;
+            for (int i = __0.Count - 1; i >= 0; i--)
+            {
+                if (__0[i] == null)
+                    __0.RemoveAt(i);
+            }
+            return __0.Count > 0;
+        }
+
+        private static bool PreCePickupNullGuard(Pawn pawn, Thing item)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return pawn != null && !pawn.Destroyed && !pawn.Dead && pawn.jobs != null
+                && item != null && !item.Destroyed;
+        }
+
+        private static bool PreCeStabilizeNullGuard(Pawn pawn, Pawn patient)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return pawn != null && !pawn.Destroyed && !pawn.Dead && pawn.Spawned && pawn.jobs != null && pawn.carryTracker != null
+                && patient != null && !patient.Destroyed && !patient.Dead && patient.Spawned;
+        }
+
+        private static bool PreCeITabIngestGuard(ITab_Pawn_Gear __instance, Thing __0)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (__instance == null || __0 == null || __0.Destroyed) return false;
+            var pawn = __instance.SelPawn ?? (__instance.SelThing as Corpse)?.InnerPawn;
+            return pawn != null && !pawn.Destroyed && pawn.jobs != null;
+        }
+
+        private static bool PreCeITabDropGuard(ITab_Pawn_Gear __instance, Thing __0)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            if (__instance == null || __0 == null || __0.Destroyed) return false;
+            var pawn = __instance.SelPawn ?? (__instance.SelThing as Corpse)?.InnerPawn;
+            return pawn != null && !pawn.Destroyed;
+        }
+
+        private static bool PreCeTransferEquipmentGuard(Pawn p)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return p != null && !p.Destroyed && p.equipment?.Primary != null && p.inventory?.innerContainer != null;
+        }
+
+        private static bool PreCeSwitchWeaponGuard(object __0, ThingWithComps __1)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return __0 != null && __1 != null && !__1.Destroyed;
+        }
+
+        private static bool PreCeReloadApparelGuard(Pawn p, Apparel apparel, Thing thing)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return p != null && !p.Destroyed && p.jobs != null
+                && apparel != null && !apparel.Destroyed
+                && thing != null && !thing.Destroyed;
+        }
+
+        private static bool PreCePawnThingGuard(Pawn p, Thing thing)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return p != null && !p.Destroyed && thing != null;
+        }
+
+        private static bool PreCePawnOnlyGuard(Pawn p)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            return p != null && !p.Destroyed;
+        }
+
+        internal static bool AddQueueOrderDownFlag(MethodBase target)
+        {
+            if (target == null) return false;
+            var syncT = AccessTools.TypeByName("Multiplayer.Client.Sync");
+            var handlerT = AccessTools.TypeByName("Multiplayer.Client.SyncHandler");
+            if (syncT == null || handlerT == null) return false;
+            var mapF = AccessTools.Field(syncT, "methodBaseToInternalId");
+            var listF = AccessTools.Field(syncT, "internalIdToSyncMethod");
+            var ctxF = AccessTools.Field(handlerT, "context");
+            if (mapF == null || listF == null || ctxF == null) return false;
+            if (mapF.GetValue(null) is not IDictionary map || listF.GetValue(null) is not IList list)
+                return false;
+            if (!map.Contains(target))
+                return false;
+            int id = (int)map[target];
+            if (id < 0 || id >= list.Count)
+                return false;
+            var handler = list[id];
+            if (handler == null || !handlerT.IsInstanceOfType(handler))
+                return false;
+            var cur = (SyncContext)ctxF.GetValue(handler);
+            ctxF.SetValue(handler, cur | SyncContext.QueueOrder_Down);
+            return true;
+        }
+
+        private static void ApplyCeQueueOrderFlags()
+        {
+            try
+            {
+                int n = 0;
+                var targets = new MethodBase[]
+                {
+                    AccessTools.DeclaredMethod("CombatExtended.Pickup_Utility:Pickup"),
+                    AccessTools.DeclaredMethod("CombatExtended.Pickup_Utility:PickupAll"),
+                    AccessTools.DeclaredMethod("CombatExtended.Pickup_Utility:PickupCount"),
+                    AccessTools.DeclaredMethod("CombatExtended.Stabilization_Utility:Stabilize"),
+                    AccessTools.DeclaredMethod("CombatExtended.Stabilization_Utility:AssignStabilizeJob"),
+                    AccessTools.DeclaredMethod("CombatExtended.ITab_Inventory:SyncedInterfaceIngest"),
+                    AccessTools.DeclaredMethod("CombatExtended.ITab_Inventory:SyncedInterfaceDropHaul"),
+                    AccessTools.DeclaredMethod("CombatExtended.ITab_Inventory:SyncedInterfaceDrop"),
+                    AccessTools.DeclaredMethod("CombatExtended.ITab_Inventory:SyncedReloadApparel"),
+                    AccessTools.DeclaredMethod("CombatExtended.Verb_LaunchProjectileStaticCE:OrderForceTarget"),
+                    AccessTools.DeclaredMethod("CombatExtended.Verb_ShootCEOneUseStatic:OrderForceTarget"),
+                };
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    if (AddQueueOrderDownFlag(targets[i]))
+                        n++;
+                }
+                Log.Message($"{Tag}applied SyncContext.QueueOrder_Down to {n}/{targets.Length} CE SyncMethods.");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag + "ApplyCeQueueOrderFlags warning: " + ex.Message);
+            }
         }
 
         private static void PostProjectileCeExposeData(object __instance)
@@ -1504,6 +1920,43 @@ namespace Multiplayer.Compat
                 || (pawn.IsPrisoner && Track2SMF.IsRealPlayerFaction(pawn.HostFaction));
             __result = isTrackedFaction && (pawn.SpawnedOrAnyParentSpawned || pawn.IsCaravanMember() || PawnUtility.IsTravelingInTransportPodWorldObject(pawn));
             return false;
+        }
+    }
+
+    // ---- 6. brrainz.achtung (Shift-queue SyncContext.QueueOrder_Down on Achtung synced orders) ----
+    [MpCompatFor("brrainz.achtung")]
+    internal class FieldV2AchtungQueueOrderCompat
+    {
+        public FieldV2AchtungQueueOrderCompat(ModContentPack mod)
+        {
+            LongEventHandler.ExecuteWhenFinished(() => LongEventHandler.ExecuteWhenFinished(ApplyQueueOrderFlags));
+        }
+
+        private static void ApplyQueueOrderFlags()
+        {
+            try
+            {
+                int n = 0;
+                var targets = new MethodBase[]
+                {
+                    AccessTools.DeclaredMethod("AchtungMod.MultiplayerSupport:OrderTo"),
+                    AccessTools.DeclaredMethod("AchtungMod.MultiplayerSupport:StartThoroughWork"),
+                    AccessTools.DeclaredMethod("AchtungMod.MultiplayerSupport:ForceWork"),
+                    AccessTools.DeclaredMethod("AchtungMod.MultiplayerSupport:EnterPortal"),
+                    AccessTools.DeclaredMethod(typeof(Achtung), "SyncedForceAction"),
+                };
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    if (FieldV2CombatExtendedFixes.AddQueueOrderDownFlag(targets[i]))
+                        n++;
+                }
+                if (n > 0)
+                    Log.Message($"[MPCompat - Achtung] applied SyncContext.QueueOrder_Down to {n} Achtung SyncMethods.");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - Achtung] ApplyQueueOrderFlags warning: " + ex.Message);
+            }
         }
     }
 }

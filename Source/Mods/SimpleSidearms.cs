@@ -1,6 +1,8 @@
 ﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 
 using HarmonyLib;
@@ -20,6 +22,9 @@ namespace Multiplayer.Compat
         // TODO: Suggest the author to encapsulate this, would simplify things so much
         [MpCompatSyncField("SimpleSidearms.rimworld.CompSidearmMemory", "primaryWeaponMode")]
         protected static ISyncField primaryWeaponModeSyncField;
+
+        private static Type compSidearmMemoryType;
+        private static FieldInfo sidearmMemoryCacheField;
 
         public SimpleSidearmsCompat(ModContentPack mod)
         {
@@ -45,6 +50,17 @@ namespace Multiplayer.Compat
 
             {
                 type = AccessTools.TypeByName("SimpleSidearms.rimworld.CompSidearmMemory");
+                compSidearmMemoryType = type;
+                sidearmMemoryCacheField = type == null ? null : AccessTools.Field(type, "_cache");
+
+                var getMemoryComp = type == null
+                    ? null
+                    : AccessTools.DeclaredMethod(type, "GetMemoryCompForPawn", new[] { typeof(Pawn), typeof(bool) });
+                if (getMemoryComp != null)
+                {
+                    MpCompat.harmony.Patch(getMemoryComp,
+                        postfix: new HarmonyMethod(typeof(SimpleSidearmsCompat), nameof(PostGetMemoryCompForPawn)));
+                }
 
                 var methods = new[] {
                     "SetWeaponAsForced",
@@ -72,6 +88,28 @@ namespace Multiplayer.Compat
                 PatchingUtilities.PatchCancelInInterface("PeteTimesSix.SimpleSidearms.Intercepts.Pawn_DraftController_Drafted_Setter_Postfix:DraftedSetter");
                 // When dropping a weapon, it'll cause the pawn to about preferences towards them.
                 PatchingUtilities.PatchCancelInInterface("PeteTimesSix.SimpleSidearms.Intercepts.ITab_Pawn_Gear_InterfaceDrop_Prefix:InterfaceDrop");
+            }
+        }
+
+        private static void PostGetMemoryCompForPawn(Pawn pawn, ref ThingComp __result)
+        {
+            if (__result != null || !MP.IsInMultiplayer || pawn == null || compSidearmMemoryType == null)
+                return;
+
+            var comps = pawn.AllComps;
+            if (comps == null)
+                return;
+
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c != null && compSidearmMemoryType.IsInstanceOfType(c))
+                {
+                    __result = c;
+                    if (UnityData.IsInMainThread && sidearmMemoryCacheField?.GetValue(null) is IDictionary dict)
+                        dict[pawn.thingIDNumber] = c;
+                    return;
+                }
             }
         }
 

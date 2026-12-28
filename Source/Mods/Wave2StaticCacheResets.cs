@@ -93,7 +93,8 @@ namespace Multiplayer.Compat
             }
             if (Wave2ResetUtil.RegisterFieldReset<object>("ManipulatorBeam", "ManipulatorBeam.BeamClaimUtility", "cachedMap", null)) n++;
             if (Wave2ResetUtil.RegisterFieldReset<object>("ManipulatorBeam", "ManipulatorBeam.BeamClaimUtility", "cachedStore", null)) n++;
-            Log.Message($"{Wave2ResetUtil.Tag}ManipulatorBeam: registered {n}/4 static claim/cache resets.");
+            if (Wave2ResetUtil.RegisterFieldReset("ManipulatorBeam", "BeamConstructor.BeamWakeManager", "lastWakeTick", int.MinValue)) n++;
+            Log.Message($"{Wave2ResetUtil.Tag}ManipulatorBeam: registered {n}/5 static claim/cache resets.");
         }
     }
 

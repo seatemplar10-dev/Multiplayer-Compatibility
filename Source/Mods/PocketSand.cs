@@ -19,8 +19,8 @@ namespace Multiplayer.Compat
         {
             Type type = AccessTools.TypeByName("PocketSand.PawnExtensions");
 
-            MP.RegisterSyncMethod(type, "EquipFromInventory");
-            MP.RegisterSyncMethod(type, "DropFromInventory");
+            MP.RegisterSyncMethod(type, "EquipFromInventory").SetContext(SyncContext.QueueOrder_Down);
+            MP.RegisterSyncMethod(type, "DropFromInventory").SetContext(SyncContext.QueueOrder_Down);
         }
     }
 }

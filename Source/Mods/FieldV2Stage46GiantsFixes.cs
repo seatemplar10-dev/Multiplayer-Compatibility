@@ -2952,6 +2952,10 @@ namespace Multiplayer.Compat
                 if (mAddBillPost != null && Track2SMF.Patch(mAddBillPost, me, prefix: nameof(PreAddBillPostfixIssuerOnly), label: "MIM VehicleDeliverySpotPatches.AddBillPostfix"))
                     patched++;
 
+                var mGateDraft = AccessTools.DeclaredMethod("MIM40kFactions.VehiclePawn.VehicleControlPatches:GateDraft");
+                if (mGateDraft != null && Track2SMF.Patch(mGateDraft, me, prefix: nameof(PreSkipUnsyncedUiGateDraft), prefixPriority: Priority.First, label: "MIM VehicleControlPatches.GateDraft"))
+                    patched++;
+
                 if (tCompVehicleEnergy != null)
                 {
                     pEnergyCapacity = AccessTools.Property(tCompVehicleEnergy, "Capacity");
@@ -3476,6 +3480,16 @@ namespace Multiplayer.Compat
             SyncVehicleUnboard(holder.parent, occupant.thingIDNumber);
             __result = AcceptanceReport.WasAccepted;
             return false;
+        }
+
+        private static bool PreSkipUnsyncedUiGateDraft(ref bool __result)
+        {
+            if (MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand)
+            {
+                __result = true;
+                return false;
+            }
+            return true;
         }
 
         private static void SyncVehicleUnboard(ThingWithComps vehicle, int occupantId)

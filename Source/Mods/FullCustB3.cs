@@ -11,14 +11,16 @@ namespace Multiplayer.Compat
         const string Tag = "[MPCompat - FULL1127 B3] ";
 
         /// <summary>RegisterSyncMethod on type.method by name (private allowed). Logs one line, never throws.</summary>
-        public static bool Reg(string modName, string typeName, string method, string what, Type[] args = null)
+        public static bool Reg(string modName, string typeName, string method, string what, Type[] args = null, bool cancelIfAnyArgNull = false, SyncContext context = SyncContext.None)
         {
             try
             {
                 var type = AccessTools.TypeByName(typeName);
                 var mi = type == null ? null : (args == null ? AccessTools.Method(type, method) : AccessTools.Method(type, method, args));
                 if (mi == null) { Log.Error(Tag + modName + ": " + typeName + "." + method + " not found"); return false; }
-                MP.RegisterSyncMethod(mi);
+                var sm = MP.RegisterSyncMethod(mi);
+                if (cancelIfAnyArgNull) sm.CancelIfAnyArgNull();
+                if (context != SyncContext.None) sm.SetContext(context);
                 Log.Message(Tag + modName + ": " + what + " registered");
                 return true;
             }
@@ -40,6 +42,8 @@ namespace Multiplayer.Compat
         {
             FullCustB3.Reg("SquadKit", "SquadKit.SquadKitHealthUtility", "SetMedicalCare", "SetMedicalCare sync method");
             FullCustB3.Reg("SquadKit", "SquadKit.SquadKitHealthUtility", "SetSelfTend", "SetSelfTend sync method");
+            FullCustB3.Reg("SquadKit", "SquadKit.SquadKitGearUtility", "InterfaceDrop", "InterfaceDrop sync method",
+                new[] { typeof(Pawn), typeof(Thing), typeof(bool) }, cancelIfAnyArgNull: true, context: SyncContext.QueueOrder_Down);
         }
     }
 

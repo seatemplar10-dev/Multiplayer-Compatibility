@@ -25,6 +25,8 @@ namespace Multiplayer.Compat
         }
 
         private static ISyncField suspendedField;
+        private static ISyncField billPausedField;
+        private static ISyncField[] billProductionFields;
 
         internal static void PatchSuspend()
         {
@@ -36,10 +38,44 @@ namespace Multiplayer.Compat
                 return;
             }
             suspendedField = SharedSyncFields.Get(typeof(RimWorld.Bill), "suspended"); // shared: Nice Bill Tab watches it too (27 Nov)
+
+            // Reuse Multiplayer.Client.SyncFields' existing Bill_Production SyncFields (repeatMode, repeatCount,
+            // targetCount, pauseWhenSatisfied, unpauseWhenYouHave, paused) so we never collide with NiceBillTab's
+            // direct MP.RegisterSyncField calls on Bill_Production (Sync.RegisterSyncField throws on duplicate keys).
+            var mpSyncFieldsT = AccessTools.TypeByName("Multiplayer.Client.SyncFields");
+            if (mpSyncFieldsT != null)
+            {
+                billPausedField = AccessTools.Field(mpSyncFieldsT, "SyncBillPaused")?.GetValue(null) as ISyncField;
+                if (AccessTools.Field(mpSyncFieldsT, "SyncBillProduction")?.GetValue(null) is Array prodArr)
+                {
+                    var list = new System.Collections.Generic.List<ISyncField>(prodArr.Length);
+                    for (int i = 0; i < prodArr.Length; i++)
+                    {
+                        if (prodArr.GetValue(i) is ISyncField sf)
+                            list.Add(sf);
+                    }
+                    if (list.Count > 0)
+                        billProductionFields = list.ToArray();
+                }
+            }
+            if (billPausedField == null && AccessTools.Field(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.paused)) != null)
+                billPausedField = SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.paused));
+            if (billProductionFields == null)
+            {
+                billProductionFields = new[]
+                {
+                    SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.repeatMode)),
+                    SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.repeatCount)),
+                    SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.targetCount)),
+                    SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.pauseWhenSatisfied)),
+                    SharedSyncFields.Get(typeof(RimWorld.Bill_Production), nameof(RimWorld.Bill_Production.unpauseWhenYouHave)),
+                };
+            }
+
             MpCompat.harmony.Patch(method,
                 prefix: new HarmonyMethod(typeof(DubsMintMenu), nameof(PreDoInterface)),
                 finalizer: new HarmonyMethod(typeof(DubsMintMenu), nameof(PostDoInterface)));
-            Log.Message("[MPCompat - Dubs Mint Menus] row 469: bill suspend button synced");
+            Log.Message("[MPCompat - Dubs Mint Menus] row 469: bill suspend + Bill_Production config fields synced");
         }
 
         // 27 Nov (row 469b, Neon review): WatchEnd only when this prefix ran WatchBegin. DoInterface runs with bill == null too;
@@ -52,6 +88,15 @@ namespace Multiplayer.Compat
             MP.WatchBegin();
             __state = true;
             suspendedField.Watch(bill);
+            if (bill is RimWorld.Bill_Production)
+            {
+                billPausedField?.Watch(bill);
+                if (billProductionFields != null)
+                {
+                    for (int i = 0; i < billProductionFields.Length; i++)
+                        billProductionFields[i]?.Watch(bill);
+                }
+            }
         }
 
         internal static void PostDoInterface(bool __state)

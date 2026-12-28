@@ -196,5 +196,18 @@ public class ModularWeapons2
         }
     }
 
+    internal static bool GunsmithTrackingActive => compSetPart != null && !LabOff.Row(490);
+
+    internal static bool HasOpenUnresolvedGunsmith(ThingComp comp)
+    {
+        if (comp == null) return false;
+        foreach (var entry in gunsmithByJob.Values)
+        {
+            if (!entry.resolved && ReferenceEquals(entry.comp, comp))
+                return true;
+        }
+        return false;
+    }
+
     #endregion
 }

@@ -329,6 +329,18 @@ namespace Multiplayer.Compat
     {
         public static bool SkipOutsideSyncCommand() => !MP.IsInMultiplayer || MP.IsExecutingSyncCommand;
         public static bool SkipUnsyncedUiClick() => !(MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand);
+        public static bool SkipInMp() => !MP.IsInMultiplayer;
+        public static bool SkipDuringSyncCommand() => !(MP.IsInMultiplayer && MP.IsExecutingSyncCommand);
+
+        public static bool SkipUnsyncedUiClickAllowOriginal(ref bool __result)
+        {
+            if (MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand)
+            {
+                __result = true;
+                return false;
+            }
+            return true;
+        }
     }
 
     [MpCompatFor("font.mountpassengers")]
@@ -336,34 +348,207 @@ namespace Multiplayer.Compat
     {
         public MountPassengersDraftPostfixCompat(ModContentPack mod)
         {
-            var postfix = AccessTools.Method("MountPassengers.Patch_PawnDraftController_SetDrafted:Postfix");
-            if (postfix == null)
+            int patched = 0;
+
+            var draftPrefix = AccessTools.Method("MountPassengers.Patch_PawnDraftController_SetDrafted:Prefix");
+            if (draftPrefix != null)
             {
-                Log.Warning("[MPCompat] MountPassengers: Patch_PawnDraftController_SetDrafted.Postfix not found");
-                return;
+                MpCompat.harmony.Patch(draftPrefix,
+                    prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipUnsyncedUiClickAllowOriginal)) { priority = Priority.First });
+                patched++;
             }
 
-            MpCompat.harmony.Patch(postfix,
-                prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipUnsyncedUiClick)) { priority = Priority.First });
-            Log.Message("[MPCompat] MountPassengers: guarded SetDrafted.Postfix on unsynced UI clicks (simulation undrafts allowed)");
+            var draftPostfix = AccessTools.Method("MountPassengers.Patch_PawnDraftController_SetDrafted:Postfix");
+            if (draftPostfix != null)
+            {
+                MpCompat.harmony.Patch(draftPostfix,
+                    prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipUnsyncedUiClick)) { priority = Priority.First });
+                patched++;
+            }
+
+            var orderedJobPrefix = AccessTools.Method("MountPassengers.Patch_PawnJobTracker_TryTakeOrderedJob:Prefix");
+            if (orderedJobPrefix != null)
+            {
+                MpCompat.harmony.Patch(orderedJobPrefix,
+                    prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipUnsyncedUiClickAllowOriginal)) { priority = Priority.First });
+                patched++;
+            }
+
+            if (patched > 0)
+                Log.Message($"[MPCompat] MountPassengers: guarded {patched}/3 SetDrafted/TryTakeOrderedJob patches on unsynced UI clicks");
+            else
+                Log.Warning("[MPCompat] MountPassengers: no SetDrafted/TryTakeOrderedJob patch targets found");
         }
     }
 
     [MpCompatFor("HellRevenger.BatchInstall")]
     public class BatchInstallPostfixCompat
     {
+        private static AccessTools.FieldRef<List<Thing>> buildingsField;
+        private static AccessTools.FieldRef<int> selectedIndexField;
+        private static AccessTools.FieldRef<Thing> cachedTargetField;
+        private static AccessTools.FieldRef<bool> cyclingField;
+
         public BatchInstallPostfixCompat(ModContentPack mod)
         {
-            var postfix = AccessTools.Method("BatchInstall.PatchDesignator_Install2:DesignateSingleCellPostfix");
-            if (postfix == null)
+            var me = typeof(BatchInstallPostfixCompat);
+            int patched = 0;
+
+            var utilsType = AccessTools.TypeByName("BatchInstall.Utils");
+            if (utilsType != null)
             {
-                Log.Warning("[MPCompat] BatchInstall: PatchDesignator_Install2.DesignateSingleCellPostfix not found");
-                return;
+                var fBuildings = AccessTools.DeclaredField(utilsType, "buildings");
+                var fSelectedIdx = AccessTools.DeclaredField(utilsType, "selectedIndex");
+                var fCachedTarget = AccessTools.DeclaredField(utilsType, "cachedTarget");
+                var fCycling = AccessTools.DeclaredField(utilsType, "cycling");
+                if (fBuildings != null) buildingsField = AccessTools.StaticFieldRefAccess<List<Thing>>(fBuildings);
+                if (fSelectedIdx != null) selectedIndexField = AccessTools.StaticFieldRefAccess<int>(fSelectedIdx);
+                if (fCachedTarget != null) cachedTargetField = AccessTools.StaticFieldRefAccess<Thing>(fCachedTarget);
+                if (fCycling != null) cyclingField = AccessTools.StaticFieldRefAccess<bool>(fCycling);
             }
 
-            MpCompat.harmony.Patch(postfix,
-                prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipOutsideSyncCommand)) { priority = Priority.First });
-            Log.Message("[MPCompat] BatchInstall: guarded DesignateSingleCellPostfix outside sync replay");
+            var install2Type = AccessTools.TypeByName("BatchInstall.PatchDesignator_Install2");
+            if (install2Type != null)
+            {
+                var preDesignate = AccessTools.DeclaredMethod(install2Type, "DesignateSingleCell");
+                if (preDesignate != null)
+                {
+                    MpCompat.harmony.Patch(preDesignate,
+                        prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipInMp)) { priority = Priority.First });
+                    patched++;
+                }
+
+                var postDesignate = AccessTools.DeclaredMethod(install2Type, "DesignateSingleCellPostfix");
+                if (postDesignate != null)
+                {
+                    MpCompat.harmony.Patch(postDesignate,
+                        prefix: new HarmonyMethod(me, nameof(PreDesignateSingleCellPostfix)) { priority = Priority.First });
+                    patched++;
+                }
+            }
+
+            var playSettingsExpose = AccessTools.Method("BatchInstall.PatchPlaySettings:onExposeData");
+            if (playSettingsExpose != null)
+            {
+                MpCompat.harmony.Patch(playSettingsExpose,
+                    prefix: new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipInMp)) { priority = Priority.First });
+                patched++;
+            }
+
+            var patchSelectorType = AccessTools.TypeByName("BatchInstall.PatchSelector");
+            if (patchSelectorType != null)
+            {
+                var skipSync = new HarmonyMethod(typeof(AuditSyncOnlyPostfixGuard), nameof(AuditSyncOnlyPostfixGuard.SkipDuringSyncCommand)) { priority = Priority.First };
+                foreach (var name in new[] { "Select", "Deselect", "ClearSelection" })
+                {
+                    var m = AccessTools.DeclaredMethod(patchSelectorType, name);
+                    if (m != null)
+                    {
+                        MpCompat.harmony.Patch(m, prefix: skipSync);
+                        patched++;
+                    }
+                }
+            }
+
+            Track2SMF.RegisterReset(ResetStatics);
+            MpLifecycleBridge.SubscribeBeforeClearAll(ResetStatics);
+
+            Log.Message($"[MPCompat] BatchInstall: patched {patched} targets (MP replay safety, issuer-only advance without SelectedUpdate, PlaySettings/Selector guards, static reset)");
+        }
+
+        private static bool PreDesignateSingleCellPostfix(Designator_Install __0, ref Rot4 __1)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            if (!MP.IsExecutingSyncCommandIssuedBySelf || buildingsField == null || selectedIndexField == null || cachedTargetField == null)
+                return false;
+
+            var buildings = buildingsField();
+            if (buildings == null || buildings.Count < 2)
+                return false;
+
+            // Only advance if the just-installed thing still matches cachedTarget (prevents fast double-clicks within RTT from skipping an item).
+            var currentCached = cachedTargetField();
+            if (currentCached != null && __0 != null)
+            {
+                var installed = __0.MiniToInstallOrBuildingToReinstall;
+                if (installed != null && !ReferenceEquals(installed, currentCached))
+                    return false;
+            }
+
+            int count = buildings.Count;
+            int startIdx = selectedIndexField();
+            if (startIdx < 0 || startIdx >= count)
+                startIdx = 0;
+
+            bool cycling = cyclingField != null && cyclingField();
+            int nextIdx = -1;
+            Thing next = null;
+            for (int step = 1; step <= count; step++)
+            {
+                int candidateIdx = startIdx + step;
+                if (candidateIdx >= count)
+                {
+                    if (!cycling)
+                        break;
+                    candidateIdx %= count;
+                }
+                var candidate = buildings[candidateIdx];
+                if (candidate != null && !candidate.Destroyed)
+                {
+                    nextIdx = candidateIdx;
+                    next = candidate;
+                    break;
+                }
+            }
+
+            if (next == null)
+            {
+                selectedIndexField() = 0;
+                Thing firstValid = null;
+                for (int i = 0; i < count; i++)
+                {
+                    var b = buildings[i];
+                    if (b != null && !b.Destroyed)
+                    {
+                        firstValid = b;
+                        break;
+                    }
+                }
+                cachedTargetField() = firstValid;
+                return false;
+            }
+
+            selectedIndexField() = nextIdx;
+            cachedTargetField() = next;
+
+            var nextDes = InstallationDesignatorDatabase.DesignatorFor(next.def);
+            if (nextDes != null)
+            {
+                Find.DesignatorManager?.Select(nextDes);
+                var inner = next.GetInnerIfMinified();
+                if (inner?.def != null && inner.def.rotatable)
+                    nextDes.placingRot = __1;
+                else
+                    nextDes.placingRot = Rot4.North;
+            }
+
+            return false;
+        }
+
+        private static void ResetStatics()
+        {
+            try
+            {
+                buildingsField?.Invoke()?.Clear();
+                if (cachedTargetField != null) cachedTargetField() = null;
+                if (selectedIndexField != null) selectedIndexField() = 0;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat] BatchInstall ResetStatics warning: " + ex.Message);
+            }
         }
     }
 }

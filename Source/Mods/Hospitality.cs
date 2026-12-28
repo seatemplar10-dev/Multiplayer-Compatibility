@@ -76,6 +76,25 @@ namespace Multiplayer.Compat
         private static FieldInfo compGuestSentAwayField;
         private static FieldInfo compGuestFailedCharmsField;
 
+        private static readonly Func<bool> IsForeignThread = ResolveForeignThreadGetter();
+
+        private static Func<bool> ResolveForeignThreadGetter()
+        {
+            try
+            {
+                var ftType = AccessTools.TypeByName("Multiplayer.Client.Util.ForeignThread");
+                var prop = ftType == null ? null : AccessTools.Property(ftType, "Now");
+                var getter = prop?.GetGetMethod(true);
+                if (getter != null && getter.IsStatic && getter.ReturnType == typeof(bool) && getter.GetParameters().Length == 0)
+                    return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - Hospitality] ForeignThread.Now resolve failed, falling back to !UnityData.IsInMainThread: " + ex.Message);
+            }
+            return () => !UnityData.IsInMainThread;
+        }
+
         public Hospitality(ModContentPack mod)
         {
             // TODO: Check Hospitality.Patches.MinifiedThing_Patch.DrawAt:Prefix, specifically the HospitalityModBase.RegisterTickAction call
@@ -430,7 +449,7 @@ namespace Multiplayer.Compat
             __state = default;
             if (!MP.IsInMultiplayer || __instance == null)
                 return true;
-            if (!UnityData.IsInMainThread)
+            if (IsForeignThread())
                 return false;
             if (!MP.InInterface)
             {
@@ -465,7 +484,7 @@ namespace Multiplayer.Compat
             __state = default;
             if (!MP.IsInMultiplayer || __instance == null)
                 return true;
-            if (!UnityData.IsInMainThread)
+            if (IsForeignThread())
                 return false;
             if (!MP.InInterface)
             {
@@ -495,7 +514,7 @@ namespace Multiplayer.Compat
 
         private static void PreFriendsRequired(Map map)
         {
-            if (!MP.IsInMultiplayer || !UnityData.IsInMainThread || map == null || hospMapCompType == null || hospRelationsCachePropGetter == null || relCacheTryUpdateMethod == null)
+            if (!MP.IsInMultiplayer || IsForeignThread() || map == null || hospMapCompType == null || hospRelationsCachePropGetter == null || relCacheTryUpdateMethod == null)
                 return;
             var comp = map.GetComponent(hospMapCompType);
             var rc = comp == null ? null : hospRelationsCachePropGetter(comp);

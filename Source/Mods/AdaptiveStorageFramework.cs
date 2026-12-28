@@ -19,7 +19,22 @@ namespace Multiplayer.Compat
         public AdaptiveStorageFramework(ModContentPack mod)
         {
             // AS's ThingExtensions cctor reads DefDatabase<ThingDef>
-            LongEventHandler.ExecuteWhenFinished(() => MpCompatPatchLoader.LoadPatch(this));
+            LongEventHandler.ExecuteWhenFinished(() =>
+            {
+                MpCompatPatchLoader.LoadPatch(this);
+
+                var thingClassType = AccessTools.TypeByName("AdaptiveStorage.ThingClass");
+                var setSlotLimit = thingClassType == null ? null : AccessTools.PropertySetter(thingClassType, "CurrentSlotLimit");
+                if (setSlotLimit != null)
+                {
+                    MP.RegisterSyncMethod(setSlotLimit).CancelIfAnyArgNull();
+                    Log.Message("[MPCompat - Adaptive Storage Framework] Synced AdaptiveStorage.ThingClass.set_CurrentSlotLimit.");
+                }
+                else
+                {
+                    Log.Warning("[MPCompat - Adaptive Storage Framework] AdaptiveStorage.ThingClass.set_CurrentSlotLimit not found.");
+                }
+            });
         }
 
         // Mirrors bbradson/Adaptive-Storage-Framework#30
