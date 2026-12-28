@@ -34,12 +34,16 @@ namespace Multiplayer.Compat
         {
             public int[] ids;
             public int psiNextTrackerId = int.MinValue;
+            public bool setLocalIds;
+            public bool prevLocalIds;
+            public bool pushedRand;
         }
 
         private static FieldInfo[] idFields;
-        private static int depth;
+        private static FieldInfo useLocalIdsOverrideField;
+        [ThreadStatic] private static int depth;
         private static bool logged, otherModsLogged, otherModsResolved;
-        private static readonly List<Pawn> ghosts = new();
+        [ThreadStatic] private static List<Pawn> ghosts;
 
         // PsiTech
         private static Type psiManagerType;
@@ -59,6 +63,8 @@ namespace Multiplayer.Compat
             idFields = AccessTools.GetDeclaredFields(typeof(UniqueIDsManager))
                 .Where(f => !f.IsStatic && f.FieldType == typeof(int))
                 .ToArray();
+            var mpUniqueIdsType = AccessTools.TypeByName("Multiplayer.Client.Patches.UniqueIdsPatch");
+            useLocalIdsOverrideField = mpUniqueIdsType == null ? null : AccessTools.Field(mpUniqueIdsType, "useLocalIdsOverride");
 
             var getMechStats = AccessTools.DeclaredMethod("NiceBillTab.StatMechanoidWorker:GetMechStats")
                 ?? throw new MissingMethodException("NiceBillTab.StatMechanoidWorker", "GetMechStats");
@@ -413,87 +419,109 @@ namespace Multiplayer.Compat
         private static void CollectGhost(Pawn __result)
         {
             if (depth > 0 && __result != null)
-                ghosts.Add(__result);
+                (ghosts ??= new List<Pawn>()).Add(__result);
         }
 
         private static void SaveIds(out State __state)
         {
             __state = null;
             if (depth++ > 0) return;
-            ghosts.Clear();
+            (ghosts ??= new List<Pawn>()).Clear();
             var ids = Current.Game?.uniqueIDsManager;
             if (ids == null) return;
             // F.80 row 143: the fork's GetMechStats restores the unique-id counters and the random state itself, so with it only the
             // row 159 part (ghost pawns out of PsiTech / Big and Small, nextTrackerId) stays here. LabOff row 143 on the stock dll = control arm
             var idsToo = !forkLoaded && !LabOff.Row(143);
-            __state = new State { ids = idsToo ? idFields.Select(f => (int)f.GetValue(ids)).ToArray() : null };
+            var state = new State { ids = idsToo ? idFields.Select(f => (int)f.GetValue(ids)).ToArray() : null };
+            // Live Gauntlet Run 2 fix (28 Dec 2026): during Game.LoadGame() on a joining client, GetMechStats creates throwaway
+            // stat pawns whose equipped gear got positive synced IDs and registered into Multiplayer.game.thingsById &
+            // ScribeUtil.sharedCrossRefs via ThingOwnerAdd.Postfix, leaving phantom collisions after counter rollback.
+            // Routing GetMechStats allocations to local negative IDs in MP keeps ThingsById/sharedCrossRefs 100% clean (stock + fork).
+            if (MP.IsInMultiplayer && !LabOff.Row(143) && useLocalIdsOverrideField != null)
+            {
+                state.prevLocalIds = (bool)useLocalIdsOverrideField.GetValue(null);
+                useLocalIdsOverrideField.SetValue(null, true);
+                state.setLocalIds = true;
+            }
+            __state = state;
             ResolveOtherMods();
             var psiManager = PsiManager();
             if (psiManager != null)
                 __state.psiNextTrackerId = (int)psiNextTrackerIdField.GetValue(psiManager);
             if (idsToo)
+            {
                 Rand.PushState();
+                __state.pushedRand = true;
+            }
         }
 
         private static void RestoreIds(State __state)
         {
             depth--;
             if (__state == null) return;
-            if (__state.ids != null)
-                Rand.PopState();
-            var ids = Current.Game?.uniqueIDsManager;
-            if (ids == null) return;
-            int thingIdsTaken = 0;
-            for (int i = 0; __state.ids != null && i < idFields.Length; i++)
-            {
-                if (idFields[i].Name == "nextThingID")
-                    thingIdsTaken = (int)idFields[i].GetValue(ids) - __state.ids[i];
-                idFields[i].SetValue(ids, __state.ids[i]);
-            }
-
-            if (!logged && thingIdsTaken > 0)
-            {
-                logged = true;
-                Log.Message($"MPCompat - Nice Bill Tab: a mech stat pawn took {thingIdsTaken} thing id(s); every unique-id counter and the random state were put back (FIXES row 143)");
-            }
-
-            if (ghosts.Count == 0) return;
             try
             {
-                var ghostSet = new HashSet<Pawn>(ghosts, ReferenceEqualityComparer<Pawn>.Instance);
-                int psiTrackers = 0, psiIds = 0, bsEntries = 0;
-                var psiManager = PsiManager();
-                if (psiManager != null)
+                if (__state.pushedRand && (UnityData.IsInMainThread || MP.IsInMultiplayer))
+                    Rand.PopState();
+                var ids = Current.Game?.uniqueIDsManager;
+                if (ids == null) return;
+                int thingIdsTaken = 0;
+                for (int i = 0; __state.ids != null && i < idFields.Length; i++)
                 {
-                    if (psiTrackersField.GetValue(psiManager) is IDictionary trackers)
-                        psiTrackers = RemoveKeys(trackers, ghostSet);
-                    if (__state.psiNextTrackerId != int.MinValue)
+                    if (idFields[i].Name == "nextThingID")
+                        thingIdsTaken = (int)idFields[i].GetValue(ids) - __state.ids[i];
+                    idFields[i].SetValue(ids, __state.ids[i]);
+                }
+
+                if (!logged && thingIdsTaken > 0)
+                {
+                    logged = true;
+                    Log.Message($"MPCompat - Nice Bill Tab: a mech stat pawn took {thingIdsTaken} thing id(s); every unique-id counter and the random state were put back (FIXES row 143)");
+                }
+
+                if (ghosts == null || ghosts.Count == 0) return;
+                try
+                {
+                    var ghostSet = new HashSet<Pawn>(ghosts, ReferenceEqualityComparer<Pawn>.Instance);
+                    int psiTrackers = 0, psiIds = 0, bsEntries = 0;
+                    var psiManager = PsiManager();
+                    if (psiManager != null)
                     {
-                        psiIds = (int)psiNextTrackerIdField.GetValue(psiManager) - __state.psiNextTrackerId;
-                        psiNextTrackerIdField.SetValue(psiManager, __state.psiNextTrackerId);
+                        if (psiTrackersField.GetValue(psiManager) is IDictionary trackers)
+                            psiTrackers = RemoveKeys(trackers, ghostSet);
+                        if (__state.psiNextTrackerId != int.MinValue)
+                        {
+                            psiIds = (int)psiNextTrackerIdField.GetValue(psiManager) - __state.psiNextTrackerId;
+                            psiNextTrackerIdField.SetValue(psiManager, __state.psiNextTrackerId);
+                        }
+                    }
+
+                    if (bsCachePawnField != null)
+                        bsEntries = RemoveBigAndSmall(ghostSet);
+
+                    if (!otherModsLogged && (psiTrackers > 0 || psiIds != 0 || bsEntries > 0))
+                    {
+                        otherModsLogged = true;
+                        Log.Message($"MPCompat - Nice Bill Tab: {ghosts.Count} mech stat pawn(s) removed from other mods: PsiTech {psiTrackers} tracker(s), nextTrackerId put back by {psiIds}; Big and Small {bsEntries} cache / queue entr(ies) (FIXES row 159)");
                     }
                 }
-
-                if (bsCachePawnField != null)
-                    bsEntries = RemoveBigAndSmall(ghostSet);
-
-                if (!otherModsLogged && (psiTrackers > 0 || psiIds != 0 || bsEntries > 0))
+                catch (Exception e)
                 {
-                    otherModsLogged = true;
-                    Log.Message($"MPCompat - Nice Bill Tab: {ghosts.Count} mech stat pawn(s) removed from other mods: PsiTech {psiTrackers} tracker(s), nextTrackerId put back by {psiIds}; Big and Small {bsEntries} cache / queue entr(ies) (FIXES row 159)");
+                    if (!otherModsLogged)
+                    {
+                        otherModsLogged = true;
+                        Log.Error($"MPCompat - Nice Bill Tab: removing the mech stat pawns from other mods failed (FIXES row 159): {e}");
+                    }
                 }
-            }
-            catch (Exception e)
-            {
-                if (!otherModsLogged)
+                finally
                 {
-                    otherModsLogged = true;
-                    Log.Error($"MPCompat - Nice Bill Tab: removing the mech stat pawns from other mods failed (FIXES row 159): {e}");
+                    ghosts.Clear();
                 }
             }
             finally
             {
-                ghosts.Clear();
+                if (__state.setLocalIds && useLocalIdsOverrideField != null)
+                    useLocalIdsOverrideField.SetValue(null, __state.prevLocalIds);
             }
         }
 

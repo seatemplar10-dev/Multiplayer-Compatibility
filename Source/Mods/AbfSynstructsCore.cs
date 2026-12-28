@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using HarmonyLib;
+using Multiplayer.API;
 using RimWorld;
 using Verse;
 
@@ -44,7 +45,15 @@ namespace Multiplayer.Compat
         // Fixed seed for the blank pawn's generation (see (2) in the remarks)
         private const int BlankSeed = 0x5A1B14C7;
 
+        private struct BlankState
+        {
+            public bool active;
+            public bool setLocalIds;
+            public bool prevLocalIds;
+        }
+
         private static FieldInfo[] idFields;
+        private static FieldInfo useLocalIdsOverrideField;
         private static FieldInfo blankPawnField;
         private static FieldInfo adaptDaysField;
         private static FieldInfo coherenceSpotsField;
@@ -60,6 +69,8 @@ namespace Multiplayer.Compat
             idFields = AccessTools.GetDeclaredFields(typeof(UniqueIDsManager))
                 .Where(f => !f.IsStatic && f.FieldType == typeof(int))
                 .ToArray();
+            var mpUniqueIdsType = AccessTools.TypeByName("Multiplayer.Client.Patches.UniqueIdsPatch");
+            useLocalIdsOverrideField = mpUniqueIdsType == null ? null : AccessTools.Field(mpUniqueIdsType, "useLocalIdsOverride");
 
             blankPawnField = AccessTools.DeclaredField("ArtificialBeings.SC_Utils:blankPawn")
                 ?? throw new MissingFieldException("ArtificialBeings.SC_Utils", "blankPawn");
@@ -88,9 +99,9 @@ namespace Multiplayer.Compat
             if (!LabOff.Row(245)) (coherenceSpotsField.GetValue(null) as System.Collections.IDictionary)?.Clear();
         }
 
-        private static void BeginBlank(out bool __state)
+        private static void BeginBlank(out BlankState __state)
         {
-            __state = false;
+            __state = default;
             // Cached (nothing is built) or nested (cannot happen, GetBlank does not call itself): leave the call alone
             if (building || blankPawnField.GetValue(null) != null)
                 return;
@@ -103,50 +114,68 @@ namespace Multiplayer.Compat
             hasSavedAdaptDays = adaptation != null;
             savedAdaptDays = hasSavedAdaptDays ? (float)adaptDaysField.GetValue(adaptation) : 0f;
 
+            // Route throwaway blank-pawn allocations to local negative IDs in MP so ThingOwnerAdd.Postfix
+            // never registers phantom gear entries into Multiplayer.game.thingsById / sharedCrossRefs.
+            if (MP.IsInMultiplayer && useLocalIdsOverrideField != null)
+            {
+                __state.prevLocalIds = (bool)useLocalIdsOverrideField.GetValue(null);
+                useLocalIdsOverrideField.SetValue(null, true);
+                __state.setLocalIds = true;
+            }
+
             Rand.PushState(BlankSeed);
             building = true;
-            __state = true;
+            __state.active = true;
         }
 
-        // Finalizer, so the counters, adaptDays and the Rand state come back even when the build throws
-        private static void EndBlank(bool __state)
+        // Finalizer, so the counters, adaptDays, local-ID override and the Rand state come back even when the build throws
+        private static void EndBlank(BlankState __state)
         {
-            if (!__state)
-                return;
-
-            building = false;
-            Rand.PopState();
-
-            var game = Current.Game;
-            var ids = game?.uniqueIDsManager;
-            List<string> moved = null;
-            if (ids != null && savedIds != null)
+            try
             {
-                for (int i = 0; i < idFields.Length; i++)
+                if (!__state.active)
+                    return;
+
+                building = false;
+                if (UnityData.IsInMainThread || MP.IsInMultiplayer)
+                    Rand.PopState();
+
+                var game = Current.Game;
+                var ids = game?.uniqueIDsManager;
+                List<string> moved = null;
+                if (ids != null && savedIds != null)
                 {
-                    int now = (int)idFields[i].GetValue(ids);
-                    if (!logged && now != savedIds[i])
-                        (moved ??= new List<string>()).Add($"{idFields[i].Name} +{now - savedIds[i]}");
-                    idFields[i].SetValue(ids, savedIds[i]);
+                    for (int i = 0; i < idFields.Length; i++)
+                    {
+                        int now = (int)idFields[i].GetValue(ids);
+                        if (!logged && now != savedIds[i])
+                            (moved ??= new List<string>()).Add($"{idFields[i].Name} +{now - savedIds[i]}");
+                        idFields[i].SetValue(ids, savedIds[i]);
+                    }
+                }
+
+                var adaptation = game?.storyWatcher?.watcherPopAdaptation;
+                bool adaptationChanged = false;
+                if (hasSavedAdaptDays && adaptation != null)
+                {
+                    adaptationChanged = !logged && (float)adaptDaysField.GetValue(adaptation) != savedAdaptDays;
+                    adaptDaysField.SetValue(adaptation, savedAdaptDays);
+                }
+
+                savedIds = null;
+
+                if (!logged)
+                {
+                    logged = true;
+                    Log.Message("MPCompat - ABF Synstructs Core: the blank pawn was built on a fixed Rand seed; unique-id counters moved ["
+                        + (moved == null ? "none" : string.Join(", ", moved)) + "] and adaptDays " + (adaptationChanged ? "was reset" : "was unchanged")
+                        + " by the build and were put back, the Rand state was restored (FIXES row 145)");
                 }
             }
-
-            var adaptation = game?.storyWatcher?.watcherPopAdaptation;
-            bool adaptationChanged = false;
-            if (hasSavedAdaptDays && adaptation != null)
+            finally
             {
-                adaptationChanged = !logged && (float)adaptDaysField.GetValue(adaptation) != savedAdaptDays;
-                adaptDaysField.SetValue(adaptation, savedAdaptDays);
-            }
-
-            savedIds = null;
-
-            if (!logged)
-            {
-                logged = true;
-                Log.Message("MPCompat - ABF Synstructs Core: the blank pawn was built on a fixed Rand seed; unique-id counters moved ["
-                    + (moved == null ? "none" : string.Join(", ", moved)) + "] and adaptDays " + (adaptationChanged ? "was reset" : "was unchanged")
-                    + " by the build and were put back, the Rand state was restored (FIXES row 145)");
+                if (__state.setLocalIds && useLocalIdsOverrideField != null)
+                    useLocalIdsOverrideField.SetValue(null, __state.prevLocalIds);
             }
         }
     }

@@ -1800,7 +1800,7 @@ namespace Multiplayer.Compat
 
         private static Exception FinCtorPopRand(Exception __exception, bool __state)
         {
-            if (__state)
+            if (__state && (UnityData.IsInMainThread || MP.IsInMultiplayer))
                 Rand.PopState();
             return __exception;
         }
@@ -1816,6 +1816,119 @@ namespace Multiplayer.Compat
                 Scribe_Values.Look(ref val, "mp_vsRaidDaysCount", -1);
                 if (Scribe.mode == LoadSaveMode.LoadingVars && val >= 0)
                     fRaidDaysCount.SetValue(__instance, val);
+            }
+        }
+    }
+
+    // ---- 17. OskarPotocki.VanillaFactionsExpanded.Core — CompBuildingCalls ambient sound RNG isolation ----
+    // Preemptive unsaved-state audit (28 Dec 2026): CompBuildingCalls.Initialize & CompTick roll nextTick and
+    // ambient soundDefs via Verse.Rand without saving tickCounter/nextTick in PostExposeData(). Sound-only:
+    // isolate both methods so they can never shift the shared map/load Rand stream.
+    [MpCompatFor("OskarPotocki.VanillaFactionsExpanded.Core")]
+    internal class FieldV2VefBuildingCalls
+    {
+        private const string Tag = "[MPCompat - VEF CompBuildingCalls] ";
+
+        public FieldV2VefBuildingCalls(ModContentPack mod)
+        {
+            try
+            {
+                var tCalls = AccessTools.TypeByName("VEF.Buildings.CompBuildingCalls");
+                if (tCalls == null)
+                    return;
+
+                int patched = 0;
+                var mInit = AccessTools.DeclaredMethod(tCalls, "Initialize", new[] { typeof(CompProperties) });
+                var mTick = AccessTools.DeclaredMethod(tCalls, "CompTick", Type.EmptyTypes);
+                if (mInit != null && Track2SMF.PatchPushPopRandMp(mInit, "VEF CompBuildingCalls.Initialize"))
+                    patched++;
+                if (mTick != null && Track2SMF.PatchPushPopRandMp(mTick, "VEF CompBuildingCalls.CompTick"))
+                    patched++;
+
+                Log.Message($"{Tag}isolated Rand on {patched}/2 methods (Initialize + CompTick).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "init failed: " + ex);
+            }
+        }
+    }
+
+    // ---- 18. OskarPotocki.VFE.Insectoid2 — CompInsectCalls ambient sound RNG isolation ----
+    // Same unsaved nextTick/soundDefs pattern as VEF CompBuildingCalls.
+    [MpCompatFor("OskarPotocki.VFE.Insectoid2")]
+    internal class FieldV2InsectCalls
+    {
+        private const string Tag = "[MPCompat - VFEI2 CompInsectCalls] ";
+
+        public FieldV2InsectCalls(ModContentPack mod)
+        {
+            try
+            {
+                var tCalls = AccessTools.TypeByName("VFEInsectoids.CompInsectCalls");
+                if (tCalls == null)
+                    return;
+
+                int patched = 0;
+                var mInit = AccessTools.DeclaredMethod(tCalls, "Initialize", new[] { typeof(CompProperties) });
+                var mTick = AccessTools.DeclaredMethod(tCalls, "CompTick", Type.EmptyTypes);
+                if (mInit != null && Track2SMF.PatchPushPopRandMp(mInit, "VFEI2 CompInsectCalls.Initialize"))
+                    patched++;
+                if (mTick != null && Track2SMF.PatchPushPopRandMp(mTick, "VFEI2 CompInsectCalls.CompTick"))
+                    patched++;
+
+                Log.Message($"{Tag}isolated Rand on {patched}/2 methods (Initialize + CompTick).");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "init failed: " + ex);
+            }
+        }
+    }
+
+    // ---- 19. sarg.alphagenes — HediffComp_Teratogenesis unsaved tickInterval ----
+    // Preemptive unsaved-state audit (28 Dec 2026): CompExposeData scribes tickCounter but omits tickInterval,
+    // resetting tickInterval to 0 on every join/reload and granting a free Carcinoma on the very next tick.
+    [MpCompatFor("sarg.alphagenes")]
+    internal class FieldV2AlphaGenesTeratogenesis
+    {
+        private const string Tag = "[MPCompat - AlphaGenes Teratogenesis] ";
+        private static FieldInfo fTickInterval;
+
+        public FieldV2AlphaGenesTeratogenesis(ModContentPack mod)
+        {
+            try
+            {
+                var tTerato = AccessTools.TypeByName("AlphaGenes.HediffComp_Teratogenesis");
+                if (tTerato == null)
+                    return;
+
+                fTickInterval = AccessTools.DeclaredField(tTerato, "tickInterval");
+                var mExpose = AccessTools.DeclaredMethod(tTerato, "CompExposeData", Type.EmptyTypes);
+                if (fTickInterval != null && mExpose != null && Track2SMF.Patch(mExpose, typeof(FieldV2AlphaGenesTeratogenesis),
+                    postfix: nameof(PostCompExposeData),
+                    label: "AlphaGenes HediffComp_Teratogenesis.CompExposeData"))
+                {
+                    Log.Message(Tag + "scribed tickInterval in CompExposeData.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag + "init failed: " + ex);
+            }
+        }
+
+        private static void PostCompExposeData(object __instance)
+        {
+            if (!MP.IsInMultiplayer || __instance == null || fTickInterval == null)
+                return;
+
+            if (Scribe.mode == LoadSaveMode.Saving || Scribe.mode == LoadSaveMode.LoadingVars)
+            {
+                int val = (int)fTickInterval.GetValue(__instance);
+                Scribe_Values.Look(ref val, "mp_teratoTickInterval", -1);
+                if (Scribe.mode == LoadSaveMode.LoadingVars && val >= 0)
+                    fTickInterval.SetValue(__instance, val);
             }
         }
     }

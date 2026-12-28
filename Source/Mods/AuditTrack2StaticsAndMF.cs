@@ -74,7 +74,9 @@ namespace Multiplayer.Compat
 
         private static void PushRandPre(out bool __state)
         {
-            if (!MP.IsInMultiplayer || !UnityData.IsInMainThread)
+            // Keep Host (main thread) and joining Client (LongEvent worker thread via OffThreadRand)
+            // symmetric during Game.LoadGame() so both isolate Rand identically.
+            if (!MP.IsInMultiplayer)
             {
                 __state = false;
                 return;
@@ -85,7 +87,7 @@ namespace Multiplayer.Compat
 
         private static void PopRandFin(bool __state)
         {
-            if (__state)
+            if (__state && (UnityData.IsInMainThread || MP.IsInMultiplayer))
                 Rand.PopState();
         }
 
