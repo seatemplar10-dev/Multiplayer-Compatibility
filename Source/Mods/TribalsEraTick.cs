@@ -38,7 +38,7 @@ namespace Multiplayer.Compat
         static bool inLoop;
         static bool loopStarted;     // set by RunPerFaction once the faction list is known: an error before it runs the stock body, never skips it
         static bool errorLogged;
-        static MethodInfo researchAll, tryRegister;
+        static MethodInfo researchAll, tryRegister, tryGrantCultureChain;
         static FieldInfo cultureField, fFireUpdate, instanceField;
         static Type compType;
         static FieldInfo classicField;
@@ -49,6 +49,7 @@ namespace Multiplayer.Compat
             fFireUpdate = AccessTools.DeclaredField(comp, "lastLargeFireUpdate");
             instanceField = AccessTools.DeclaredField(comp, "Instance");
             researchAll = AccessTools.DeclaredMethod(comp, "ResearchAllAnimalProjects");
+            tryGrantCultureChain = AccessTools.Method("ProgressionCore.AnimalResearchGrant:TryGrantCultureChain");
             tryRegister = AccessTools.DeclaredMethod(comp, "TryRegisterAdvancementObligation");
             cultureField = AccessTools.Field("VFETribals.VFET_DefOf:VFET_Culture");
             var tick = AccessTools.DeclaredMethod(comp, "GameComponentTick");
@@ -65,7 +66,7 @@ namespace Multiplayer.Compat
             if (!LabOff.Row(526) && fin != null)
             {
                 harmony.Patch(fin, prefix: new HarmonyMethod(typeof(TribalsEraTick), nameof(FinalizePrefix)));
-                Log.Message(logPrefix + "row 526: FinalizeInit runs once per player faction in multifaction (animal research, obligations, classicMode if no faction has Culture)");
+                Log.Message(logPrefix + "row 526: FinalizeInit runs once per player faction in multifaction (animal research via " + (tryGrantCultureChain != null ? "ProgressionCore.AnimalResearchGrant" : "ResearchAllAnimalProjects") + ", obligations, classicMode sync)");
             }
 
             if (!LabOff.Row(527))
@@ -198,6 +199,29 @@ namespace Multiplayer.Compat
             catch (Exception e) { LogOnce("row 525: looped tick failed (logged once): " + e); return !loopStarted; }   // failed before the loop (single player, MP check): run stock
         }
 
+        static bool GrantAnimalProjects()
+        {
+            // Progression Core's prefix on GameComponent_Tribals.ResearchAllAnimalProjects returns false whenever
+            // TicksGame > 0, skipping mid-game joiners (row 529) and loaded saves (row 526). Call Progression Core's
+            // tick-free idempotent AnimalResearchGrant.TryGrantCultureChain() directly under the active faction,
+            // falling back to ResearchAllAnimalProjects only if Progression Core is absent or returns false.
+            if (tryGrantCultureChain != null)
+            {
+                try
+                {
+                    if (tryGrantCultureChain.Invoke(null, null) is bool granted && granted)
+                        return true;
+                }
+                catch (Exception e)
+                {
+                    LogOnce("row 526/529: ProgressionCore.AnimalResearchGrant.TryGrantCultureChain failed (logged once): " + e);
+                    return false;
+                }
+            }
+            researchAll?.Invoke(null, null);
+            return true;
+        }
+
         // ---------------- row 526 ----------------
         static bool FinalizePrefix(GameComponent __instance)
         {
@@ -205,6 +229,9 @@ namespace Multiplayer.Compat
             try
             {
                 var anyCulture = false;
+                var cultured = new HashSet<Ideo>();
+                var uncultured = new HashSet<Ideo>();
+                var recovered = new HashSet<Ideo>();
                 inLoop = true;
                 bool ran;
                 try
@@ -212,17 +239,54 @@ namespace Multiplayer.Compat
                     ran = RunPerFaction(f =>
                     {
                         // stock body, under f: FinalizeInit :221-233 without the def write (the def mirror of part 1 owns def.techLevel)
-                        if (Faction.OfPlayer.def.techLevel > TechLevel.Animal) researchAll?.Invoke(null, null);
-                        if (cultureField?.GetValue(null) is ResearchProjectDef culture)
+                        var culture = cultureField?.GetValue(null) as ResearchProjectDef;
+                        bool hadCulture = culture != null && culture.IsFinished;
+                        var era = TribalsEraStore.GetFactionEra(f) ?? f.def.techLevel;
+                        bool nonAnimal = era > TechLevel.Animal;
+                        bool grantOk = !nonAnimal || GrantAnimalProjects();
+                        if (culture != null)
                         {
-                            if (culture.IsFinished) anyCulture = true;
-                            else if (f?.ideos?.PrimaryIdeo != null) f.ideos.PrimaryIdeo.classicMode = true;
+                            var ideo = f?.ideos?.PrimaryIdeo;
+                            if (culture.IsFinished)
+                            {
+                                anyCulture = true;
+                                if (ideo != null)
+                                {
+                                    cultured.Add(ideo);
+                                    // Only ideos whose faction was missing VFET_Culture before this load and just received it
+                                    // via GrantAnimalProjects are eligible for one-time classicMode recovery.
+                                    if (nonAnimal && !hadCulture)
+                                        recovered.Add(ideo);
+                                }
+                            }
+                            else if (grantOk && ideo != null)
+                            {
+                                uncultured.Add(ideo);
+                            }
                         }
                         tryRegister?.Invoke(__instance, null);
                     });
                 }
                 finally { inLoop = false; }
                 if (!ran) return true;
+
+                // Two-pass order-independent classicMode update across distinct ideos (Culture wins on shared ideos).
+                foreach (var ideo in uncultured)
+                {
+                    if (!cultured.Contains(ideo))
+                        ideo.classicMode = true;
+                }
+                if (Find.IdeoManager == null || !Find.IdeoManager.classicMode)
+                {
+                    foreach (var ideo in recovered)
+                    {
+                        if (!uncultured.Contains(ideo) && ideo.classicMode)
+                        {
+                            ideo.classicMode = false;
+                            Log.Message(logPrefix + "row 526: cleared classicMode on " + ideo.name + " after granting Animal Culture chain");
+                        }
+                    }
+                }
                 if (!anyCulture && Find.IdeoManager != null) Find.IdeoManager.classicMode = true;
                 TribalsEraStore.ForceRefresh();
                 return false;
@@ -351,7 +415,8 @@ namespace Multiplayer.Compat
                 var spectator = TribalsEraStore.Spectator();
                 var of = Faction.OfPlayer;
                 if (of == null || TribalsEraStore.IsSpectator(of, spectator)) return;
-                if (of.def.techLevel > TechLevel.Animal) researchAll?.Invoke(null, null);
+                var era = TribalsEraStore.GetFactionEra(of) ?? of.def.techLevel;
+                if (era > TechLevel.Animal) GrantAnimalProjects();
                 var comp = instanceField?.GetValue(null);
                 if (comp != null) tryRegister?.Invoke(comp, null);
             }

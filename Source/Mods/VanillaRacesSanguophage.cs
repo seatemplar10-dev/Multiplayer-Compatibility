@@ -86,15 +86,20 @@ namespace Multiplayer.Compat
 
         // Target is static Postfix(IEnumerable<FloatMenuOption> values, Thing __instance, Pawn selPawn).
         // Harmony reserves __instance for instance methods, so bind all 3 positional args via __0, __1, __2.
+        // Run in both SP and MP because VRE's upstream Postfix returns a new List without copying `values`,
+        // silently wiping every other mod's Thing.GetFloatMenuOptions entries.
         private static bool PreFloatMenuPostfix(IEnumerable<FloatMenuOption> __0, Thing __1, Pawn __2, ref IEnumerable<FloatMenuOption> __result)
         {
-            if (!MP.IsInMultiplayer || __2 == null || __1 == null)
-                return true;
+            if (__2 == null || __1 == null)
+            {
+                __result = __0;
+                return false;
+            }
 
             if (!loggedFirstFloatHit)
             {
                 loggedFirstFloatHit = true;
-                Log.Message("[MPCompat - VRE Sanguophage] synced float menu prefix verified non-null hit.");
+                Log.Message("[MPCompat - VRE Sanguophage] float menu preservation/sync prefix verified non-null hit.");
             }
 
             var selPawn = __2;
@@ -110,7 +115,14 @@ namespace Multiplayer.Compat
                     {
                         list.Add(new FloatMenuOption("VRE_ExtractHemogenAnimal".Translate(pawn.LabelShortCap), () =>
                         {
-                            SyncExtractHemogenAnimal(selPawn, pawn);
+                            if (MP.IsInMultiplayer)
+                                SyncExtractHemogenAnimal(selPawn, pawn);
+                            else if (CanStartExtractJob(selPawn, pawn, gAnimal, jAnimal))
+                            {
+                                var job = JobMaker.MakeJob(jAnimal, pawn);
+                                job.count = 1;
+                                selPawn.jobs?.TryTakeOrderedJob(job, JobTag.Misc);
+                            }
                         }));
                     }
                     var gSanguo = GeneSanguoFeeder;
@@ -119,7 +131,14 @@ namespace Multiplayer.Compat
                     {
                         list.Add(new FloatMenuOption("VRE_ExtractHemogenSanguophage".Translate(pawn.LabelShortCap), () =>
                         {
-                            SyncExtractHemogenSanguophage(selPawn, pawn);
+                            if (MP.IsInMultiplayer)
+                                SyncExtractHemogenSanguophage(selPawn, pawn);
+                            else if (CanStartExtractJob(selPawn, pawn, gSanguo, jSanguo))
+                            {
+                                var job = JobMaker.MakeJob(jSanguo, pawn);
+                                job.count = 1;
+                                selPawn.jobs?.TryTakeOrderedJob(job, JobTag.Misc);
+                            }
                         }));
                     }
                 }
@@ -131,7 +150,14 @@ namespace Multiplayer.Compat
                     {
                         list.Add(new FloatMenuOption("VRE_ExtractHemogenCorpse".Translate(corpse.InnerPawn.LabelShortCap), () =>
                         {
-                            SyncExtractHemogenCorpse(selPawn, corpse);
+                            if (MP.IsInMultiplayer)
+                                SyncExtractHemogenCorpse(selPawn, corpse);
+                            else if (CanStartExtractJob(selPawn, corpse, gCorpse, jCorpse))
+                            {
+                                var job = JobMaker.MakeJob(jCorpse, corpse);
+                                job.count = 1;
+                                selPawn.jobs?.TryTakeOrderedJob(job, JobTag.Misc);
+                            }
                         }));
                     }
                 }

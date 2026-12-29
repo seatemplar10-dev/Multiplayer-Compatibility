@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
 using RimWorld;
@@ -1433,6 +1434,189 @@ namespace Multiplayer.Compat
                 return false;
             }
             return true;
+        }
+    }
+
+    // =========================================================================
+    // 25. [DR] Dream's Damage Indicators (mjcg.drdamageindicators)
+    //     DamageIndicator_TakeDamagePatch / ShieldBelt / MeleeMiss / MeleeDodge run inside
+    //     simulation and gate on Faction.OfPlayer + local UI settings, then call Verse.Rand.Range
+    //     and Verse.Rand.UnitVector2 for purely visual mote offsets/angles (instant Day-1 desync).
+    //     DamageIndicatorTracker.active / activeShield also persist across game loads.
+    //     Replace the two visual Rand calls with a non-sim xorshift32 and clear static dicts on load.
+    // =========================================================================
+    [MpCompatFor("mjcg.drdamageindicators")]
+    internal class AuditDreamsDamageIndicators
+    {
+        [ThreadStatic] private static uint visualRngState;
+        private static FieldInfo fActive;
+        private static FieldInfo fActiveShield;
+
+        public AuditDreamsDamageIndicators(ModContentPack mod)
+        {
+            try
+            {
+                int patched = 0;
+                var mAddDamage = AccessTools.DeclaredMethod("DreamsDamageIndicators.DamageNumberMote:AddDamage",
+                    new[] { typeof(float), typeof(DamageDef) });
+                if (mAddDamage != null)
+                {
+                    MpCompat.harmony.Patch(mAddDamage,
+                        transpiler: new HarmonyMethod(typeof(AuditDreamsDamageIndicators), nameof(TranspileVisualRange)));
+                    patched++;
+                }
+
+                var mSpawnFlying = AccessTools.DeclaredMethod("DreamsDamageIndicators.FlyingDamageNumberMote:SpawnFor",
+                    new[] { typeof(Thing), typeof(float), typeof(DamageDef) });
+                if (mSpawnFlying != null)
+                {
+                    MpCompat.harmony.Patch(mSpawnFlying,
+                        transpiler: new HarmonyMethod(typeof(AuditDreamsDamageIndicators), nameof(TranspileVisualUnitVec)));
+                    patched++;
+                }
+
+                var trackerT = AccessTools.TypeByName("DreamsDamageIndicators.DamageIndicatorTracker");
+                if (trackerT != null)
+                {
+                    fActive = AccessTools.DeclaredField(trackerT, "active");
+                    fActiveShield = AccessTools.DeclaredField(trackerT, "activeShield");
+                    var mClear = AccessTools.Method(typeof(Verse.Profile.MemoryUtility), nameof(Verse.Profile.MemoryUtility.ClearAllMapsAndWorld));
+                    if (mClear != null && (fActive != null || fActiveShield != null))
+                    {
+                        MpCompat.harmony.Patch(mClear,
+                            postfix: new HarmonyMethod(typeof(AuditDreamsDamageIndicators), nameof(PostClearTracker)));
+                        patched++;
+                    }
+                }
+
+                if (patched == 3)
+                    AuditGameplayUtil.Ok("DreamsDamageIndicators", "isolated visual Rand + cleared static tracker on load (3/3)");
+                else
+                    AuditGameplayUtil.Warn("DreamsDamageIndicators", $"partial init ({patched}/3)");
+            }
+            catch (Exception e)
+            {
+                AuditGameplayUtil.Fail("DreamsDamageIndicators", "init", e);
+            }
+        }
+
+        private static uint NextVisualUInt()
+        {
+            uint s = visualRngState;
+            if (s == 0u) s = 0x9E3779B9u;
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            visualRngState = s;
+            return s;
+        }
+
+        public static float VisualRange(float min, float max)
+        {
+            float t = (NextVisualUInt() & 0x00FFFFFFu) / 16777216f;
+            return min + (max - min) * t;
+        }
+
+        public static UnityEngine.Vector2 VisualUnitVector2()
+        {
+            float angle = ((NextVisualUInt() & 0x00FFFFFFu) / 16777216f) * 6.2831853f;
+            return new UnityEngine.Vector2(UnityEngine.Mathf.Cos(angle), UnityEngine.Mathf.Sin(angle));
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileVisualRange(IEnumerable<CodeInstruction> instructions)
+        {
+            var mOrig = AccessTools.Method(typeof(Rand), nameof(Rand.Range), new[] { typeof(float), typeof(float) });
+            var mRepl = AccessTools.Method(typeof(AuditDreamsDamageIndicators), nameof(VisualRange));
+            int replaced = 0;
+            foreach (var ci in instructions)
+            {
+                if (ci.Calls(mOrig))
+                {
+                    replaced++;
+                    yield return new CodeInstruction(OpCodes.Call, mRepl) { labels = ci.labels, blocks = ci.blocks };
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+            if (replaced == 0)
+                AuditGameplayUtil.Warn("DreamsDamageIndicators", "TranspileVisualRange replaced 0 Rand.Range calls");
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileVisualUnitVec(IEnumerable<CodeInstruction> instructions)
+        {
+            var mOrig = AccessTools.PropertyGetter(typeof(Rand), nameof(Rand.UnitVector2));
+            var mRepl = AccessTools.Method(typeof(AuditDreamsDamageIndicators), nameof(VisualUnitVector2));
+            int replaced = 0;
+            foreach (var ci in instructions)
+            {
+                if (ci.Calls(mOrig))
+                {
+                    replaced++;
+                    yield return new CodeInstruction(OpCodes.Call, mRepl) { labels = ci.labels, blocks = ci.blocks };
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+            if (replaced == 0)
+                AuditGameplayUtil.Warn("DreamsDamageIndicators", "TranspileVisualUnitVec replaced 0 Rand.UnitVector2 calls");
+        }
+
+        private static void PostClearTracker()
+        {
+            try { (fActive?.GetValue(null) as System.Collections.IDictionary)?.Clear(); } catch { }
+            try { (fActiveShield?.GetValue(null) as System.Collections.IDictionary)?.Clear(); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // 26. Scattered Stones 1.7 (owlchemist.scatteredstones)
+    //     Graphic_RandomSpread.Print mutates an unlocked Dictionary<int, float[]> sessionCache
+    //     from Waylith 1.7.5028's 29 parallel section-print worker threads. Serialize Print access.
+    // =========================================================================
+    [MpCompatFor("owlchemist.scatteredstones")]
+    internal class AuditScatteredStonesThreadSafety
+    {
+        private static readonly object PrintLock = new object();
+
+        public AuditScatteredStonesThreadSafety(ModContentPack mod)
+        {
+            try
+            {
+                var mPrint = AccessTools.DeclaredMethod("ScatteredStones.Graphic_RandomSpread:Print",
+                    new[] { typeof(SectionLayer), typeof(Thing), typeof(float) });
+                if (mPrint != null)
+                {
+                    MpCompat.harmony.Patch(mPrint,
+                        prefix: new HarmonyMethod(typeof(AuditScatteredStonesThreadSafety), nameof(PrePrint)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(typeof(AuditScatteredStonesThreadSafety), nameof(FinPrint)) { priority = Priority.Last });
+                    AuditGameplayUtil.Ok("ScatteredStones", "serialized Graphic_RandomSpread.Print sessionCache for parallel section workers");
+                }
+                else
+                {
+                    AuditGameplayUtil.Warn("ScatteredStones", "Graphic_RandomSpread.Print not found");
+                }
+            }
+            catch (Exception e)
+            {
+                AuditGameplayUtil.Fail("ScatteredStones", "init", e);
+            }
+        }
+
+        private static void PrePrint(ref bool __state)
+        {
+            __state = false;
+            System.Threading.Monitor.Enter(PrintLock, ref __state);
+        }
+
+        private static Exception FinPrint(Exception __exception, bool __state)
+        {
+            if (__state)
+                System.Threading.Monitor.Exit(PrintLock);
+            return __exception;
         }
     }
 }
