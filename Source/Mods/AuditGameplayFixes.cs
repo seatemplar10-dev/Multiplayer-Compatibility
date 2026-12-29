@@ -1351,4 +1351,88 @@ namespace Multiplayer.Compat
             return null;
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Ability & Targeter safety guard ([Ref 37610758]):
+    // Repairs detached Ability.pawn / Verb_CastAbility.ability references after load
+    // (e.g. saves with colliding Ability IDs or PawnEditor imports) and stops
+    // Targeter.ConfirmStillValid() cleanly if an ability verb still has a null
+    // ability/pawn so OnGUI never throws 100+ NREs/s, locks targeting, or trips
+    // RimWorld's 1,000-message log cap.
+    // -------------------------------------------------------------------------
+    [MpCompatFor("Ludeon.RimWorld")]
+    public class AuditAbilityTargeterSafety
+    {
+        private static readonly FieldInfo FTargetingSource = AccessTools.DeclaredField(typeof(Targeter), "targetingSource");
+
+        public AuditAbilityTargeterSafety(ModContentPack mod)
+        {
+            try
+            {
+                int n = 0;
+                var mExpose = AccessTools.DeclaredMethod(typeof(Pawn_AbilityTracker), nameof(Pawn_AbilityTracker.ExposeData));
+                if (mExpose != null)
+                {
+                    MpCompat.harmony.Patch(mExpose, postfix: new HarmonyMethod(typeof(AuditAbilityTargeterSafety), nameof(PostAbilityTrackerExpose)));
+                    n++;
+                }
+
+                var mConfirm = AccessTools.DeclaredMethod(typeof(Targeter), "ConfirmStillValid");
+                if (mConfirm != null && FTargetingSource != null)
+                {
+                    MpCompat.harmony.Patch(mConfirm, prefix: new HarmonyMethod(typeof(AuditAbilityTargeterSafety), nameof(PreConfirmStillValid)) { priority = Priority.First });
+                    n++;
+                }
+
+                if (n > 0)
+                    AuditGameplayUtil.Ok("AbilityTargeter", $"Ability.pawn/verb repair + Targeter.ConfirmStillValid guard active ({n}/2 hooks)");
+            }
+            catch (Exception e)
+            {
+                AuditGameplayUtil.Fail("AbilityTargeter", "init", e);
+            }
+        }
+
+        private static void PostAbilityTrackerExpose(Pawn_AbilityTracker __instance)
+        {
+            if (Scribe.mode != LoadSaveMode.PostLoadInit || __instance == null || __instance.pawn == null)
+                return;
+            var list = __instance.abilities;
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ab = list[i];
+                if (ab == null) continue;
+                try
+                {
+                    if (ab.pawn == null)
+                        ab.pawn = __instance.pawn;
+                    if (ab.verbTracker != null && ab.verb is Verb_CastAbility vca)
+                    {
+                        if (!ReferenceEquals(vca.ability, ab))
+                            vca.ability = ab;
+                        if (vca.caster == null)
+                            vca.caster = __instance.pawn;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static bool PreConfirmStillValid(Targeter __instance)
+        {
+            if (__instance == null) return true;
+            var src = FTargetingSource.GetValue(__instance);
+            if (src is not Verb_CastAbility vca) return true;
+
+            // Strictly read-only in UI OnGUI (never mutate sim objects here — PostAbilityTrackerExpose
+            // repairs detached references symmetrically across all PCs on load).
+            if (vca.ability == null || vca.ability.pawn == null || vca.ability.def == null || vca.Caster == null)
+            {
+                __instance.StopTargeting();
+                return false;
+            }
+            return true;
+        }
+    }
 }

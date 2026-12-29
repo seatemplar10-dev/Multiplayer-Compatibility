@@ -1027,4 +1027,67 @@ namespace Multiplayer.Compat
             return true;
         }
     }
+
+    // =========================================================================
+    // 10. WeaponRequirement (ShunTheWitch.CVNmechanoidwarfarecore)
+    //     Replaces AllEquipmentListForReading.ToList() allocation on every
+    //     Pawn.Tick() (~131 ms / 10 s in live 1.7 trace) with zero-alloc reverse loop.
+    // =========================================================================
+    [MpCompatFor("ShunTheWitch.CVNmechanoidwarfarecore")]
+    public class AuditWeaponRequirementPerf
+    {
+        private static Type compWeaponReqType;
+        private static bool loggedFirstHit;
+
+        public AuditWeaponRequirementPerf(ModContentPack mod)
+        {
+            try
+            {
+                compWeaponReqType = AccessTools.TypeByName("WeaponRequirement.CompWeaponRequirement");
+                var patchType = AccessTools.TypeByName("WeaponRequirement.Pawn_EquipmentTracker_EquipmentTrackerTick_Patch");
+                var mPost = patchType == null ? null : AccessTools.DeclaredMethod(patchType, "Postfix", new[] { typeof(Pawn_EquipmentTracker) });
+                if (compWeaponReqType != null && mPost != null)
+                {
+                    MpCompat.harmony.Patch(mPost, prefix: new HarmonyMethod(typeof(AuditWeaponRequirementPerf), nameof(PreEquipmentTickPostfix)) { priority = Priority.First });
+                    Log.Message("[MPCompat - FIELD1w TPS] WeaponRequirement EquipmentTrackerTick zero-alloc reverse loop active.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] WeaponRequirement perf hook failed: " + ex.Message);
+            }
+        }
+
+        // Patched target is a static Postfix(Pawn_EquipmentTracker __instance); Harmony reserves __instance for
+        // instance methods, so bind the static method's arg 0 via __0.
+        private static bool PreEquipmentTickPostfix(Pawn_EquipmentTracker __0)
+        {
+            if (__0 == null) return true;
+            if (!loggedFirstHit)
+            {
+                loggedFirstHit = true;
+                Log.Message("[MPCompat - FIELD1w TPS] WeaponRequirement zero-alloc prefix verified non-null hit.");
+            }
+            var list = __0.AllEquipmentListForReading;
+            if (list == null || list.Count == 0) return false;
+
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                if (i >= list.Count) continue;
+                var item = list[i];
+                var comps = item?.AllComps;
+                if (comps == null || comps.Count == 0) continue;
+                for (int c = 0; c < comps.Count; c++)
+                {
+                    var comp = comps[c];
+                    if (comp != null && compWeaponReqType.IsInstanceOfType(comp))
+                    {
+                        comp.CompTick();
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+    }
 }

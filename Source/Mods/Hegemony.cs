@@ -91,7 +91,7 @@ namespace Multiplayer.Compat
         private static Func<Delegate> wqGetDiagnosticSample;
         private static bool fastWorkQueueReady;
 
-        private const int TerritoryRefreshTicks = 300;
+        private const int TerritoryRefreshTicks = 1200;
         private static AccessTools.FieldRef<object, float> solverNextCheck;
         private static WeakReference lastSolver = new WeakReference(null);
         private static int nextTerritoryTick;
@@ -750,7 +750,7 @@ namespace Multiplayer.Compat
         #region F2 territory refresh
 
         // nextCheck == 0 means "refresh now" (initial value, and TerritorySolver.RefreshFealty sets it). Otherwise the
-        // original refreshes every 5 real seconds. Here: -inf = due this call, +inf = not due, refresh every 300 ticks.
+        // original refreshes every 5 real seconds. Here: -inf = due this call, +inf = not due, refresh every 1200 ticks.
         private static void PreTerritoryUpdate(object __instance, out bool __state)
         {
             __state = false;

@@ -1354,6 +1354,7 @@ namespace Multiplayer.Compat
         {
             inTick = false;
             inBrmSwap = false;
+            emptyLiveRecord.ResetEmpty();
             try
             {
                 fStartNextPending?.SetValue(null, false);
@@ -1364,84 +1365,37 @@ namespace Multiplayer.Compat
             GameComponent_BrmMultiplayer.Instance = null;
         }
 
-        // ---- Live State <-> Record Helpers ----
+        // ---- Live State <-> Record Helpers (O(1) pointer swap on FactionContext changes; sorted copy only on Save/Load) ----
 
-        internal static void SnapshotLiveQueueState(BrmFactionQueueRecord rec)
+        private static readonly BrmFactionQueueRecord emptyLiveRecord = new BrmFactionQueueRecord();
+
+        internal static void CaptureLivePointers(BrmFactionQueueRecord rec)
         {
             if (rec == null || !Active) return;
-            rec.researchQueue.Clear();
-            if (fResearchQueue?.GetValue(null) is List<string> q) rec.researchQueue.AddRange(q);
-
-            rec.queueGroupRoots.Clear();
-            if (fQueueGroupRoots?.GetValue(null) is List<string> r) rec.queueGroupRoots.AddRange(r);
-
-            rec.queueGroupOfKeys.Clear();
-            rec.queueGroupOfVals.Clear();
-            if (fQueueGroupOf?.GetValue(null) is Dictionary<string, string> g)
-            {
-                foreach (var kv in g.OrderBy(x => x.Key, StringComparer.Ordinal))
-                {
-                    rec.queueGroupOfKeys.Add(kv.Key);
-                    rec.queueGroupOfVals.Add(kv.Value);
-                }
-            }
-
-            rec.queueGroupsCollapsed.Clear();
-            if (fQueueGroupsCollapsed?.GetValue(null) is HashSet<string> c)
-                rec.queueGroupsCollapsed.AddRange(c.OrderBy(x => x, StringComparer.Ordinal));
-
+            rec.EnsureLiveCollections();
+            if (fResearchQueue?.GetValue(null) is List<string> q) rec.liveResearchQueue = q;
+            if (fQueueGroupRoots?.GetValue(null) is List<string> r) rec.liveQueueGroupRoots = r;
+            if (fQueueGroupOf?.GetValue(null) is Dictionary<string, string> g) rec.liveQueueGroupOf = g;
+            if (fQueueGroupsCollapsed?.GetValue(null) is HashSet<string> c) rec.liveQueueGroupsCollapsed = c;
             rec.queueActive = fQueueActive?.GetValue(null) as string;
-
-            rec.snoozedNodes.Clear();
-            if (fSnoozedNodes?.GetValue(null) is HashSet<string> sn)
-                rec.snoozedNodes.AddRange(sn.OrderBy(x => x, StringComparer.Ordinal));
-
-            if (fStartNextPending != null)
-                rec.startNextPending = (bool)fStartNextPending.GetValue(null);
+            if (fSnoozedNodes?.GetValue(null) is HashSet<string> sn) rec.liveSnoozedNodes = sn;
+            if (fStartNextPending != null) rec.startNextPending = (bool)fStartNextPending.GetValue(null);
         }
 
-        internal static void LoadLiveQueueState(BrmFactionQueueRecord rec)
+        internal static void InstallLivePointers(BrmFactionQueueRecord rec)
         {
             if (!Active) return;
-            var rq = fResearchQueue?.GetValue(null) as List<string>;
-            if (rq == null) { rq = new List<string>(); fResearchQueue?.SetValue(null, rq); }
-            rq.Clear();
-            if (rec?.researchQueue != null) rq.AddRange(rec.researchQueue);
+            var target = rec ?? emptyLiveRecord;
+            if (rec == null) target.ResetEmpty();
+            else target.EnsureLiveCollections();
 
-            var roots = fQueueGroupRoots?.GetValue(null) as List<string>;
-            if (roots == null) { roots = new List<string>(); fQueueGroupRoots?.SetValue(null, roots); }
-            roots.Clear();
-            if (rec?.queueGroupRoots != null) roots.AddRange(rec.queueGroupRoots);
-
-            var grp = fQueueGroupOf?.GetValue(null) as Dictionary<string, string>;
-            if (grp == null) { grp = new Dictionary<string, string>(); fQueueGroupOf?.SetValue(null, grp); }
-            grp.Clear();
-            if (rec?.queueGroupOfKeys != null && rec.queueGroupOfVals != null)
-            {
-                int n = Math.Min(rec.queueGroupOfKeys.Count, rec.queueGroupOfVals.Count);
-                for (int i = 0; i < n; i++)
-                    if (!rec.queueGroupOfKeys[i].NullOrEmpty()) grp[rec.queueGroupOfKeys[i]] = rec.queueGroupOfVals[i];
-            }
-
-            var col = fQueueGroupsCollapsed?.GetValue(null) as HashSet<string>;
-            if (col == null) { col = new HashSet<string>(); fQueueGroupsCollapsed?.SetValue(null, col); }
-            col.Clear();
-            if (rec?.queueGroupsCollapsed != null)
-            {
-                for (int i = 0; i < rec.queueGroupsCollapsed.Count; i++) col.Add(rec.queueGroupsCollapsed[i]);
-            }
-
-            fQueueActive?.SetValue(null, rec?.queueActive);
-
-            var sn = fSnoozedNodes?.GetValue(null) as HashSet<string>;
-            if (sn == null) { sn = new HashSet<string>(); fSnoozedNodes?.SetValue(null, sn); }
-            sn.Clear();
-            if (rec?.snoozedNodes != null)
-            {
-                for (int i = 0; i < rec.snoozedNodes.Count; i++) sn.Add(rec.snoozedNodes[i]);
-            }
-
-            fStartNextPending?.SetValue(null, rec != null && rec.startNextPending);
+            fResearchQueue?.SetValue(null, target.liveResearchQueue);
+            fQueueGroupRoots?.SetValue(null, target.liveQueueGroupRoots);
+            fQueueGroupOf?.SetValue(null, target.liveQueueGroupOf);
+            fQueueGroupsCollapsed?.SetValue(null, target.liveQueueGroupsCollapsed);
+            fQueueActive?.SetValue(null, target.queueActive);
+            fSnoozedNodes?.SetValue(null, target.liveSnoozedNodes);
+            fStartNextPending?.SetValue(null, target.startNextPending);
         }
 
         internal static bool InBrmSwap
@@ -1463,8 +1417,107 @@ namespace Multiplayer.Compat
         public bool startNextPending;
         public int syncCounter;
 
+        // Live native collections swapped by reference in O(1) on FactionContext changes (no per-tick List.CopyTo / OrderBy).
+        internal List<string> liveResearchQueue;
+        internal List<string> liveQueueGroupRoots;
+        internal Dictionary<string, string> liveQueueGroupOf;
+        internal HashSet<string> liveQueueGroupsCollapsed;
+        internal HashSet<string> liveSnoozedNodes;
+        internal bool liveInitialized;
+
+        internal void EnsureLiveCollections()
+        {
+            if (!liveInitialized)
+            {
+                HydrateLiveFromSerialized();
+                return;
+            }
+            liveResearchQueue ??= new List<string>();
+            liveQueueGroupRoots ??= new List<string>();
+            liveQueueGroupOf ??= new Dictionary<string, string>();
+            liveQueueGroupsCollapsed ??= new HashSet<string>();
+            liveSnoozedNodes ??= new HashSet<string>();
+        }
+
+        internal void ResetEmpty()
+        {
+            // Allocate fresh collections so emptyLiveRecord can never alias or clear a real faction record.
+            liveResearchQueue = new List<string>();
+            liveQueueGroupRoots = new List<string>();
+            liveQueueGroupOf = new Dictionary<string, string>();
+            liveQueueGroupsCollapsed = new HashSet<string>();
+            liveSnoozedNodes = new HashSet<string>();
+            queueActive = null;
+            startNextPending = false;
+            liveInitialized = true;
+        }
+
+        internal void HydrateLiveFromSerialized()
+        {
+            liveResearchQueue = researchQueue != null ? new List<string>(researchQueue) : new List<string>();
+            liveQueueGroupRoots = queueGroupRoots != null ? new List<string>(queueGroupRoots) : new List<string>();
+            liveQueueGroupOf = new Dictionary<string, string>();
+            if (queueGroupOfKeys != null && queueGroupOfVals != null)
+            {
+                int n = Math.Min(queueGroupOfKeys.Count, queueGroupOfVals.Count);
+                for (int i = 0; i < n; i++)
+                    if (!queueGroupOfKeys[i].NullOrEmpty()) liveQueueGroupOf[queueGroupOfKeys[i]] = queueGroupOfVals[i];
+            }
+            liveQueueGroupsCollapsed = new HashSet<string>();
+            if (queueGroupsCollapsed != null)
+            {
+                for (int i = 0; i < queueGroupsCollapsed.Count; i++) liveQueueGroupsCollapsed.Add(queueGroupsCollapsed[i]);
+            }
+            liveSnoozedNodes = new HashSet<string>();
+            if (snoozedNodes != null)
+            {
+                for (int i = 0; i < snoozedNodes.Count; i++) liveSnoozedNodes.Add(snoozedNodes[i]);
+            }
+            liveInitialized = true;
+        }
+
+        internal void SerializeFromLive()
+        {
+            if (!liveInitialized) return;
+            researchQueue.Clear();
+            if (liveResearchQueue != null) researchQueue.AddRange(liveResearchQueue);
+
+            queueGroupRoots.Clear();
+            if (liveQueueGroupRoots != null) queueGroupRoots.AddRange(liveQueueGroupRoots);
+
+            queueGroupOfKeys.Clear();
+            queueGroupOfVals.Clear();
+            if (liveQueueGroupOf != null && liveQueueGroupOf.Count > 0)
+            {
+                var keys = new List<string>(liveQueueGroupOf.Keys);
+                keys.Sort(StringComparer.Ordinal);
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    queueGroupOfKeys.Add(keys[i]);
+                    queueGroupOfVals.Add(liveQueueGroupOf[keys[i]]);
+                }
+            }
+
+            queueGroupsCollapsed.Clear();
+            if (liveQueueGroupsCollapsed != null && liveQueueGroupsCollapsed.Count > 0)
+            {
+                queueGroupsCollapsed.AddRange(liveQueueGroupsCollapsed);
+                queueGroupsCollapsed.Sort(StringComparer.Ordinal);
+            }
+
+            snoozedNodes.Clear();
+            if (liveSnoozedNodes != null && liveSnoozedNodes.Count > 0)
+            {
+                snoozedNodes.AddRange(liveSnoozedNodes);
+                snoozedNodes.Sort(StringComparer.Ordinal);
+            }
+        }
+
         public void ExposeData()
         {
+            if (Scribe.mode == LoadSaveMode.Saving)
+                SerializeFromLive();
+
             Scribe_Collections.Look(ref researchQueue, "researchQueue", LookMode.Value);
             Scribe_Collections.Look(ref queueGroupRoots, "queueGroupRoots", LookMode.Value);
             Scribe_Collections.Look(ref queueGroupOfKeys, "queueGroupOfKeys", LookMode.Value);
@@ -1481,6 +1534,9 @@ namespace Multiplayer.Compat
             queueGroupOfVals ??= new List<string>();
             queueGroupsCollapsed ??= new List<string>();
             snoozedNodes ??= new List<string>();
+
+            if (Scribe.mode == LoadSaveMode.PostLoadInit)
+                HydrateLiveFromSerialized();
         }
     }
 
@@ -1575,7 +1631,7 @@ namespace Multiplayer.Compat
         {
             if (!BetterResearchMenuCompat.Active || !MP.IsInMultiplayer || activeFactionId < 0) return;
             if (BetterResearchMenuCompat.IsSpectatorId(activeFactionId)) return;
-            BetterResearchMenuCompat.SnapshotLiveQueueState(GetOrCreateRecord(activeFactionId));
+            BetterResearchMenuCompat.CaptureLivePointers(GetOrCreateRecord(activeFactionId));
         }
 
         internal void EnsureFactionState(Faction f)
@@ -1586,25 +1642,30 @@ namespace Multiplayer.Compat
                 SwapToFaction(f);
         }
 
-        internal void SwapToFaction(Faction newFaction)
+        internal void SwapToFaction(Faction newFaction, bool force = false)
         {
             if (!BetterResearchMenuCompat.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (BetterResearchMenuCompat.InBrmSwap) return;
+
+            int targetId = (newFaction != null && newFaction.IsPlayer && !BetterResearchMenuCompat.IsSpectator(newFaction))
+                ? newFaction.loadID
+                : -1;
+            if (!force && targetId == activeFactionId) return;
+
             BetterResearchMenuCompat.InBrmSwap = true;
             try
             {
                 if (activeFactionId >= 0 && !BetterResearchMenuCompat.IsSpectatorId(activeFactionId))
-                    BetterResearchMenuCompat.SnapshotLiveQueueState(GetOrCreateRecord(activeFactionId));
+                    BetterResearchMenuCompat.CaptureLivePointers(GetOrCreateRecord(activeFactionId));
 
-                if (newFaction == null || !newFaction.IsPlayer || BetterResearchMenuCompat.IsSpectator(newFaction))
+                activeFactionId = targetId;
+                if (targetId < 0)
                 {
-                    activeFactionId = -1;
-                    BetterResearchMenuCompat.LoadLiveQueueState(null);
+                    BetterResearchMenuCompat.InstallLivePointers(null);
                     return;
                 }
 
-                activeFactionId = newFaction.loadID;
-                BetterResearchMenuCompat.LoadLiveQueueState(GetOrCreateRecord(activeFactionId));
+                BetterResearchMenuCompat.InstallLivePointers(GetOrCreateRecord(targetId));
             }
             finally
             {
@@ -1647,7 +1708,7 @@ namespace Multiplayer.Compat
 
             StripSpectatorQueues();
             activeFactionId = -1;
-            SwapToFaction(Faction.OfPlayerSilentFail);
+            SwapToFaction(Faction.OfPlayerSilentFail, force: true);
         }
 
         public override void StartedNewGame()

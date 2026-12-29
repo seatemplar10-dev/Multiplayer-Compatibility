@@ -345,10 +345,14 @@ namespace Multiplayer.Compat
         #region Context-sensitive caches
 
         private static readonly Dictionary<IDictionary, IDictionary> SimulationToInterfaceCaches = new();
+        private static int interfaceCacheClearGen;
+        [ThreadStatic] private static Dictionary<IDictionary, IDictionary> workerInterfaceCaches;
+        [ThreadStatic] private static int workerInterfaceCacheGen;
 
         // Should the cache clearing get postfixed to the Clear() method call of the class they inject into?
         private static void ClearInterfaceCaches()
         {
+            System.Threading.Interlocked.Increment(ref interfaceCacheClearGen);
             foreach (var cache in SimulationToInterfaceCaches.Values)
                 cache.Clear();
         }
@@ -386,7 +390,33 @@ namespace Multiplayer.Compat
             if (IsSimulation())
                 return simulationCache;
 
-            // If interface, try to return the cache from our dictionary
+            // Waylith parallel-render workers must never race on the shared non-thread-safe main-thread interfaceCache.
+            if (!UnityData.IsInMainThread)
+            {
+                int gen = System.Threading.Volatile.Read(ref interfaceCacheClearGen);
+                var local = workerInterfaceCaches;
+                if (local == null)
+                {
+                    local = new Dictionary<IDictionary, IDictionary>();
+                    workerInterfaceCaches = local;
+                    workerInterfaceCacheGen = gen;
+                }
+                else if (workerInterfaceCacheGen != gen)
+                {
+                    foreach (var d in local.Values)
+                        d.Clear();
+                    workerInterfaceCacheGen = gen;
+                }
+
+                if (!local.TryGetValue(simulationCache, out var workerCache))
+                {
+                    workerCache = Activator.CreateInstance(simulationCache.GetType()) as IDictionary;
+                    local[simulationCache] = workerCache;
+                }
+                return workerCache;
+            }
+
+            // If interface on main thread, return the cache from our dictionary
             if (SimulationToInterfaceCaches.TryGetValue(simulationCache, out var interfaceCache))
                 return interfaceCache;
 

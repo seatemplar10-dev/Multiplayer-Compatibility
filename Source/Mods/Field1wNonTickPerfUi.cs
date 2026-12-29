@@ -1427,4 +1427,157 @@ namespace Multiplayer.Compat
             }
         }
     }
+
+    // =========================================================================
+    // 11. ProgressionCore (ferny.progressioncore)
+    //     Fixes 66 ms single-frame Research click freezes: its Prefix on
+    //     ResearchPrerequisitesUtility.UnlockedDefsGroupedByPrerequisites looped
+    //     every ResearchProjectDef in DefDatabase on every click just to call
+    //     ResolveDefNameHash() when defNameHash == 0. Run once per DefCount.
+    // =========================================================================
+    [MpCompatFor("ferny.progressioncore")]
+    public class AuditProgressionCorePerf
+    {
+        private static int resolvedDefCount = -1;
+
+        public AuditProgressionCorePerf(ModContentPack mod)
+        {
+            try
+            {
+                var patchType = AccessTools.TypeByName("ProgressionCore.ResearchPrerequisitesUtility_UnlockedDefsGroupedByPrerequisites_Patch");
+                var mPre = patchType == null ? null : AccessTools.DeclaredMethod(patchType, "Prefix");
+                if (mPre != null)
+                {
+                    MpCompat.harmony.Patch(mPre,
+                        prefix: new HarmonyMethod(typeof(AuditProgressionCorePerf), nameof(PreResolveOnce)) { priority = Priority.First },
+                        postfix: new HarmonyMethod(typeof(AuditProgressionCorePerf), nameof(PostResolveOnce)) { priority = Priority.Last });
+                    Log.Message("[MPCompat - FIELD1w TPS] ProgressionCore UnlockedDefsGroupedByPrerequisites hash sweep gated to once per DefDatabase.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] ProgressionCore perf hook failed: " + ex.Message);
+            }
+        }
+
+        private static bool PreResolveOnce()
+        {
+            int count = DefDatabase<ResearchProjectDef>.DefCount;
+            return !(count > 0 && count == resolvedDefCount);
+        }
+
+        private static void PostResolveOnce()
+        {
+            int count = DefDatabase<ResearchProjectDef>.DefCount;
+            if (count > 0)
+                resolvedDefCount = count;
+        }
+    }
+
+    // =========================================================================
+    // 12. MIM40kFactions (emitbreaker.MIM.WH40k.Core)
+    //     AdvancementChoice.ShowsTab(Pawn) burned ~160 ms / 10 s on selected-pawn
+    //     OnGUI because CanChoose(pawn) ran BEFORE its own tabCache lookup.
+    //     Front-cache ShowsTab(pawn) by (game, pawn, tickBucket, realTime) and
+    //     clear on AdvancementChoice.Invalidate(Pawn) & ClearAllMapsAndWorld.
+    // =========================================================================
+    [MpCompatFor("emitbreaker.MIM.WH40k.Core")]
+    public class AuditMim40kShowsTabPerf
+    {
+        private struct Entry
+        {
+            public int tick;
+            public float realTime;
+            public bool shows;
+            public bool dead;
+            public bool playerControlled;
+        }
+
+        private static Game cachedGame;
+        private static readonly Dictionary<int, Entry> cache = new Dictionary<int, Entry>(32);
+
+        public AuditMim40kShowsTabPerf(ModContentPack mod)
+        {
+            try
+            {
+                var choiceType = AccessTools.TypeByName("MIM40kFactions.Advancement.AdvancementChoice");
+                var mShows = choiceType == null ? null : AccessTools.DeclaredMethod(choiceType, "ShowsTab", new[] { typeof(Pawn) });
+                var mInv = choiceType == null ? null : AccessTools.DeclaredMethod(choiceType, "Invalidate", new[] { typeof(Pawn) });
+                if (mShows != null)
+                {
+                    MpCompat.harmony.Patch(mShows,
+                        prefix: new HarmonyMethod(typeof(AuditMim40kShowsTabPerf), nameof(PreShowsTab)) { priority = Priority.First },
+                        postfix: new HarmonyMethod(typeof(AuditMim40kShowsTabPerf), nameof(PostShowsTab)) { priority = Priority.Last });
+                    if (mInv != null)
+                        MpCompat.harmony.Patch(mInv, postfix: new HarmonyMethod(typeof(AuditMim40kShowsTabPerf), nameof(PostInvalidate)));
+                    var mClearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+                    if (mClearAll != null)
+                        MpCompat.harmony.Patch(mClearAll, postfix: new HarmonyMethod(typeof(AuditMim40kShowsTabPerf), nameof(ResetCache)));
+                    Log.Message("[MPCompat - FIELD1w TPS] MIM40kFactions AdvancementChoice.ShowsTab front-cache active.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] MIM40kFactions ShowsTab perf hook failed: " + ex.Message);
+            }
+        }
+
+        private static void ResetCache()
+        {
+            cache.Clear();
+            cachedGame = null;
+        }
+
+        private static void PostInvalidate(Pawn pawn)
+        {
+            if (pawn != null)
+                cache.Remove(pawn.thingIDNumber);
+        }
+
+        private static bool PreShowsTab(Pawn pawn, ref bool __result, out bool __state)
+        {
+            __state = false;
+            if (pawn == null) { __result = false; return false; }
+            if (!UnityData.IsInMainThread) return true;
+
+            Game g = Current.Game;
+            if (!ReferenceEquals(g, cachedGame))
+            {
+                cache.Clear();
+                cachedGame = g;
+            }
+
+            int tick = Find.TickManager?.TicksGame ?? 0;
+            float rt = Time.realtimeSinceStartup;
+            bool dead = pawn.Dead;
+            bool ctrl = pawn.IsPlayerControlled;
+
+            if (cache.TryGetValue(pawn.thingIDNumber, out var e)
+                && e.dead == dead
+                && e.playerControlled == ctrl
+                && tick >= e.tick && tick - e.tick < 30
+                && rt >= e.realTime && rt - e.realTime < 0.5f)
+            {
+                __result = e.shows;
+                return false;
+            }
+
+            __state = true;
+            return true;
+        }
+
+        private static void PostShowsTab(Pawn pawn, bool __result, bool __state)
+        {
+            if (!__state || pawn == null) return;
+            if (cache.Count > 256) cache.Clear();
+            cache[pawn.thingIDNumber] = new Entry
+            {
+                tick = Find.TickManager?.TicksGame ?? 0,
+                realTime = Time.realtimeSinceStartup,
+                shows = __result,
+                dead = pawn.Dead,
+                playerControlled = pawn.IsPlayerControlled
+            };
+        }
+    }
 }
