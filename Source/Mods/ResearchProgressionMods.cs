@@ -137,6 +137,13 @@ namespace Multiplayer.Compat
                 patched++;
             }
 
+            var getCatPath = windowType == null ? null : AccessTools.DeclaredMethod(windowType, "GetCategoryPath", new[] { typeof(DesignationCategoryDef) });
+            if (getCatPath != null)
+            {
+                harmony.Patch(getCatPath, prefix: new HarmonyMethod(typeof(TriumphantResearchCompat), nameof(PreGetCategoryPath)));
+                patched++;
+            }
+
             Log.Message(LogPrefix + $"initialized ({patched} patches).");
         }
 
@@ -177,6 +184,7 @@ namespace Multiplayer.Compat
         private static bool PreFinishPatch(ResearchProjectDef __0, ref bool __1, ref bool __2)
         {
             if (!MP.IsInMultiplayer) return true;
+            if (MP.InInterface) return false;
             if (Current.ProgramState != ProgramState.Playing || Find.GameInitData != null || __0 == null)
                 return false;
 
@@ -201,6 +209,11 @@ namespace Multiplayer.Compat
         private static bool PreSrrFinishPatch(ResearchProjectDef __0, ref bool __1, ref bool __3, ref bool __result)
         {
             if (!MP.IsInMultiplayer) return true;
+            if (MP.InInterface)
+            {
+                __result = true;
+                return false;
+            }
             if (Current.ProgramState != ProgramState.Playing || Find.GameInitData != null || __0 == null)
             {
                 __result = true;
@@ -245,6 +258,47 @@ namespace Multiplayer.Compat
         private static bool PreSnoozeExpose()
         {
             return !MP.IsInMultiplayer;
+        }
+
+        // Window_ResearchComplete.GetCategoryPath matches modExtensions by short type name
+        // ("NestedCategoryExtension") and passes every match into BetterArchitect's cached
+        // FieldInfo, throwing ArgumentException on VanillaGravshipExpanded.NestedCategoryExtension.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> nestedParentFieldCache
+            = new System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo>();
+
+        private static FieldInfo GetNestedParentCategoryField(Type extType)
+        {
+            if (extType == null || extType.Name != "NestedCategoryExtension")
+                return null;
+            return nestedParentFieldCache.GetOrAdd(extType, t =>
+            {
+                var field = t.GetField("parentCategory", BindingFlags.Instance | BindingFlags.Public);
+                return field != null && typeof(DesignationCategoryDef).IsAssignableFrom(field.FieldType) ? field : null;
+            });
+        }
+
+        private static string ResolveCategoryPath(DesignationCategoryDef category, int depth)
+        {
+            if (category == null) return string.Empty;
+            string label = category.label ?? category.defName ?? string.Empty;
+            if (depth >= 16 || category.modExtensions == null)
+                return label;
+            for (int i = 0; i < category.modExtensions.Count; i++)
+            {
+                var ext = category.modExtensions[i];
+                if (ext == null) continue;
+                var field = GetNestedParentCategoryField(ext.GetType());
+                if (field == null) continue;
+                if (field.GetValue(ext) is DesignationCategoryDef parent && parent != category)
+                    return ResolveCategoryPath(parent, depth + 1) + " > " + label;
+            }
+            return label;
+        }
+
+        private static bool PreGetCategoryPath(DesignationCategoryDef __0, ref string __result)
+        {
+            __result = ResolveCategoryPath(__0, 0);
+            return false;
         }
     }
 

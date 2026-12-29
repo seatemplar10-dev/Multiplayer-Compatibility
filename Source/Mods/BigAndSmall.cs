@@ -135,6 +135,7 @@ namespace Multiplayer.Compat
             PatchInvalidateLater();
             PatchStaleCaches();
             PatchInterfaceReadOnly();
+            PatchRotDrawModeNullGuard();
             PatchGeneSaveHook();
             PatchSettlePages();
             PatchAutoPregnancyToggle();
@@ -838,6 +839,27 @@ namespace Multiplayer.Compat
             => pawnCacheGetter != null ? ((IDictionary)pawnCacheGetter())[p] : injectedCacheReader(p);
 
         private static bool PreShedueleForceRegenerate() => !MP.IsInMultiplayer || !MP.InInterface;
+
+        // BigAndSmall.RotDrawModePatch.CurRotDrawModePostfix reads Pawn.BSPawnCache and dereferences
+        // cache.forcedRotDrawMode without a null check. During PawnGenerator.GenerateGenes (e.g. random
+        // book author or pawn generation triggering Notify_GenesChanged -> FacialAnimation -> CurRotDrawMode),
+        // the injected Pawn.BSPawnCache field is still null, throwing NRE and leaving threadStaticCache stale.
+        private static void PatchRotDrawModeNullGuard()
+        {
+            if (injectedCacheReader == null)
+                return;
+            var rotPostfix = AccessTools.DeclaredMethod("BigAndSmall.RotDrawModePatch:CurRotDrawModePostfix");
+            if (rotPostfix == null)
+                return;
+            var rotParams = rotPostfix.GetParameters();
+            if (rotParams.Length < 3 || rotParams[2].ParameterType != typeof(Pawn))
+                return;
+            MpCompat.harmony.Patch(rotPostfix,
+                prefix: new HarmonyMethod(typeof(BigAndSmall), nameof(PreCurRotDrawModePostfix)));
+        }
+
+        private static bool PreCurRotDrawModePostfix(Pawn __2)
+            => __2 != null && injectedCacheReader(__2) != null;
 
         #endregion
 

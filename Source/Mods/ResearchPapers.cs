@@ -747,6 +747,9 @@ namespace Multiplayer.Compat
         private static bool PreFinishProjectPatch(ResearchProjectDef proj, Pawn researcher)
         {
             if (!MP.IsInMultiplayer) return true;
+            // ResearchManager.FinishProject is synced via SyncTemplates transpiler inside the body;
+            // wait for synced command or tick execution instead of running in UI context.
+            if (MP.InInterface) return false;
             var activeFaction = Faction.OfPlayerSilentFail;
             if (!IsRealPlayer(activeFaction)) return false;
 
