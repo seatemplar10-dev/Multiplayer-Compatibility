@@ -129,6 +129,20 @@ namespace Multiplayer.Compat
         private static FieldInfo counterField;
         private static Action<Pawn, IntVec3, Action<int>, Action> startDragging;
 
+        // Achtung 4.1.15 native MP methods (need multifaction PushFaction on pawn.Map so DesignationManager is not Spectator's empty one)
+        private static bool hasNativeMultiplayerTick;
+        private static MethodInfo mpSetModeMethod;
+        private static MethodInfo mpDrainMethod;
+        private static MethodInfo expandThingTargetsMethod;
+        private static MethodInfo expandCellTargetsMethod;
+        private static MethodInfo contractTargetsMethod;
+        private static MethodInfo canUseMethod;
+        private static MethodInfo inAllowedAreaMethod;
+        private static MethodInfo allowedJobMethod;
+        private static bool loggedNativeAchtungMultifaction;
+        private static bool loggedMissingFactionPush;
+        private static bool loggedGrowerHarvestForce;
+
         // Drafting (optional part)
         private static FieldInfo colonistPawnField;
         private static FieldInfo colonistOriginalDraftField;
@@ -145,6 +159,7 @@ namespace Multiplayer.Compat
             PatchForceAction();
             PatchTargetExpansion();
             PatchWorldTick();
+            PatchAchtung4115MultifactionAndHarvest();
             if (LabOff.Row(560))
                 PatchDisabledOptions();
             PatchRuntimeWorkType(mod);
@@ -433,7 +448,7 @@ namespace Multiplayer.Compat
 
         private static void PostWorldComponentTick()
         {
-            if (!MP.IsInMultiplayer || LabOff.Row(443))
+            if (!MP.IsInMultiplayer || LabOff.Row(443) || hasNativeMultiplayerTick)
                 return;
 
             var ticks = Find.TickManager.TicksGame;
@@ -491,16 +506,17 @@ namespace Multiplayer.Compat
         // map data (designationManager etc.), so the pawn's own faction is pushed on its map while the job is grown.
         private static void ExpandJobSeeded(object job, Pawn pawn, int ticks)
         {
+            var map = pawn.Map;
+            var faction = pawn.Faction;
+            var pushed = false;
             // Tools.Expand draws Rand; a fixed seed per tick and pawn keeps every PC on the same numbers.
             Rand.PushState(Gen.HashCombineInt(ticks, pawn.thingIDNumber));
-            var pushed = false;
-            var map = pawn.Map;
             try
             {
                 ResolveFactionPush();
-                if (pushFactionMethod != null)
+                if (pushFactionMethod != null && popFactionMethod != null && faction != null)
                 {
-                    pushFactionMethod.Invoke(null, new object[] { map, pawn.Faction, true });
+                    pushFactionMethod.Invoke(null, new object[] { map, faction, true });
                     pushed = true;
                 }
                 ResetJobCaches(job);
@@ -512,13 +528,209 @@ namespace Multiplayer.Compat
             }
             finally
             {
-                ResetJobCaches(job);
                 if (pushed)
                 {
                     try { popFactionMethod.Invoke(null, new object[] { map }); }
                     catch (Exception e) { Log.Error($"{LogPrefix}PopFaction failed: {e}"); }
                 }
                 Rand.PopState();
+                try { ResetJobCaches(job); }
+                catch (Exception e) { Log.Error($"{LogPrefix}ResetJobCaches failed: {e}"); }
+            }
+        }
+
+        private struct MapFactionPushState
+        {
+            public bool pushed;
+            public Map map;
+        }
+
+        private static void PatchAchtung4115MultifactionAndHarvest()
+        {
+            try
+            {
+                var forcedJobType = AccessTools.TypeByName("AchtungMod.ForcedJob");
+                var updatePlayType = AccessTools.TypeByName("AchtungMod.Game_UpdatePlay_Patch");
+                var mMpTick = updatePlayType == null ? null : AccessTools.DeclaredMethod(updatePlayType, "MultiplayerTick", Type.EmptyTypes);
+                mpSetModeMethod = updatePlayType == null ? null : AccessTools.DeclaredMethod(updatePlayType, "SetMode", new[] { typeof(bool) });
+                mpDrainMethod = updatePlayType == null ? null : AccessTools.DeclaredMethod(updatePlayType, "Drain", new[] { typeof(IEnumerator) });
+                expandThingTargetsMethod = forcedJobType == null ? null : AccessTools.DeclaredMethod(forcedJobType, "ExpandThingTargets", new[] { typeof(Map) });
+                expandCellTargetsMethod = forcedJobType == null ? null : AccessTools.DeclaredMethod(forcedJobType, "ExpandCellTargets", new[] { typeof(Map) });
+                contractTargetsMethod = forcedJobType == null ? null : AccessTools.DeclaredMethod(forcedJobType, "ContractTargets", new[] { typeof(Map) });
+
+                if (mMpTick != null && mpSetModeMethod != null && mpDrainMethod != null
+                    && expandThingTargetsMethod != null && expandCellTargetsMethod != null && contractTargetsMethod != null
+                    && instanceGetter != null && allForcedJobsMethod != null && cancelledField != null && jobPawnField != null)
+                {
+                    MpCompat.harmony.Patch(mMpTick, prefix: new HarmonyMethod(typeof(Achtung), nameof(PreMultiplayerTick)) { priority = Priority.First });
+                    hasNativeMultiplayerTick = true;
+                }
+
+                bool patchedApplyForce = false;
+                var mApplyForce = AccessTools.DeclaredMethod("AchtungMod.ForcedMultiFloatMenuOption:ApplyForceWork");
+                if (mApplyForce != null)
+                {
+                    MpCompat.harmony.Patch(mApplyForce,
+                        prefix: new HarmonyMethod(typeof(Achtung), nameof(PreApplyForceWork)) { priority = Priority.First },
+                        finalizer: new HarmonyMethod(typeof(Achtung), nameof(FinApplyForceWork)) { priority = Priority.Last });
+                    patchedApplyForce = true;
+                }
+
+                bool patchedGrowerCell = false;
+                var forcedExtType = AccessTools.TypeByName("AchtungMod.ForcedExtensions");
+                var mGetCellJob = forcedExtType == null ? null : AccessTools.DeclaredMethod(forcedExtType, "GetCellJob",
+                    new[] { typeof(IntVec3), typeof(Pawn), typeof(WorkGiver_Scanner), typeof(bool), typeof(Thing) });
+                canUseMethod = forcedExtType == null ? null : AccessTools.DeclaredMethod(forcedExtType, "CanUse", new[] { typeof(Pawn), typeof(WorkGiver_Scanner) });
+                inAllowedAreaMethod = forcedExtType == null ? null : AccessTools.DeclaredMethod(forcedExtType, "InAllowedArea", new[] { typeof(Pawn), typeof(IntVec3) });
+                allowedJobMethod = forcedExtType == null ? null : AccessTools.DeclaredMethod(forcedExtType, "AllowedJob", new[] { typeof(Pawn), typeof(Job), typeof(Thing) });
+                if (mGetCellJob != null && canUseMethod != null && inAllowedAreaMethod != null && allowedJobMethod != null)
+                {
+                    MpCompat.harmony.Patch(mGetCellJob, postfix: new HarmonyMethod(typeof(Achtung), nameof(PostGetCellJobGrowerHarvest)));
+                    patchedGrowerCell = true;
+                }
+
+                Log.Message($"{LogPrefix}multifaction ForceWork/MultiplayerTick faction-push + GrowerHarvest forced-cell fix active (mpTick={hasNativeMultiplayerTick}, applyForce={patchedApplyForce}, growerCell={patchedGrowerCell}).");
+            }
+            catch (Exception e)
+            {
+                Log.Warning($"{LogPrefix}multifaction/harvest patch init failed: {e}");
+            }
+        }
+
+        // Achtung 4.1.15's Game_UpdatePlay_Patch.MultiplayerTick runs from TickManager.DoSingleTick without pushing
+        // forcedJob.pawn.Faction onto pawn.Map. In multifaction MP map.designationManager is Spectator's empty manager,
+        // causing ContractTargets to wipe all designated harvest/chop/mine/haul targets every 15 ticks.
+        private static bool PreMultiplayerTick()
+        {
+            bool isActive = MP.IsInMultiplayer;
+            mpSetModeMethod.Invoke(null, new object[] { isActive });
+            if (!isActive)
+                return false;
+
+            int ticks = Find.TickManager.TicksGame;
+            if (ticks % 15 != 0)
+                return false;
+
+            var instance = instanceGetter.Invoke(null, null);
+            if (instance == null || allForcedJobsMethod.Invoke(instance, null) is not Array jobs || jobs.Length == 0)
+                return false;
+
+            ResolveFactionPush();
+            bool hasFactionPush = pushFactionMethod != null && popFactionMethod != null;
+            foreach (var forcedJob in jobs)
+            {
+                if (forcedJob == null || (bool)cancelledField.GetValue(forcedJob))
+                    continue;
+                var pawn = (Pawn)jobPawnField.GetValue(forcedJob);
+                var map = pawn?.Map;
+                if (map == null)
+                    continue;
+
+                var faction = pawn.Faction;
+                if (faction != null && !hasFactionPush)
+                {
+                    if (!loggedMissingFactionPush)
+                    {
+                        loggedMissingFactionPush = true;
+                        Log.Error($"{LogPrefix}skipping MultiplayerTick drain because FactionExtensions.PushFaction/PopFaction could not be resolved.");
+                    }
+                    continue;
+                }
+
+                if (!loggedNativeAchtungMultifaction)
+                {
+                    loggedNativeAchtungMultifaction = true;
+                    Log.Message($"{LogPrefix}MultiplayerTick multifaction faction-push verified hit for {pawn.LabelShort}.");
+                }
+
+                bool pushed = false;
+                Rand.PushState(Gen.HashCombineInt(ticks, pawn.thingIDNumber));
+                try
+                {
+                    if (faction != null)
+                    {
+                        pushFactionMethod.Invoke(null, new object[] { map, faction, true });
+                        pushed = true;
+                    }
+                    ResetJobCaches(forcedJob);
+                    mpDrainMethod.Invoke(null, new object[] { expandThingTargetsMethod.Invoke(forcedJob, new object[] { map }) });
+                    if (!(bool)cancelledField.GetValue(forcedJob))
+                        mpDrainMethod.Invoke(null, new object[] { expandCellTargetsMethod.Invoke(forcedJob, new object[] { map }) });
+                    if (!(bool)cancelledField.GetValue(forcedJob))
+                        mpDrainMethod.Invoke(null, new object[] { contractTargetsMethod.Invoke(forcedJob, new object[] { map }) });
+                }
+                catch (Exception e)
+                {
+                    Log.Error($"{LogPrefix}MultiplayerTick failed for {pawn}: {e}");
+                }
+                finally
+                {
+                    if (pushed)
+                    {
+                        try { popFactionMethod.Invoke(null, new object[] { map }); }
+                        catch (Exception e) { Log.Error($"{LogPrefix}PopFaction failed: {e}"); }
+                    }
+                    Rand.PopState();
+                    try { ResetJobCaches(forcedJob); }
+                    catch (Exception e) { Log.Error($"{LogPrefix}ResetJobCaches failed: {e}"); }
+                }
+            }
+            return false;
+        }
+
+        // MultiplayerSupport.ForceWork(List<Pawn>, ...) executes as a world command with no Map context, so
+        // ApplyForceWork saw Spectator's empty DesignationManager in multifaction MP. Push pawn.Faction on pawn.Map.
+        private static void PreApplyForceWork(Pawn __0, ref MapFactionPushState __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || __0?.Map == null || __0.Faction == null)
+                return;
+            ResolveFactionPush();
+            if (pushFactionMethod == null || popFactionMethod == null)
+                return;
+            pushFactionMethod.Invoke(null, new object[] { __0.Map, __0.Faction, true });
+            __state = new MapFactionPushState { pushed = true, map = __0.Map };
+        }
+
+        private static Exception FinApplyForceWork(Exception __exception, MapFactionPushState __state)
+        {
+            if (__state.pushed && __state.map != null && popFactionMethod != null)
+            {
+                try { popFactionMethod.Invoke(null, new object[] { __state.map }); }
+                catch (Exception e) { Log.Error($"{LogPrefix}FinApplyForceWork PopFaction failed: {e}"); }
+            }
+            return __exception;
+        }
+
+        // ForcedExtensions.GetCellJob calls HasJobOnCell(pawn, cell, ignoreReserve) and JobOnCell(pawn, cell) with
+        // forced=false, which rejects non-autoHarvestable plants (berry bushes, ambrosia) under WorkGiver_GrowerHarvest
+        // and grays out Achtung's lightning bolt. Retry with forced=true for WorkGiver_GrowerHarvest only (both SP & MP).
+        private static void PostGetCellJobGrowerHarvest(IntVec3 __0, Pawn __1, WorkGiver_Scanner __2, bool __3, Thing __4, ref Job __result)
+        {
+            if (__result != null || __1?.Map == null || __2 is not WorkGiver_GrowerHarvest wg)
+                return;
+            var plant = __0.GetPlant(__1.Map);
+            if (plant == null || !plant.HarvestableNow || plant.LifeStage != PlantLifeStage.Mature || !plant.CanYieldNow())
+                return;
+            if (!(bool)canUseMethod.Invoke(null, new object[] { __1, wg })
+                || !(bool)inAllowedAreaMethod.Invoke(null, new object[] { __1, __0 }))
+                return;
+            if (!wg.PotentialWorkCellsGlobal(__1).Contains(__0) || !wg.HasJobOnCell(__1, __0, forced: true))
+                return;
+            if (!__3 && !__1.CanReserve(plant, 1, -1, null, false))
+                return;
+            var job = wg.JobOnCell(__1, __0, forced: true);
+            if (job != null
+                && !job.targetQueueA.NullOrEmpty()
+                && (bool)allowedJobMethod.Invoke(null, new object[] { __1, job, __4 })
+                && __1.CanReach(__0, wg.PathEndMode, Danger.Deadly))
+            {
+                if (!loggedGrowerHarvestForce)
+                {
+                    loggedGrowerHarvestForce = true;
+                    Log.Message($"{LogPrefix}GrowerHarvest forced-cell fallback verified hit.");
+                }
+                __result = job;
             }
         }
 
