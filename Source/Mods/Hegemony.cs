@@ -91,7 +91,7 @@ namespace Multiplayer.Compat
         private static Func<Delegate> wqGetDiagnosticSample;
         private static bool fastWorkQueueReady;
 
-        private const int TerritoryRefreshTicks = 1200;
+        private const int TerritoryRefreshTicks = 2500;
         private static AccessTools.FieldRef<object, float> solverNextCheck;
         private static WeakReference lastSolver = new WeakReference(null);
         private static int nextTerritoryTick;
@@ -168,6 +168,22 @@ namespace Multiplayer.Compat
                 postfix: new HarmonyMethod(typeof(Hegemony), nameof(WarnFeatureDisabled)));
             MpCompat.harmony.Patch(AccessTools.DeclaredPropertyGetter("FactionTerritories2.Diagnostics:Enabled"),
                 prefix: new HarmonyMethod(typeof(Hegemony), nameof(NoDiagnostics)));
+            var perfType = AccessTools.TypeByName("FactionTerritories2.PerformanceMetrics");
+            if (perfType != null)
+            {
+                var perfEnabled = AccessTools.DeclaredPropertyGetter(perfType, "Enabled");
+                if (perfEnabled != null)
+                    MpCompat.harmony.Patch(perfEnabled, prefix: new HarmonyMethod(typeof(Hegemony), nameof(NoDiagnostics)));
+                var perfFlush = AccessTools.DeclaredMethod(perfType, "Flush", new[] { typeof(int) });
+                if (perfFlush != null)
+                    MpCompat.harmony.Patch(perfFlush, prefix: new HarmonyMethod(typeof(Hegemony), nameof(SkipInMultiplayer)));
+                var perfJob2 = AccessTools.DeclaredMethod(perfType, "Job", new[] { typeof(IEnumerator<bool>), typeof(string) });
+                if (perfJob2 != null)
+                    MpCompat.harmony.Patch(perfJob2, prefix: new HarmonyMethod(typeof(Hegemony), nameof(UnwrapMeasuredJob)));
+                var perfJob1 = AccessTools.DeclaredMethod(perfType, "Job", new[] { typeof(IEnumerator<bool>) });
+                if (perfJob1 != null)
+                    MpCompat.harmony.Patch(perfJob1, prefix: new HarmonyMethod(typeof(Hegemony), nameof(UnwrapMeasuredJob)));
+            }
 
             // C1: AI decisions never target a player faction. In MP world ticks Faction.OfPlayer is the Spectator, so
             // without these the AI courts, taxes, invades and raids "the player" through the Spectator.
@@ -685,14 +701,18 @@ namespace Multiplayer.Compat
             }
         }
 
-        // WorldWorkBudget.Process(WorkQueue queue, int steps, double milliseconds) -> exact step-only drain without Stopwatch.GetTimestamp per step.
+        // WorldWorkBudget.Process(WorkQueue queue, int steps, double milliseconds) -> deterministic per-tick step cap without Stopwatch.GetTimestamp.
+        // Without a cap, single-player's 500-step frame cap (guarded by a 0.5-2.0 ms Stopwatch in SP) runs all 500 steps on every world tick in MP.
         private static bool FixedStepBudget(object[] __args, ref int __result)
         {
             if (!MP.IsInMultiplayer)
                 return true;
 
             var queueObj = __args[0];
-            int maxSteps = Math.Max(1, (int)__args[1]);
+            int reqSteps = (int)__args[1];
+            double reqMs = __args.Length > 2 && __args[2] is double d ? d : 1.0;
+            int stepCap = reqMs <= 0.6 ? 24 : (reqMs <= 1.2 ? 32 : 48);
+            int maxSteps = Math.Max(1, Math.Min(reqSteps, stepCap));
             if (!fastWorkQueueReady || queueObj == null || wqGetDiagnosticSample() != null)
             {
                 __result = (int)workQueueProcess(queueObj, maxSteps, 1e9);
@@ -750,7 +770,7 @@ namespace Multiplayer.Compat
         #region F2 territory refresh
 
         // nextCheck == 0 means "refresh now" (initial value, and TerritorySolver.RefreshFealty sets it). Otherwise the
-        // original refreshes every 5 real seconds. Here: -inf = due this call, +inf = not due, refresh every 1200 ticks.
+        // original refreshes every 5 real seconds. Here: -inf = due this call, +inf = not due, refresh every 2500 ticks.
         private static void PreTerritoryUpdate(object __instance, out bool __state)
         {
             __state = false;
@@ -873,6 +893,15 @@ namespace Multiplayer.Compat
                 return true;
 
             __result = false;
+            return false;
+        }
+
+        private static bool UnwrapMeasuredJob(IEnumerator<bool> __0, ref IEnumerator<bool> __result)
+        {
+            if (!MP.IsInMultiplayer)
+                return true;
+
+            __result = __0;
             return false;
         }
 

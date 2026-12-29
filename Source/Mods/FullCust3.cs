@@ -18,6 +18,8 @@ namespace Multiplayer.Compat
     {
         public const string Log3 = "[MPCompat - FULL1127 CU] ";
         static MethodInfo pushM, popM;
+        static Action<Map, Faction, bool> pushFn;
+        static Func<Map, Faction> popFn;
 
         /// <summary>Lowest loadID player faction that is not the MP spectator; null outside multiplayer or when none.</summary>
         public static Faction LowestRealPlayerIfSpectator(Faction f) => IsSpectator(f) ? LowestRealPlayer() : f;
@@ -71,19 +73,29 @@ namespace Multiplayer.Compat
         public static void Push(Map map, Faction f)
         {
             if (!MP.IsInMultiplayer || f == null) return;
-            if (pushM == null)
+            if (pushFn == null && pushM == null)
             {
                 var t = AccessTools.TypeByName("Multiplayer.Client.Factions.FactionExtensions");
                 pushM = AccessTools.Method(t, "PushFaction", new[] { typeof(Map), typeof(Faction), typeof(bool) });
                 popM = AccessTools.Method(t, "PopFaction", new[] { typeof(Map) });
+                if (pushM != null)
+                {
+                    try { pushFn = AccessTools.MethodDelegate<Action<Map, Faction, bool>>(pushM); } catch { }
+                }
+                if (popM != null)
+                {
+                    try { popFn = AccessTools.MethodDelegate<Func<Map, Faction>>(popM); } catch { }
+                }
             }
-            pushM.Invoke(null, new object[] { map, f, true });
+            if (pushFn != null) pushFn(map, f, true);
+            else pushM.Invoke(null, new object[] { map, f, true });
         }
 
         public static void Pop(Map map)
         {
             if (!MP.IsInMultiplayer) return;
-            popM?.Invoke(null, new object[] { map });
+            if (popFn != null) popFn(map);
+            else popM?.Invoke(null, new object[] { map });
         }
 
         static Type mapCompType;

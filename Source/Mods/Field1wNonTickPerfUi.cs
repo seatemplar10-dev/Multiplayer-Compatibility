@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Text;
+using System.Threading;
 using HarmonyLib;
 using RimWorld;
 using UnityEngine;
@@ -1163,6 +1164,10 @@ namespace Multiplayer.Compat
         private static FieldInfo fSummaryTable;
         private static PropertyInfo pTableNumRows;
         private static MethodInfo mTableDraw;
+        private static Func<object, object> summaryTableGetter;
+        private static Func<object, int> tableNumRowsGetter;
+        private static Action<object, Rect> tableDrawFn;
+        private static FastInvokeHandler tableDrawHandler;
 
         public AuditMoodyPerf(ModContentPack mod)
         {
@@ -1243,6 +1248,11 @@ namespace Multiplayer.Compat
                     mTableDraw = tableT == null ? null : AccessTools.DeclaredMethod(tableT, "Draw", new[] { typeof(Rect) });
                     if (mSumDraw != null && fSummaryTable != null && pTableNumRows != null && mTableDraw != null)
                     {
+                        summaryTableGetter = FastField.MakeGetter<object>(fSummaryTable);
+                        var mNumRows = pTableNumRows.GetGetMethod(true);
+                        if (mNumRows != null) tableNumRowsGetter = FastField.MakeInstanceFunc0<int>(mNumRows);
+                        tableDrawFn = FastField.MakeInstanceAction1<Rect>(mTableDraw);
+                        if (tableDrawFn == null) tableDrawHandler = MethodInvoker.GetHandler(mTableDraw);
                         MpCompat.harmony.Patch(mSumDraw,
                             prefix: new HarmonyMethod(typeof(AuditMoodyPerf), nameof(PreSummaryDraw)) { priority = Priority.First },
                             postfix: new HarmonyMethod(typeof(AuditMoodyPerf), nameof(PostSummaryDraw)) { priority = Priority.Last });
@@ -1390,19 +1400,21 @@ namespace Multiplayer.Compat
             if (cur == null || cur.type == EventType.Layout)
                 return false; // Moody uses fixed Rects, never GUILayout -> kills 12.1 ms DrawsNothing!
 
-            object table = fSummaryTable.GetValue(__instance);
+            object table = summaryTableGetter != null ? summaryTableGetter(__instance) : fSummaryTable.GetValue(__instance);
             if (table == null) return true;
 
             int frame = Time.frameCount;
             int selHash = ComputeSelectionHash();
-            int numRows = (int)pTableNumRows.GetValue(table);
+            int numRows = tableNumRowsGetter != null ? tableNumRowsGetter(table) : (int)pTableNumRows.GetValue(table);
 
             bool selChanged = selHash != summaryLastSelectionHash;
             bool clickEvent = cur.type == EventType.MouseDown || cur.type == EventType.MouseUp;
 
             if (!summaryDirty && !selChanged && !clickEvent && numRows > 0 && frame >= summaryLastBuildFrame && frame - summaryLastBuildFrame < 15)
             {
-                mTableDraw.Invoke(table, new object[] { contentRect });
+                if (tableDrawFn != null) tableDrawFn(table, contentRect);
+                else if (tableDrawHandler != null) tableDrawHandler(table, contentRect);
+                else mTableDraw.Invoke(table, new object[] { contentRect });
                 return false;
             }
 
@@ -1495,6 +1507,9 @@ namespace Multiplayer.Compat
 
         private static Game cachedGame;
         private static readonly Dictionary<int, Entry> cache = new Dictionary<int, Entry>(32);
+        private static int lastFrame = -1;
+        private static Pawn lastPawn;
+        private static bool lastShows;
 
         public AuditMim40kShowsTabPerf(ModContentPack mod)
         {
@@ -1526,12 +1541,21 @@ namespace Multiplayer.Compat
         {
             cache.Clear();
             cachedGame = null;
+            lastFrame = -1;
+            lastPawn = null;
         }
 
         private static void PostInvalidate(Pawn pawn)
         {
             if (pawn != null)
+            {
                 cache.Remove(pawn.thingIDNumber);
+                if (ReferenceEquals(pawn, lastPawn))
+                {
+                    lastFrame = -1;
+                    lastPawn = null;
+                }
+            }
         }
 
         private static bool PreShowsTab(Pawn pawn, ref bool __result, out bool __state)
@@ -1541,10 +1565,19 @@ namespace Multiplayer.Compat
             if (!UnityData.IsInMainThread) return true;
 
             Game g = Current.Game;
+            int frame = Time.frameCount;
+            if (frame == lastFrame && ReferenceEquals(pawn, lastPawn) && ReferenceEquals(g, cachedGame))
+            {
+                __result = lastShows;
+                return false;
+            }
+
             if (!ReferenceEquals(g, cachedGame))
             {
                 cache.Clear();
                 cachedGame = g;
+                lastFrame = -1;
+                lastPawn = null;
             }
 
             int tick = Find.TickManager?.TicksGame ?? 0;
@@ -1559,6 +1592,9 @@ namespace Multiplayer.Compat
                 && rt >= e.realTime && rt - e.realTime < 0.5f)
             {
                 __result = e.shows;
+                lastFrame = frame;
+                lastPawn = pawn;
+                lastShows = e.shows;
                 return false;
             }
 
@@ -1578,6 +1614,118 @@ namespace Multiplayer.Compat
                 dead = pawn.Dead,
                 playerControlled = pawn.IsPlayerControlled
             };
+            lastFrame = Time.frameCount;
+            lastPawn = pawn;
+            lastShows = __result;
+        }
+    }
+
+    // =========================================================================
+    // 13. SquishyMelee (local.gunrecoil.melee)
+    //     MotionEngine.get_AnyActive takes lock(sync) on every pawn draw across
+    //     Waylith's parallel render threads (~85.5 ms Monitor.Enter_Slowpath)
+    //     even when idle. Lock-free seqlock/epoch fast-path skips the lock when
+    //     no Play() is in flight and the last locked read returned empty.
+    // =========================================================================
+    [MpCompatFor("local.gunrecoil.melee")]
+    public class AuditSquishyMeleePerf
+    {
+        private sealed class EmptyState
+        {
+            public readonly long Epoch;
+            public readonly Game Game;
+            public EmptyState(long epoch, Game game) { Epoch = epoch; Game = game; }
+        }
+
+        private static long playEpoch = 1;
+        private static int activePlays;
+        private static EmptyState emptyState;
+
+        public AuditSquishyMeleePerf(ModContentPack mod)
+        {
+            try
+            {
+                var meType = AccessTools.TypeByName("SquishyMelee.MotionEngine");
+                if (meType == null) return;
+                var mAnyActive = AccessTools.DeclaredPropertyGetter(meType, "AnyActive");
+                var mPlays = AccessTools.GetDeclaredMethods(meType).FindAll(m => m.Name == "Play");
+                if (mAnyActive == null || mPlays.Count == 0)
+                {
+                    Log.Warning("[MPCompat - FIELD1w TPS] SquishyMelee MotionEngine.AnyActive or Play not found; skipping lock-free fast-path.");
+                    return;
+                }
+
+                MpCompat.harmony.Patch(mAnyActive,
+                    prefix: new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(PreAnyActive)) { priority = Priority.First },
+                    postfix: new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(PostAnyActive)) { priority = Priority.Last });
+
+                var prePlay = new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(PrePlay)) { priority = Priority.First };
+                var finPlay = new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(FinalizerPlay)) { priority = Priority.Last };
+                for (int i = 0; i < mPlays.Count; i++)
+                    MpCompat.harmony.Patch(mPlays[i], prefix: prePlay, finalizer: finPlay);
+
+                var mClear = AccessTools.DeclaredMethod(meType, "Clear");
+                if (mClear != null)
+                    MpCompat.harmony.Patch(mClear, postfix: new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(Invalidate)));
+
+                var mClearAll = AccessTools.DeclaredMethod(typeof(MemoryUtility), nameof(MemoryUtility.ClearAllMapsAndWorld));
+                if (mClearAll != null)
+                    MpCompat.harmony.Patch(mClearAll, postfix: new HarmonyMethod(typeof(AuditSquishyMeleePerf), nameof(Invalidate)));
+
+                Log.Message($"[MPCompat - FIELD1w TPS] SquishyMelee lock-free idle AnyActive fast-path active ({mPlays.Count} Play overload(s)).");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] SquishyMelee perf hook failed: " + ex.Message);
+            }
+        }
+
+        private static void Invalidate()
+        {
+            Interlocked.Increment(ref playEpoch);
+            Volatile.Write(ref emptyState, null);
+        }
+
+        private static void PrePlay()
+        {
+            Interlocked.Increment(ref activePlays);
+            Volatile.Write(ref emptyState, null);
+            Interlocked.Increment(ref playEpoch);
+        }
+
+        private static Exception FinalizerPlay(Exception __exception)
+        {
+            Interlocked.Increment(ref playEpoch);
+            Volatile.Write(ref emptyState, null);
+            Interlocked.Decrement(ref activePlays);
+            return __exception;
+        }
+
+        private static bool PreAnyActive(ref bool __result, out long __state)
+        {
+            __state = 0;
+            if (Volatile.Read(ref activePlays) == 0)
+            {
+                long ep = Volatile.Read(ref playEpoch);
+                var st = Volatile.Read(ref emptyState);
+                if (st != null && st.Epoch == ep && ReferenceEquals(st.Game, Current.Game)
+                    && Volatile.Read(ref activePlays) == 0 && Volatile.Read(ref playEpoch) == ep)
+                {
+                    __result = false;
+                    return false;
+                }
+                __state = ep;
+            }
+            return true;
+        }
+
+        private static void PostAnyActive(bool __result, long __state)
+        {
+            if (__result || __state == 0) return;
+            if (Volatile.Read(ref activePlays) != 0 || Volatile.Read(ref playEpoch) != __state) return;
+            Volatile.Write(ref emptyState, new EmptyState(__state, Current.Game));
+            if (Volatile.Read(ref activePlays) != 0 || Volatile.Read(ref playEpoch) != __state)
+                Volatile.Write(ref emptyState, null);
         }
     }
 }

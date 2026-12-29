@@ -30,6 +30,8 @@ namespace Multiplayer.Compat
         static bool clockLogged, clockLookupDone, idsLookupDone;
         static MethodInfo asyncWorldTimeGet, worldCompGet;
         static FieldInfo worldTicksField, factionDataField;
+        static FastInvokeHandler worldCompGetHandler;
+        static Func<object, IDictionary> factionDataGetter;
         /// <summary>Known-false switch for the D2 only: the loop also runs the body for the spectator (the 525 arm must FAIL with it). Never set in the game.</summary>
         internal static bool testIncludeSpectator;
         /// <summary>Row 528: the component tick resets the fire counter only when the last fire tick is more than this many world ticks old.</summary>
@@ -135,9 +137,11 @@ namespace Multiplayer.Compat
                 // AccessTools.Field(string) throws NullReferenceException when the type is missing, so each lookup gets its own try
                 try { worldCompGet = AccessTools.Method("Multiplayer.Client.Multiplayer:get_WorldComp"); } catch (Exception) { worldCompGet = null; }
                 try { factionDataField = AccessTools.Field("Multiplayer.Client.MultiplayerWorldComp:factionData"); } catch (Exception) { factionDataField = null; }
+                if (worldCompGet != null) worldCompGetHandler = MethodInvoker.GetHandler(worldCompGet);
+                factionDataGetter = FastField.MakeGetter<IDictionary>(factionDataField);
             }
-            var world = worldCompGet?.Invoke(null, null);
-            var data = world == null ? null : factionDataField?.GetValue(world) as IDictionary;
+            var world = worldCompGetHandler != null ? worldCompGetHandler(null) : worldCompGet?.Invoke(null, null);
+            var data = world == null ? null : (factionDataGetter != null ? factionDataGetter(world) : factionDataField?.GetValue(world) as IDictionary);
             if (data != null) foreach (var k in data.Keys) ids.Add((int)k);
             return ids;
         }
@@ -158,17 +162,32 @@ namespace Multiplayer.Compat
         }
 
         static MethodInfo pushM, popM;
+        static Action<Map, Faction, bool> pushFn;
+        static Func<Map, Faction> popFn;
         static void DefaultPush(Faction f)
         {
-            if (pushM == null)
+            if (pushFn == null && pushM == null)
             {
                 var t = AccessTools.TypeByName("Multiplayer.Client.Factions.FactionExtensions");
                 pushM = AccessTools.Method(t, "PushFaction", new[] { typeof(Map), typeof(Faction), typeof(bool) });
                 popM = AccessTools.Method(t, "PopFaction", new[] { typeof(Map) });
+                if (pushM != null)
+                {
+                    try { pushFn = AccessTools.MethodDelegate<Action<Map, Faction, bool>>(pushM); } catch { }
+                }
+                if (popM != null)
+                {
+                    try { popFn = AccessTools.MethodDelegate<Func<Map, Faction>>(popM); } catch { }
+                }
             }
-            pushM.Invoke(null, new object[] { null, f, true });
+            if (pushFn != null) pushFn(null, f, true);
+            else pushM.Invoke(null, new object[] { null, f, true });
         }
-        static void DefaultPop() => popM.Invoke(null, new object[] { null });
+        static void DefaultPop()
+        {
+            if (popFn != null) popFn(null);
+            else popM.Invoke(null, new object[] { null });
+        }
 
         /// <summary>Runs <paramref name="body"/> once per faction, each under PushFaction(force) / PopFaction. Returns false when there is nothing to loop.</summary>
         internal static bool RunPerFaction(Action<Faction> body)

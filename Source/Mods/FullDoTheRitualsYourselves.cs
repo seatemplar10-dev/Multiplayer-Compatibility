@@ -32,6 +32,24 @@ namespace Multiplayer.Compat
         private static PropertyInfo pAutoInstance;
         private static FieldInfo fExtraDatas, fNextRitualTick;
         private static MethodInfo mGetExtraData, mGetRitualPolicy, mAutoTick;
+        private static Func<object, IDictionary> gExtraDatas;
+        private static Action<object, IDictionary> sExtraDatas;
+        private static Func<object, int> gNextRitualTick;
+        private static Action<object, int> sNextRitualTick;
+        private static FastInvokeHandler autoTickHandler;
+        private static FastInvokeHandler autoInstanceGetter;
+        private static ConstructorInfo extraDatasDictCtor;
+        private static RimWorld.Planet.World cachedAutoWorld;
+        private static object cachedAutoComp;
+        private static readonly List<Faction> tickFactionsBuf = new List<Faction>(8);
+
+        internal sealed class DtryLiveSlot
+        {
+            public int nextRitualTick;
+            public IDictionary extraDatas;
+        }
+
+        internal static bool CanFastSwap => extraDatasDictCtor != null && fExtraDatas != null && fNextRitualTick != null;
 
         // RitualExtraData fields
         private static FieldInfo fAutoStart, fPolicyId, fNextCheckTick, fRitualSpot, fRoles;
@@ -95,6 +113,15 @@ namespace Multiplayer.Compat
             mGetExtraData = AccessTools.DeclaredMethod(wcAutoType, "GetRitualExtraData", new[] { typeof(int) });
             mGetRitualPolicy = AccessTools.DeclaredMethod(wcAutoType, "GetRitualPolicy", new[] { typeof(int) });
             mAutoTick = AccessTools.DeclaredMethod(wcAutoType, "WorldComponentTick");
+
+            gExtraDatas = FastField.MakeGetter<IDictionary>(fExtraDatas);
+            sExtraDatas = FastField.MakeSetter<IDictionary>(fExtraDatas);
+            gNextRitualTick = FastField.MakeGetter<int>(fNextRitualTick);
+            sNextRitualTick = FastField.MakeSetter<int>(fNextRitualTick);
+            extraDatasDictCtor = fExtraDatas?.FieldType.GetConstructor(Type.EmptyTypes);
+            var mAutoInst = pAutoInstance?.GetGetMethod(true);
+            if (mAutoInst != null) autoInstanceGetter = MethodInvoker.GetHandler(mAutoInst);
+            if (mAutoTick != null) autoTickHandler = MethodInvoker.GetHandler(mAutoTick);
 
             fAutoStart = AccessTools.Field(extraDataType, "autoStart");
             fPolicyId = AccessTools.Field(extraDataType, "policyID");
@@ -281,7 +308,21 @@ namespace Multiplayer.Compat
         internal static bool IsRealPlayer(Faction f)
             => f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f, TribalsEraStore.Spectator());
 
-        private static object GetAutoComp() => pAutoInstance?.GetValue(null);
+        internal static object GetAutoComp()
+        {
+            var world = Find.World;
+            if (world == null) return null;
+            if (ReferenceEquals(world, cachedAutoWorld) && cachedAutoComp != null)
+                return cachedAutoComp;
+            object comp = autoInstanceGetter != null ? autoInstanceGetter(null) : pAutoInstance?.GetValue(null);
+            if (comp != null)
+            {
+                cachedAutoWorld = world;
+                cachedAutoComp = comp;
+            }
+            return comp;
+        }
+
         private static object GetPolicyComp() => pPolicyInstance?.GetValue(null);
 
         private static bool IsUiContext() => MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand;
@@ -299,31 +340,48 @@ namespace Multiplayer.Compat
         private static bool PreWorldComponentTick(object __instance)
         {
             if (!MP.IsInMultiplayer || inTick) return true;
+            // WorldComponent_AutoRituals.WorldComponentTick returns immediately when TicksGame % 10 != 0.
+            if (Find.TickManager == null || Find.TickManager.TicksGame % 10 != 0) return false;
             var mpComp = GameComponent_DtryMp.Instance;
             if (mpComp == null || Find.World == null || Find.World.factionManager == null) return false;
 
-            var factions = Find.World.factionManager.AllFactionsListForReading
-                .Where(IsRealPlayer)
-                .OrderBy(f => f.loadID)
-                .ToList();
-
-            for (int i = 0; i < factions.Count; i++)
+            tickFactionsBuf.Clear();
+            try
             {
-                var f = factions[i];
-                FullCust3.Push(null, f);
-                inTick = true;
-                try
+                var allFactions = Find.World.factionManager.AllFactionsListForReading;
+                var spec = TribalsEraStore.Spectator();
+                for (int i = 0; i < allFactions.Count; i++)
                 {
-                    TribalsEraStore.Ensure();
-                    mpComp.SwapToFaction(f);
-                    mAutoTick?.Invoke(__instance, null);
-                    mpComp.FlushActiveFaction();
+                    var f = allFactions[i];
+                    if (f != null && f.IsPlayer && !TribalsEraStore.IsSpectator(f, spec))
+                        tickFactionsBuf.Add(f);
                 }
-                finally
+                if (tickFactionsBuf.Count > 1)
+                    tickFactionsBuf.Sort((a, b) => a.loadID.CompareTo(b.loadID));
+
+                for (int i = 0; i < tickFactionsBuf.Count; i++)
                 {
-                    inTick = false;
-                    FullCust3.Pop(null);
+                    var f = tickFactionsBuf[i];
+                    FullCust3.Push(null, f);
+                    inTick = true;
+                    try
+                    {
+                        TribalsEraStore.Ensure();
+                        mpComp.SwapToFaction(f);
+                        if (autoTickHandler != null) autoTickHandler(__instance);
+                        else mAutoTick?.Invoke(__instance, null);
+                        mpComp.FlushActiveFaction();
+                    }
+                    finally
+                    {
+                        inTick = false;
+                        FullCust3.Pop(null);
+                    }
                 }
+            }
+            finally
+            {
+                tickFactionsBuf.Clear();
             }
             return false;
         }
@@ -988,42 +1046,111 @@ namespace Multiplayer.Compat
 
         // ---- Live WorldComponent <-> Per-Faction Store Helpers ----
 
+        internal static int GetAutoNextTick(object autoComp)
+            => gNextRitualTick != null ? gNextRitualTick(autoComp) : (int)fNextRitualTick.GetValue(autoComp);
+
+        internal static IDictionary GetAutoExtraDatas(object autoComp)
+            => gExtraDatas != null ? gExtraDatas(autoComp) : fExtraDatas.GetValue(autoComp) as IDictionary;
+
+        internal static void SetAutoState(object autoComp, int nextTick, IDictionary dict)
+        {
+            if (sNextRitualTick != null) sNextRitualTick(autoComp, nextTick);
+            else fNextRitualTick.SetValue(autoComp, nextTick);
+            if (dict != null)
+            {
+                if (sExtraDatas != null) sExtraDatas(autoComp, dict);
+                else fExtraDatas.SetValue(autoComp, dict);
+            }
+        }
+
+        internal static IDictionary CreateEmptyExtraDict()
+            => extraDatasDictCtor?.Invoke(null) as IDictionary;
+
+        internal static DtryLiveSlot MaterializeSlot(DtryFactionRecord rec)
+        {
+            var dict = CreateEmptyExtraDict();
+            var slot = new DtryLiveSlot
+            {
+                nextRitualTick = rec != null ? rec.nextRitualTick : 0,
+                extraDatas = dict
+            };
+            if (dict != null && rec?.entries != null)
+            {
+                for (int i = 0; i < rec.entries.Count; i++)
+                {
+                    var e = rec.entries[i];
+                    if (e == null) continue;
+                    var ex = Activator.CreateInstance(extraDataType);
+                    fAutoStart.SetValue(ex, e.autoStart);
+                    fPolicyId.SetValue(ex, e.policyID);
+                    fNextCheckTick.SetValue(ex, e.nextCheckTick);
+                    fRitualSpot.SetValue(ex, e.ritualSpot);
+                    var roles = new Dictionary<string, List<Pawn>>();
+                    int n = Math.Min(e.roleKeys.Count, e.rolePawns.Count);
+                    for (int j = 0; j < n; j++)
+                    {
+                        var pl = e.rolePawns[j]?.pawns ?? new List<Pawn>();
+                        pl.RemoveAll(p => p == null || p.Destroyed);
+                        if (!e.roleKeys[j].NullOrEmpty())
+                            roles[e.roleKeys[j]] = new List<Pawn>(pl);
+                    }
+                    fRoles.SetValue(ex, roles);
+                    dict[e.ritualId] = ex;
+                }
+            }
+            return slot;
+        }
+
+        internal static void SnapshotDictToRecord(int nextTick, IDictionary dict, DtryFactionRecord rec)
+        {
+            if (rec == null || !Active) return;
+            rec.nextRitualTick = nextTick;
+            rec.entries.Clear();
+            if (dict == null || dict.Count == 0) return;
+            var keys = new List<int>(dict.Count);
+            foreach (var k in dict.Keys) keys.Add((int)k);
+            keys.Sort();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                int rid = keys[i];
+                var ex = dict[rid];
+                if (ex == null) continue;
+                var entry = new DtryExtraRecord
+                {
+                    ritualId = rid,
+                    autoStart = (bool)fAutoStart.GetValue(ex),
+                    policyID = (int)fPolicyId.GetValue(ex),
+                    nextCheckTick = (int)fNextCheckTick.GetValue(ex),
+                    ritualSpot = fRitualSpot.GetValue(ex) as Thing
+                };
+                if (fRoles.GetValue(ex) is Dictionary<string, List<Pawn>> roles)
+                {
+                    foreach (var kv in roles.OrderBy(x => x.Key, StringComparer.Ordinal))
+                    {
+                        var clean = new List<Pawn>();
+                        if (kv.Value != null)
+                        {
+                            for (int j = 0; j < kv.Value.Count; j++)
+                            {
+                                var p = kv.Value[j];
+                                if (p != null && !p.Destroyed)
+                                    clean.Add(p);
+                            }
+                        }
+                        entry.roleKeys.Add(kv.Key);
+                        entry.rolePawns.Add(new DtryPawnList { pawns = clean });
+                    }
+                }
+                rec.entries.Add(entry);
+            }
+        }
+
         internal static void SnapshotLiveAutoComp(DtryFactionRecord rec)
         {
             if (rec == null || !Active) return;
             var autoComp = GetAutoComp();
             if (autoComp == null) return;
-            rec.nextRitualTick = (int)fNextRitualTick.GetValue(autoComp);
-            rec.entries.Clear();
-            if (fExtraDatas.GetValue(autoComp) is IDictionary dict)
-            {
-                var keys = new List<int>();
-                foreach (var k in dict.Keys) keys.Add((int)k);
-                keys.Sort();
-                for (int i = 0; i < keys.Count; i++)
-                {
-                    int rid = keys[i];
-                    var ex = dict[rid];
-                    if (ex == null) continue;
-                    var entry = new DtryExtraRecord
-                    {
-                        ritualId = rid,
-                        autoStart = (bool)fAutoStart.GetValue(ex),
-                        policyID = (int)fPolicyId.GetValue(ex),
-                        nextCheckTick = (int)fNextCheckTick.GetValue(ex),
-                        ritualSpot = fRitualSpot.GetValue(ex) as Thing
-                    };
-                    if (fRoles.GetValue(ex) is Dictionary<string, List<Pawn>> roles)
-                    {
-                        foreach (var kv in roles.OrderBy(x => x.Key, StringComparer.Ordinal))
-                        {
-                            entry.roleKeys.Add(kv.Key);
-                            entry.rolePawns.Add(new DtryPawnList { pawns = kv.Value != null ? new List<Pawn>(kv.Value) : new List<Pawn>() });
-                        }
-                    }
-                    rec.entries.Add(entry);
-                }
-            }
+            SnapshotDictToRecord(GetAutoNextTick(autoComp), GetAutoExtraDatas(autoComp), rec);
         }
 
         internal static void LoadLiveAutoComp(DtryFactionRecord rec)
@@ -1031,8 +1158,8 @@ namespace Multiplayer.Compat
             if (!Active) return;
             var autoComp = GetAutoComp();
             if (autoComp == null) return;
-            fNextRitualTick.SetValue(autoComp, rec != null ? rec.nextRitualTick : 0);
-            var dict = fExtraDatas.GetValue(autoComp) as IDictionary;
+            SetAutoState(autoComp, rec != null ? rec.nextRitualTick : 0, null);
+            var dict = GetAutoExtraDatas(autoComp);
             if (dict == null) return;
             dict.Clear();
             if (rec?.entries == null) return;
@@ -1071,6 +1198,9 @@ namespace Multiplayer.Compat
             inAutoRitualsDraw = false;
             inAssignRoleCtor = false;
             inDtrySwap = false;
+            cachedAutoWorld = null;
+            cachedAutoComp = null;
+            tickFactionsBuf.Clear();
             extraToRitualId.Clear();
             policyEditBuffers.Clear();
             GameComponent_DtryMp.Instance = null;
@@ -1131,11 +1261,23 @@ namespace Multiplayer.Compat
         public static GameComponent_DtryMp Instance;
 
         private SortedDictionary<int, DtryFactionRecord> records = new SortedDictionary<int, DtryFactionRecord>();
+        private readonly Dictionary<int, FullDoTheRitualsYourselves.DtryLiveSlot> liveSlots =
+            new Dictionary<int, FullDoTheRitualsYourselves.DtryLiveSlot>();
+        private IDictionary spectatorEmptyDict;
+        private object boundAutoComp;
         private int activeFactionId = -1;
 
         public GameComponent_DtryMp(Game game)
         {
             Instance = this;
+        }
+
+        private void ResetLiveBinding()
+        {
+            liveSlots.Clear();
+            spectatorEmptyDict = null;
+            boundAutoComp = null;
+            activeFactionId = -1;
         }
 
         private DtryFactionRecord GetOrCreate(int factionId)
@@ -1152,14 +1294,50 @@ namespace Multiplayer.Compat
         {
             if (!FullDoTheRitualsYourselves.Active || !MP.IsInMultiplayer || activeFactionId < 0) return;
             if (TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator())) return;
-            FullDoTheRitualsYourselves.SnapshotLiveAutoComp(GetOrCreate(activeFactionId));
+
+            if (!FullDoTheRitualsYourselves.CanFastSwap)
+            {
+                FullDoTheRitualsYourselves.SnapshotLiveAutoComp(GetOrCreate(activeFactionId));
+                return;
+            }
+
+            var autoComp = FullDoTheRitualsYourselves.GetAutoComp();
+            if (autoComp == null || !ReferenceEquals(autoComp, boundAutoComp)) return;
+            if (!liveSlots.TryGetValue(activeFactionId, out var slot) || slot == null)
+            {
+                slot = new FullDoTheRitualsYourselves.DtryLiveSlot();
+                liveSlots[activeFactionId] = slot;
+            }
+            slot.nextRitualTick = FullDoTheRitualsYourselves.GetAutoNextTick(autoComp);
+            var liveDict = FullDoTheRitualsYourselves.GetAutoExtraDatas(autoComp);
+            if (liveDict != null && !ReferenceEquals(liveDict, spectatorEmptyDict))
+                slot.extraDatas = liveDict;
+        }
+
+        private void FlushAllLiveSlotsToRecords()
+        {
+            if (liveSlots.Count == 0) return;
+            var spec = TribalsEraStore.Spectator();
+            var ids = new List<int>(liveSlots.Count);
+            foreach (var fid in liveSlots.Keys)
+                ids.Add(fid);
+            ids.Sort();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                int fid = ids[i];
+                if (fid < 0 || TribalsEraStore.IsSpectatorId(fid, spec)) continue;
+                var slot = liveSlots[fid];
+                if (slot != null)
+                    FullDoTheRitualsYourselves.SnapshotDictToRecord(slot.nextRitualTick, slot.extraDatas, GetOrCreate(fid));
+            }
         }
 
         internal void EnsureActiveFaction(Faction f)
         {
             if (!FullDoTheRitualsYourselves.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (!FullDoTheRitualsYourselves.IsRealPlayer(f)) return;
-            if (activeFactionId != f.loadID)
+            var autoComp = FullDoTheRitualsYourselves.GetAutoComp();
+            if (activeFactionId != f.loadID || !ReferenceEquals(autoComp, boundAutoComp))
                 SwapToFaction(f);
         }
 
@@ -1167,21 +1345,69 @@ namespace Multiplayer.Compat
         {
             if (!FullDoTheRitualsYourselves.Active || !MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return;
             if (FullDoTheRitualsYourselves.InSwap) return;
+
+            var autoComp = FullDoTheRitualsYourselves.GetAutoComp();
+            if (autoComp == null) return;
+
+            int targetId = FullDoTheRitualsYourselves.IsRealPlayer(newFaction) ? newFaction.loadID : -1;
+            if (targetId == activeFactionId && ReferenceEquals(autoComp, boundAutoComp))
+                return;
+
             FullDoTheRitualsYourselves.InSwap = true;
             try
             {
-                if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator()))
-                    FullDoTheRitualsYourselves.SnapshotLiveAutoComp(GetOrCreate(activeFactionId));
-
-                if (!FullDoTheRitualsYourselves.IsRealPlayer(newFaction))
+                if (!FullDoTheRitualsYourselves.CanFastSwap)
                 {
-                    activeFactionId = -1;
-                    FullDoTheRitualsYourselves.LoadLiveAutoComp(null);
+                    if (activeFactionId >= 0 && ReferenceEquals(autoComp, boundAutoComp)
+                        && !TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator()))
+                        FullDoTheRitualsYourselves.SnapshotLiveAutoComp(GetOrCreate(activeFactionId));
+
+                    boundAutoComp = autoComp;
+                    if (targetId < 0)
+                    {
+                        activeFactionId = -1;
+                        FullDoTheRitualsYourselves.LoadLiveAutoComp(null);
+                        return;
+                    }
+                    activeFactionId = targetId;
+                    FullDoTheRitualsYourselves.LoadLiveAutoComp(GetOrCreate(activeFactionId));
                     return;
                 }
 
-                activeFactionId = newFaction.loadID;
-                FullDoTheRitualsYourselves.LoadLiveAutoComp(GetOrCreate(activeFactionId));
+                // O(1) reference swap: save outgoing faction's live nextRitualTick + dictionary reference without copying.
+                if (activeFactionId >= 0 && ReferenceEquals(autoComp, boundAutoComp)
+                    && !TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator()))
+                {
+                    if (!liveSlots.TryGetValue(activeFactionId, out var prevSlot) || prevSlot == null)
+                    {
+                        prevSlot = new FullDoTheRitualsYourselves.DtryLiveSlot();
+                        liveSlots[activeFactionId] = prevSlot;
+                    }
+                    prevSlot.nextRitualTick = FullDoTheRitualsYourselves.GetAutoNextTick(autoComp);
+                    var liveDict = FullDoTheRitualsYourselves.GetAutoExtraDatas(autoComp);
+                    if (liveDict != null && !ReferenceEquals(liveDict, spectatorEmptyDict))
+                        prevSlot.extraDatas = liveDict;
+                }
+
+                boundAutoComp = autoComp;
+
+                if (targetId < 0)
+                {
+                    activeFactionId = -1;
+                    spectatorEmptyDict ??= FullDoTheRitualsYourselves.CreateEmptyExtraDict();
+                    if (spectatorEmptyDict != null && spectatorEmptyDict.Count > 0)
+                        spectatorEmptyDict.Clear();
+                    FullDoTheRitualsYourselves.SetAutoState(autoComp, 0, spectatorEmptyDict);
+                    return;
+                }
+
+                activeFactionId = targetId;
+                if (!liveSlots.TryGetValue(targetId, out var nextSlot) || nextSlot?.extraDatas == null)
+                {
+                    nextSlot = FullDoTheRitualsYourselves.MaterializeSlot(GetOrCreate(targetId));
+                    liveSlots[targetId] = nextSlot;
+                }
+                FullDoTheRitualsYourselves.SetAutoState(autoComp, nextSlot.nextRitualTick, nextSlot.extraDatas);
             }
             finally
             {
@@ -1194,13 +1420,18 @@ namespace Multiplayer.Compat
             var spec = TribalsEraStore.Spectator();
             var bad = records.Keys.Where(id => TribalsEraStore.IsSpectatorId(id, spec)).ToList();
             for (int i = 0; i < bad.Count; i++) records.Remove(bad[i]);
+            var badLive = liveSlots.Keys.Where(id => TribalsEraStore.IsSpectatorId(id, spec)).ToList();
+            for (int i = 0; i < badLive.Count; i++) liveSlots.Remove(badLive[i]);
             if (activeFactionId >= 0 && TribalsEraStore.IsSpectatorId(activeFactionId, spec))
+            {
                 activeFactionId = -1;
+                boundAutoComp = null;
+            }
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void LoadedGame() { base.LoadedGame(); Instance = this; StripSpectator(); activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; StripSpectator(); activeFactionId = -1; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; ResetLiveBinding(); SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void LoadedGame() { base.LoadedGame(); Instance = this; StripSpectator(); ResetLiveBinding(); SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; StripSpectator(); SwapToFaction(Faction.OfPlayerSilentFail); }
 
         public override void ExposeData()
         {
@@ -1211,6 +1442,7 @@ namespace Multiplayer.Compat
             if (Scribe.mode == LoadSaveMode.Saving)
             {
                 FlushActiveFaction();
+                FlushAllLiveSlotsToRecords();
                 StripSpectator();
             }
 
@@ -1244,11 +1476,12 @@ namespace Multiplayer.Compat
                     }
                 }
                 records = rebuilt;
+                ResetLiveBinding();
             }
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
                 records ??= new SortedDictionary<int, DtryFactionRecord>();
-                activeFactionId = -1;
+                ResetLiveBinding();
                 StripSpectator();
             }
         }
