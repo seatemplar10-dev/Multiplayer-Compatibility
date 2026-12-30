@@ -1753,14 +1753,19 @@ namespace Multiplayer.Compat
                     fBodyFat = AccessTools.Field(compPhysiqueT, "BodyFat");
                     mResetBody = AccessTools.DeclaredMethod(compPhysiqueT, "ResetBody", Type.EmptyTypes);
 
-                    // 1) Sync DrawRimbodyCard UI edits + ResetBody
+                    // 1) Sync DrawRimbodyCard + RimbodyIntegrationPatch DrawRimbodyExtension UI edits + ResetBody
                     var drawCardM = cardUtilT == null ? null : AccessTools.DeclaredMethod(cardUtilT, "DrawRimbodyCard", new[] { typeof(Rect), typeof(Pawn) });
-                    if (drawCardM != null && fUseMuscleGoal != null && fMuscleGoal != null && fUseFatgoal != null
+                    var healthExtT = AccessTools.TypeByName("RimbodyIntegrationPatch.RimbodyHealthTabExtension");
+                    var drawExtM = healthExtT == null ? null : AccessTools.DeclaredMethod(healthExtT, "DrawRimbodyExtension", new[] { typeof(Rect), typeof(Pawn) });
+                    if ((drawCardM != null || drawExtM != null) && fUseMuscleGoal != null && fMuscleGoal != null && fUseFatgoal != null
                         && fFatGoal != null && fMuscleMass != null && fBodyFat != null && mResetBody != null)
                     {
                         MP.RegisterSyncMethod(me, nameof(SyncEditPhysique)).CancelIfAnyArgNull();
-                        if (Track2SMF.Patch(drawCardM, me, prefix: nameof(PreDrawRimbodyCard), finalizer: nameof(FinDrawRimbodyCard),
+                        if (drawCardM != null && Track2SMF.Patch(drawCardM, me, prefix: nameof(PreDrawRimbodyCard), finalizer: nameof(FinDrawRimbodyCard),
                             label: "Rimbody RimbodyCardUtility.DrawRimbodyCard"))
+                            patched++;
+                        if (drawExtM != null && Track2SMF.Patch(drawExtM, me, prefix: nameof(PreDrawRimbodyCard), finalizer: nameof(FinDrawRimbodyCard),
+                            label: "RimbodyIntegrationPatch RimbodyHealthTabExtension.DrawRimbodyExtension"))
                             patched++;
                         if (Track2SMF.Patch(mResetBody, me, prefix: nameof(PreResetBody), prefixPriority: Priority.First,
                             label: "Rimbody CompPhysique.ResetBody"))
@@ -1841,7 +1846,7 @@ namespace Multiplayer.Compat
                     }
                 }
 
-                Log.Message($"{Tag}patched {patched}/6 sites (DrawRimbodyCard sync, ResetBody, PhysiqueValueSetup Rand, cache eviction/reset, shouldTrack multifaction, RimbodySettings sync).");
+                Log.Message($"{Tag}patched {patched} sites (DrawRimbodyCard/DrawRimbodyExtension sync, ResetBody, PhysiqueValueSetup Rand, cache eviction/reset, shouldTrack multifaction, RimbodySettings sync).");
             }
             catch (Exception ex)
             {
@@ -1909,8 +1914,15 @@ namespace Multiplayer.Compat
             float mm = (float)fMuscleMass.GetValue(comp);
             float bf = (float)fBodyFat.GetValue(comp);
 
-            bool goalsChanged = umg != __state.UseMuscleGoal || mg != __state.MuscleGoal || ufg != __state.UseFatgoal || fg != __state.FatGoal;
-            bool editChanged = resetReq || mm != __state.MuscleMass || bf != __state.BodyFat;
+            // 1e-4f tolerance avoids 1-ULP IEEE-754 roundtrip noise from RimbodyIntegrationPatch's
+            // scaleStatsTo20 slider transform (goal / 50f * 20f -> slider / 20f * 50f) spamming every frame.
+            bool goalsChanged = umg != __state.UseMuscleGoal
+                || Mathf.Abs(mg - __state.MuscleGoal) > 1e-4f
+                || ufg != __state.UseFatgoal
+                || Mathf.Abs(fg - __state.FatGoal) > 1e-4f;
+            bool editChanged = resetReq
+                || Mathf.Abs(mm - __state.MuscleMass) > 1e-4f
+                || Mathf.Abs(bf - __state.BodyFat) > 1e-4f;
 
             if (goalsChanged || editChanged)
             {
@@ -1921,6 +1933,13 @@ namespace Multiplayer.Compat
                 fMuscleMass.SetValue(comp, __state.MuscleMass);
                 fBodyFat.SetValue(comp, __state.BodyFat);
                 SyncEditPhysique(pawn, umg, mg, ufg, fg, editChanged, mm, bf, resetReq);
+            }
+            else
+            {
+                if (mg != __state.MuscleGoal) fMuscleGoal.SetValue(comp, __state.MuscleGoal);
+                if (fg != __state.FatGoal) fFatGoal.SetValue(comp, __state.FatGoal);
+                if (mm != __state.MuscleMass) fMuscleMass.SetValue(comp, __state.MuscleMass);
+                if (bf != __state.BodyFat) fBodyFat.SetValue(comp, __state.BodyFat);
             }
         }
 
