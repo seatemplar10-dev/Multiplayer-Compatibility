@@ -106,6 +106,22 @@ namespace Multiplayer.Compat
         private static PropertyInfo mpWorldCompProp;
         private static FieldInfo mpSpectatorField;
 
+        // Compiled fast-path delegates for hot FactionContext swaps (eliminates reflection + enum boxing).
+        private static Func<TechLevel> getWtlCurrent;
+        private static Action<TechLevel> setWtlCurrent;
+        private static Func<object, TechLevel> getCompWorldTechLevel;
+        private static Func<TechLevel> getInitialResearchLevel;
+        private static Action<TechLevel> setInitialResearchLevel;
+        private static Func<TechLevel> getCurrentResearchLevel;
+        private static Action<TechLevel> setCurrentResearchLevel;
+        private static Func<object> getVfetInstance;
+        private static Func<object, TechLevel?> getVfetPlayerTechLevel;
+        private static Func<object> getMpWorldComp;
+        private static Func<object, Faction> getMpSpectator;
+        private static Game cachedWtlCompGame;
+        private static List<GameComponent> cachedWtlCompList;
+        private static GameComponent cachedWtlComp;
+
         // Pristine FactionDef.techLevel snapshot taken once at startup.
         private static readonly Dictionary<FactionDef, TechLevel> pristineTechLevels = new Dictionary<FactionDef, TechLevel>();
 
@@ -175,6 +191,34 @@ namespace Multiplayer.Compat
             Type mpType = AccessTools.TypeByName("Multiplayer.Client.Multiplayer");
             mpWorldCompProp = mpType != null ? AccessTools.Property(mpType, "WorldComp") : null;
             mpSpectatorField = AccessTools.Field("Multiplayer.Client.MultiplayerWorldComp:spectatorFaction");
+
+            // Compile hot-path delegates for FactionContext swaps.
+            var wtlGet = wtlCurrentProp?.GetGetMethod(true);
+            if (wtlGet != null && wtlGet.IsStatic && wtlGet.ReturnType == typeof(TechLevel))
+            {
+                try { getWtlCurrent = (Func<TechLevel>)Delegate.CreateDelegate(typeof(Func<TechLevel>), wtlGet); }
+                catch { getWtlCurrent = null; }
+            }
+            var wtlSet = wtlCurrentProp?.GetSetMethod(true);
+            if (wtlSet != null && wtlSet.IsStatic)
+            {
+                try { setWtlCurrent = (Action<TechLevel>)Delegate.CreateDelegate(typeof(Action<TechLevel>), wtlSet); }
+                catch { setWtlCurrent = null; }
+            }
+            getCompWorldTechLevel = FastField.MakeInstanceFunc0<TechLevel>(compWorldTechLevelProp?.GetGetMethod(true));
+            getInitialResearchLevel = FastField.MakeStaticGetter<TechLevel>(initialResearchLevelField);
+            setInitialResearchLevel = FastField.MakeStaticSetter<TechLevel>(initialResearchLevelField);
+            getCurrentResearchLevel = FastField.MakeStaticGetter<TechLevel>(currentResearchLevelField);
+            setCurrentResearchLevel = FastField.MakeStaticSetter<TechLevel>(currentResearchLevelField);
+            getVfetInstance = FastField.MakeStaticGetter<object>(vfetInstanceField);
+            getVfetPlayerTechLevel = FastField.MakeGetter<TechLevel?>(vfetPlayerTechLevelField);
+            var mpWcGet = mpWorldCompProp?.GetGetMethod(true);
+            if (mpWcGet != null && mpWcGet.IsStatic)
+            {
+                try { getMpWorldComp = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), mpWcGet); }
+                catch { getMpWorldComp = null; }
+            }
+            getMpSpectator = FastField.MakeGetter<Faction>(mpSpectatorField);
 
             // 1) Sync methods (primitive/string[] arguments -> 100% serializer-safe).
             MP.RegisterSyncMethod(typeof(WorldTechLevelCompat), nameof(SetWorldTechLevelSynced));
@@ -287,10 +331,29 @@ namespace Multiplayer.Compat
 
         // ---- WTL Reflection Helpers ----
 
+        private static GameComponent GetWtlGameComp()
+        {
+            var g = Current.Game;
+            if (g == null || gameCompTechLevelType == null) return null;
+            var comps = g.components;
+            if (ReferenceEquals(g, cachedWtlCompGame) && ReferenceEquals(comps, cachedWtlCompList) && cachedWtlComp != null)
+                return cachedWtlComp;
+            cachedWtlCompGame = g;
+            cachedWtlCompList = comps;
+            return cachedWtlComp = g.GetComponent(gameCompTechLevelType);
+        }
+
+        internal static void InvalidateWtlCompCache()
+        {
+            cachedWtlCompGame = null;
+            cachedWtlCompList = null;
+            cachedWtlComp = null;
+        }
+
         internal static TechLevel GetCurrentWtl()
         {
             if (!IsReady) return TechLevel.Archotech;
-            return (TechLevel)wtlCurrentProp.GetValue(null);
+            return getWtlCurrent != null ? getWtlCurrent() : (TechLevel)wtlCurrentProp.GetValue(null);
         }
 
         internal static TechLevel ClampForWtl(TechLevel level)
@@ -302,22 +365,25 @@ namespace Multiplayer.Compat
         internal static void SetCurrentWtl(TechLevel level)
         {
             if (!IsReady) return;
-            wtlCurrentProp.SetValue(null, ClampForWtl(level));
+            var clamped = ClampForWtl(level);
+            if (setWtlCurrent != null) setWtlCurrent(clamped);
+            else wtlCurrentProp.SetValue(null, clamped);
         }
 
         internal static TechLevel GetSavedWorldTechLevel()
         {
             if (!IsReady || Current.Game == null || gameCompTechLevelType == null || compWorldTechLevelProp == null)
                 return GetCurrentWtl();
-            var comp = Current.Game.GetComponent(gameCompTechLevelType);
-            return comp != null ? (TechLevel)compWorldTechLevelProp.GetValue(comp) : GetCurrentWtl();
+            var comp = GetWtlGameComp();
+            if (comp == null) return GetCurrentWtl();
+            return getCompWorldTechLevel != null ? getCompWorldTechLevel(comp) : (TechLevel)compWorldTechLevelProp.GetValue(comp);
         }
 
         internal static void SetSavedWorldTechLevel(TechLevel level)
         {
             if (!IsReady || Current.Game == null || gameCompTechLevelType == null || compWorldTechLevelProp == null)
                 return;
-            var comp = Current.Game.GetComponent(gameCompTechLevelType);
+            var comp = GetWtlGameComp();
             if (comp != null)
                 compWorldTechLevelProp.SetValue(comp, level);
         }
@@ -325,25 +391,27 @@ namespace Multiplayer.Compat
         internal static TechLevel GetInitialResearchLevel()
         {
             if (!IsReady || initialResearchLevelField == null) return TechLevel.Undefined;
-            return (TechLevel)initialResearchLevelField.GetValue(null);
+            return getInitialResearchLevel != null ? getInitialResearchLevel() : (TechLevel)initialResearchLevelField.GetValue(null);
         }
 
         internal static void SetInitialResearchLevel(TechLevel level)
         {
             if (!IsReady || initialResearchLevelField == null) return;
-            initialResearchLevelField.SetValue(null, level);
+            if (setInitialResearchLevel != null) setInitialResearchLevel(level);
+            else initialResearchLevelField.SetValue(null, level);
         }
 
         internal static TechLevel GetCurrentResearchLevel()
         {
             if (!IsReady || currentResearchLevelField == null) return TechLevel.Undefined;
-            return (TechLevel)currentResearchLevelField.GetValue(null);
+            return getCurrentResearchLevel != null ? getCurrentResearchLevel() : (TechLevel)currentResearchLevelField.GetValue(null);
         }
 
         internal static void SetCurrentResearchLevel(TechLevel level)
         {
             if (!IsReady || currentResearchLevelField == null) return;
-            currentResearchLevelField.SetValue(null, level);
+            if (setCurrentResearchLevel != null) setCurrentResearchLevel(level);
+            else currentResearchLevelField.SetValue(null, level);
         }
 
         internal static TechLevel GetPristineTechLevel(FactionDef def)
@@ -369,8 +437,8 @@ namespace Multiplayer.Compat
                 Faction spec = TribalsEraStore.HooksInstalled ? TribalsEraStore.Spectator?.Invoke() : null;
                 if (spec == null && mpWorldCompProp != null && mpSpectatorField != null)
                 {
-                    object wc = mpWorldCompProp.GetValue(null);
-                    spec = wc != null ? mpSpectatorField.GetValue(wc) as Faction : null;
+                    object wc = getMpWorldComp != null ? getMpWorldComp() : mpWorldCompProp.GetValue(null);
+                    spec = wc != null ? (getMpSpectator != null ? getMpSpectator(wc) : mpSpectatorField.GetValue(wc) as Faction) : null;
                 }
                 if (spec != null)
                     return faction.loadID == spec.loadID;
@@ -389,8 +457,8 @@ namespace Multiplayer.Compat
                 Faction spec = TribalsEraStore.HooksInstalled ? TribalsEraStore.Spectator?.Invoke() : null;
                 if (spec == null && mpWorldCompProp != null && mpSpectatorField != null)
                 {
-                    object wc = mpWorldCompProp.GetValue(null);
-                    spec = wc != null ? mpSpectatorField.GetValue(wc) as Faction : null;
+                    object wc = getMpWorldComp != null ? getMpWorldComp() : mpWorldCompProp.GetValue(null);
+                    spec = wc != null ? (getMpSpectator != null ? getMpSpectator(wc) : mpSpectatorField.GetValue(wc) as Faction) : null;
                 }
                 if (spec != null)
                     return factionId == spec.loadID;
@@ -769,7 +837,7 @@ namespace Multiplayer.Compat
                 {
                     if (store.eraCurrentFactionId == faction.loadID && comp != null && vfetPlayerTechLevelField != null)
                     {
-                        var live = vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
+                        var live = getVfetPlayerTechLevel != null ? getVfetPlayerTechLevel(comp) : vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
                         if (live.HasValue && live.Value != TechLevel.Undefined)
                             return live.Value;
                     }
@@ -779,10 +847,10 @@ namespace Multiplayer.Compat
             }
             else if (vfetInstanceField != null && vfetPlayerTechLevelField != null)
             {
-                object comp = vfetInstanceField.GetValue(null);
+                object comp = getVfetInstance != null ? getVfetInstance() : vfetInstanceField.GetValue(null);
                 if (comp != null && faction == Faction.OfPlayerSilentFail)
                 {
-                    var live = vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
+                    var live = getVfetPlayerTechLevel != null ? getVfetPlayerTechLevel(comp) : vfetPlayerTechLevelField.GetValue(comp) as TechLevel?;
                     if (live.HasValue && live.Value != TechLevel.Undefined)
                         return live.Value;
                 }
@@ -860,6 +928,7 @@ namespace Multiplayer.Compat
                 (questRetryStatsField?.GetValue(null) as IDictionary)?.Clear();
             }
             catch { }
+            InvalidateWtlCompCache();
             RestoreLocalSettings();
             GameComponent_WorldTechLevelEras.Instance = null;
         }
@@ -892,6 +961,7 @@ namespace Multiplayer.Compat
                 if (cur != targetEra)
                 {
                     __state = cur;
+                    comp.InvalidateAppliedContext();
                     SetCurrentWtl(targetEra);
                 }
             }
@@ -900,7 +970,10 @@ namespace Multiplayer.Compat
         private static void FinalizerIncidentTryExecute(TechLevel? __state)
         {
             if (__state.HasValue && IsReady)
+            {
+                GameComponent_WorldTechLevelEras.Instance?.InvalidateAppliedContext();
                 SetCurrentWtl(__state.Value);
+            }
         }
 
         private static bool PreWiTabFillTab(WITab_Planet __0)
@@ -1145,6 +1218,14 @@ namespace Multiplayer.Compat
 
         private int activeFactionId = -1;
         private int lastResearchUiFactionId = -1;
+        private bool contextApplied;
+        private TechLevel lastAppliedCurrentWtl = TechLevel.Undefined;
+
+        internal void InvalidateAppliedContext()
+        {
+            contextApplied = false;
+            lastAppliedCurrentWtl = TechLevel.Undefined;
+        }
 
         // Host-synced WorldTechLevelSettings persisted with the game.
         private bool settingsCaptured;
@@ -1271,6 +1352,7 @@ namespace Multiplayer.Compat
             worldBaseEra = floor;
             TechLevel newWorldEra = GetEffectiveWorldEra();
             lastAppliedWorldEra = newWorldEra;
+            contextApplied = false;
             WorldTechLevelCompat.SetSavedWorldTechLevel(newWorldEra);
             ReapplyCurrentContext();
         }
@@ -1357,26 +1439,47 @@ namespace Multiplayer.Compat
             if (Scribe.mode != LoadSaveMode.Inactive || !WorldTechLevelCompat.IsReady || Find.World == null || Find.World.factionManager == null)
                 return;
 
+            bool isRealPlayer = newFaction != null && newFaction.IsPlayer && !WorldTechLevelCompat.IsSpectator(newFaction);
+            int targetId = isRealPlayer ? newFaction.loadID : -1;
+            if (contextApplied
+                && targetId == activeFactionId
+                && lastAppliedCurrentWtl != TechLevel.Undefined
+                && WorldTechLevelCompat.GetCurrentWtl() == lastAppliedCurrentWtl)
+                return;
+
             FlushActiveResearchLevels();
             EnsureWorldBaseCaptured();
 
             // Spectator / world tick -> Layer B (Planet Envelope).
-            if (newFaction == null || !newFaction.IsPlayer || WorldTechLevelCompat.IsSpectator(newFaction))
+            if (!isRealPlayer)
             {
                 activeFactionId = -1;
-                WorldTechLevelCompat.SetCurrentWtl(GetEffectiveWorldEra());
+                TechLevel worldEra = GetEffectiveWorldEra();
+                WorldTechLevelCompat.SetCurrentWtl(worldEra);
+                lastAppliedCurrentWtl = WorldTechLevelCompat.ClampForWtl(worldEra);
+                contextApplied = true;
                 return;
             }
 
             // Real player faction -> Layer A (Per-faction era + ResearchUtility levels).
-            activeFactionId = newFaction.loadID;
+            activeFactionId = targetId;
             WtlFactionEraRecord rec = GetOrCreateRecord(newFaction);
             TechLevel fEra = GetFactionEra(newFaction);
 
-            if (IsWorldCapped)
-                WorldTechLevelCompat.SetCurrentWtl(fEra);
+            bool capped;
+            if (manualWorldFloor == TechLevel.Archotech || worldBaseEra == TechLevel.Archotech)
+            {
+                capped = false;
+            }
             else
-                WorldTechLevelCompat.SetCurrentWtl(TechLevel.Archotech);
+            {
+                TechLevel eff = GetEffectiveWorldEra();
+                capped = eff != TechLevel.Undefined && eff < TechLevel.Archotech;
+            }
+
+            TechLevel desiredWtl = capped ? fEra : TechLevel.Archotech;
+            WorldTechLevelCompat.SetCurrentWtl(desiredWtl);
+            lastAppliedCurrentWtl = WorldTechLevelCompat.ClampForWtl(desiredWtl);
 
             if (rec.initialResearchLevel != TechLevel.Undefined)
                 WorldTechLevelCompat.SetInitialResearchLevel(rec.initialResearchLevel);
@@ -1389,6 +1492,7 @@ namespace Multiplayer.Compat
                 if (MainButtonDefOf.Research?.TabWindow is MainTabWindow_Research researchTab)
                     researchTab.cachedVisibleResearchProjects = null;
             }
+            contextApplied = true;
         }
 
         public void OnPlayerEraAdvanced(Faction faction, TechLevel newTechLevel)
@@ -1396,6 +1500,7 @@ namespace Multiplayer.Compat
             if (!WorldTechLevelCompat.IsReady || faction == null || !faction.IsPlayer || WorldTechLevelCompat.IsSpectator(faction))
                 return;
 
+            contextApplied = false;
             EnsureWorldBaseCaptured();
             // Compare against lastAppliedWorldEra BEFORE updating records, because AdvanceToEra already wrote
             // playerTechLevel on GameComponent_Tribals before this postfix ran.
@@ -1426,6 +1531,7 @@ namespace Multiplayer.Compat
 
         public void ReapplyCurrentContext()
         {
+            contextApplied = false;
             ApplyFactionContext(Faction.OfPlayerSilentFail);
         }
 
@@ -1462,7 +1568,9 @@ namespace Multiplayer.Compat
         {
             base.StartedNewGame();
             Instance = this;
+            WorldTechLevelCompat.InvalidateWtlCompCache();
             activeFactionId = -1;
+            contextApplied = false;
             SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
@@ -1472,7 +1580,9 @@ namespace Multiplayer.Compat
         {
             base.LoadedGame();
             Instance = this;
+            WorldTechLevelCompat.InvalidateWtlCompCache();
             activeFactionId = -1;
+            contextApplied = false;
             SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
@@ -1482,6 +1592,8 @@ namespace Multiplayer.Compat
         {
             base.FinalizeInit();
             Instance = this;
+            WorldTechLevelCompat.InvalidateWtlCompCache();
+            contextApplied = false;
             SyncSessionSettingsOnLoad();
             SeedAllPlayerFactions();
             ReapplyCurrentContext();
@@ -1594,8 +1706,10 @@ namespace Multiplayer.Compat
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
+                WorldTechLevelCompat.InvalidateWtlCompCache();
                 records ??= new SortedDictionary<int, WtlFactionEraRecord>();
                 activeFactionId = -1;
+                contextApplied = false;
                 StripSpectatorRecords();
             }
         }

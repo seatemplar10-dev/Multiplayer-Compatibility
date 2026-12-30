@@ -891,7 +891,7 @@ namespace Multiplayer.Compat
             }
 
             Faction playerFaction = Faction.OfPlayerSilentFail;
-            int allPawnsCount = map.mapPawns.AllPawnsCount;
+            int allPawnsCount = map.mapPawns.AllPawnsSpawnedCount;
             int bucket = (Find.TickManager?.TicksGame ?? 0) / 60;
             int frameBucket = Time.frameCount / 60;
             if (ReferenceEquals(map, cachedMap)
@@ -1726,6 +1726,67 @@ namespace Multiplayer.Compat
             Volatile.Write(ref emptyState, new EmptyState(__state, Current.Game));
             if (Volatile.Read(ref activePlays) != 0 || Volatile.Read(ref playEpoch) != __state)
                 Volatile.Write(ref emptyState, null);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Medical Expansion - Vaccines (onofre150.me.vaccines):
+    //   Patch_EpidemiologyMainButtonVisibility.Prefix calls
+    //   Traverse.Create(__instance).Field("def").GetValue<MainButtonDef>() on
+    //   every MainButtonWorker.Visible check every OnGUI frame (~8.4 MB / 10s
+    //   GC allocations). Replace with direct __instance.def access + compiled
+    //   FastField getters for VaccinesMod.Settings.enableEpidemiology.
+    // -------------------------------------------------------------------------
+    [MpCompatFor("onofre150.me.vaccines")]
+    internal class AuditMevTabPerf
+    {
+        private static Func<object> getSettings;
+        private static Func<object, bool> getEnableEpidemiology;
+
+        public AuditMevTabPerf(ModContentPack mod)
+        {
+            try
+            {
+                var patchT = AccessTools.TypeByName("MedicalExpansionVaccines.Patch_EpidemiologyMainButtonVisibility");
+                var modT = AccessTools.TypeByName("MedicalExpansionVaccines.VaccinesMod");
+                var settingsT = AccessTools.TypeByName("MedicalExpansionVaccines.VaccinesModSettings");
+                if (patchT == null || modT == null || settingsT == null)
+                    return;
+
+                var mTarget = AccessTools.DeclaredMethod(patchT, "Prefix", new[] { typeof(MainButtonWorker), typeof(bool).MakeByRefType() });
+                var fSettings = AccessTools.DeclaredField(modT, "Settings");
+                var fEnable = AccessTools.DeclaredField(settingsT, "enableEpidemiology");
+                if (mTarget == null || fSettings == null || fEnable == null)
+                    return;
+
+                getSettings = FastField.MakeStaticGetter<object>(fSettings);
+                getEnableEpidemiology = FastField.MakeGetter<bool>(fEnable);
+                if (getSettings == null || getEnableEpidemiology == null)
+                    return;
+
+                MpCompat.harmony.Patch(
+                    mTarget,
+                    prefix: new HarmonyMethod(typeof(AuditMevTabPerf), nameof(PreEpidemiologyButtonPrefix)) { priority = Priority.First });
+
+                Log.Message("[MPCompat - FIELD1w TPS] MedicalExpansionVaccines MainButton Traverse fast-path active.");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - FIELD1w TPS] MedicalExpansionVaccines perf hook failed: " + ex.Message);
+            }
+        }
+
+        private static bool PreEpidemiologyButtonPrefix(MainButtonWorker __0, ref bool __1, ref bool __result)
+        {
+            if (__0?.def?.defName != "MEV_EpidemiologyRecord")
+            {
+                __result = true;
+                return false;
+            }
+            object settings = getSettings();
+            __1 = settings == null || getEnableEpidemiology(settings);
+            __result = false;
+            return false;
         }
     }
 }

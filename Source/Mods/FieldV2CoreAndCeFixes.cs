@@ -1685,6 +1685,38 @@ namespace Multiplayer.Compat
         private static MethodInfo mResetBody;
         private static FieldInfo fCompPhysiqueCache;
 
+        // 5) Host-synced RimbodySettings (prevents BodyFat/MuscleMass/MoveSpeed/fatigue drift across PCs)
+        internal static bool SettingsSyncActive;
+        private static Type rimbodyModT;
+        private static Type rimbodySettingsT;
+        private static FieldInfo fCalcEveryTick, fNonSenescentPoint;
+        private static FieldInfo fFatThresholdFat, fFatThresholdThin, fMuscleThresholdHulk, fMuscleThresholdThin;
+        private static FieldInfo fGracePeriod, fRateFactor, fWorkOutGainEfficiency, fCarryRateMultiplier;
+        private static FieldInfo fGenderDifference, fUseFatigue, fUseExhaustion, fWorkoutDuringRecTime, fUseRecToSelect;
+
+        internal sealed class RimbodySettingsSnapshot
+        {
+            public int calcEveryTick = 75;
+            public int nonSenescentpoint = 25;
+            public float fatThresholdFat = 35f;
+            public float fatThresholdThin = 15f;
+            public float muscleThresholdHulk = 35f;
+            public float muscleThresholdThin = 15f;
+            public float gracePeriod = 1f;
+            public float rateFactor = 1f;
+            public float workOutGainEfficiency = 1f;
+            public float carryRateMultiplier = 1f;
+            public bool genderDifference = true;
+            public bool useFatigue = true;
+            public bool useExhaustion;
+            public bool workoutDuringRecTime = true;
+            public bool useRecToSelect;
+        }
+
+        private static RimbodySettingsSnapshot localSettingsBackup;
+        private static bool sessionSettingsApplied;
+        [ThreadStatic] private static bool inSettingsWindow;
+
         private struct PhysiqueUiSnapshot
         {
             public bool Active;
@@ -1764,7 +1796,52 @@ namespace Multiplayer.Compat
                     label: "Rimbody Rimbody_Utility.shouldTrack"))
                     patched++;
 
-                Log.Message($"{Tag}patched {patched}/5 sites (DrawRimbodyCard sync, ResetBody, PhysiqueValueSetup Rand, cache eviction/reset, shouldTrack multifaction).");
+                // 5) Host-synced RimbodySettings (static thresholds/rates/fatigue flags)
+                rimbodyModT = AccessTools.TypeByName("Maux36.Rimbody.Rimbody");
+                rimbodySettingsT = AccessTools.TypeByName("Maux36.Rimbody.RimbodySettings");
+                if (rimbodyModT != null && rimbodySettingsT != null)
+                {
+                    fCalcEveryTick = AccessTools.Field(rimbodySettingsT, "CalcEveryTick");
+                    fNonSenescentPoint = AccessTools.Field(rimbodySettingsT, "nonSenescentpoint");
+                    fFatThresholdFat = AccessTools.Field(rimbodySettingsT, "fatThresholdFat");
+                    fFatThresholdThin = AccessTools.Field(rimbodySettingsT, "fatThresholdThin");
+                    fMuscleThresholdHulk = AccessTools.Field(rimbodySettingsT, "muscleThresholdHulk");
+                    fMuscleThresholdThin = AccessTools.Field(rimbodySettingsT, "muscleThresholdThin");
+                    fGracePeriod = AccessTools.Field(rimbodySettingsT, "gracePeriod");
+                    fRateFactor = AccessTools.Field(rimbodySettingsT, "rateFactor");
+                    fWorkOutGainEfficiency = AccessTools.Field(rimbodySettingsT, "WorkOutGainEfficiency");
+                    fCarryRateMultiplier = AccessTools.Field(rimbodySettingsT, "carryRateMultiplier");
+                    fGenderDifference = AccessTools.Field(rimbodySettingsT, "genderDifference");
+                    fUseFatigue = AccessTools.Field(rimbodySettingsT, "useFatigue");
+                    fUseExhaustion = AccessTools.Field(rimbodySettingsT, "useExhaustion");
+                    fWorkoutDuringRecTime = AccessTools.Field(rimbodySettingsT, "workoutDuringRecTime");
+                    fUseRecToSelect = AccessTools.Field(rimbodySettingsT, "useRecToSelect");
+
+                    if (fCalcEveryTick != null && fFatThresholdFat != null && fMuscleThresholdHulk != null && fRateFactor != null && fUseFatigue != null)
+                    {
+                        MP.RegisterSyncMethod(me, nameof(SyncRimbodySettings)).SetHostOnly();
+                        var doWin = AccessTools.DeclaredMethod(rimbodyModT, "DoSettingsWindowContents", new[] { typeof(Rect) });
+                        if (doWin != null)
+                        {
+                            Track2SMF.Patch(doWin, me, prefix: nameof(PreDoSettingsWindow), finalizer: nameof(FinalizerDoSettingsWindow),
+                                label: "Rimbody Rimbody.DoSettingsWindowContents");
+                        }
+                        var writeSettings = AccessTools.DeclaredMethod(typeof(Mod), nameof(Mod.WriteSettings));
+                        if (writeSettings != null)
+                        {
+                            Track2SMF.Patch(writeSettings, me,
+                                prefix: nameof(PreWriteSettings),
+                                postfix: nameof(PostWriteSettings),
+                                finalizer: nameof(FinalizerWriteSettings),
+                                label: "Rimbody Mod.WriteSettings");
+                        }
+                        Track2SMF.RegisterReset(RestoreLocalSettings);
+                        SettingsSyncActive = true;
+                        patched++;
+                    }
+                }
+
+                Log.Message($"{Tag}patched {patched}/6 sites (DrawRimbodyCard sync, ResetBody, PhysiqueValueSetup Rand, cache eviction/reset, shouldTrack multifaction, RimbodySettings sync).");
             }
             catch (Exception ex)
             {
@@ -1920,6 +1997,311 @@ namespace Multiplayer.Compat
                 || (pawn.IsPrisoner && Track2SMF.IsRealPlayerFaction(pawn.HostFaction));
             __result = isTrackedFaction && (pawn.SpawnedOrAnyParentSpawned || pawn.IsCaravanMember() || PawnUtility.IsTravelingInTransportPodWorldObject(pawn));
             return false;
+        }
+
+        // ---- Host-Synced RimbodySettings Helpers ----
+
+        internal static RimbodySettingsSnapshot CaptureLiveSettings()
+        {
+            var s = new RimbodySettingsSnapshot();
+            if (!SettingsSyncActive) return s;
+            if (fCalcEveryTick != null) s.calcEveryTick = (int)fCalcEveryTick.GetValue(null);
+            if (fNonSenescentPoint != null) s.nonSenescentpoint = (int)fNonSenescentPoint.GetValue(null);
+            if (fFatThresholdFat != null) s.fatThresholdFat = (float)fFatThresholdFat.GetValue(null);
+            if (fFatThresholdThin != null) s.fatThresholdThin = (float)fFatThresholdThin.GetValue(null);
+            if (fMuscleThresholdHulk != null) s.muscleThresholdHulk = (float)fMuscleThresholdHulk.GetValue(null);
+            if (fMuscleThresholdThin != null) s.muscleThresholdThin = (float)fMuscleThresholdThin.GetValue(null);
+            if (fGracePeriod != null) s.gracePeriod = (float)fGracePeriod.GetValue(null);
+            if (fRateFactor != null) s.rateFactor = (float)fRateFactor.GetValue(null);
+            if (fWorkOutGainEfficiency != null) s.workOutGainEfficiency = (float)fWorkOutGainEfficiency.GetValue(null);
+            if (fCarryRateMultiplier != null) s.carryRateMultiplier = (float)fCarryRateMultiplier.GetValue(null);
+            if (fGenderDifference != null) s.genderDifference = (bool)fGenderDifference.GetValue(null);
+            if (fUseFatigue != null) s.useFatigue = (bool)fUseFatigue.GetValue(null);
+            if (fUseExhaustion != null) s.useExhaustion = (bool)fUseExhaustion.GetValue(null);
+            if (fWorkoutDuringRecTime != null) s.workoutDuringRecTime = (bool)fWorkoutDuringRecTime.GetValue(null);
+            if (fUseRecToSelect != null) s.useRecToSelect = (bool)fUseRecToSelect.GetValue(null);
+            return s;
+        }
+
+        internal static void ApplySettingsSnapshot(RimbodySettingsSnapshot snap, bool isSessionApply)
+        {
+            if (snap == null || !SettingsSyncActive) return;
+            if (isSessionApply && localSettingsBackup == null)
+                localSettingsBackup = CaptureLiveSettings();
+
+            fCalcEveryTick?.SetValue(null, Math.Max(1, snap.calcEveryTick));
+            fNonSenescentPoint?.SetValue(null, snap.nonSenescentpoint);
+            fFatThresholdFat?.SetValue(null, snap.fatThresholdFat);
+            fFatThresholdThin?.SetValue(null, snap.fatThresholdThin);
+            fMuscleThresholdHulk?.SetValue(null, snap.muscleThresholdHulk);
+            fMuscleThresholdThin?.SetValue(null, snap.muscleThresholdThin);
+            fGracePeriod?.SetValue(null, snap.gracePeriod);
+            fRateFactor?.SetValue(null, snap.rateFactor);
+            fWorkOutGainEfficiency?.SetValue(null, snap.workOutGainEfficiency);
+            fCarryRateMultiplier?.SetValue(null, snap.carryRateMultiplier);
+            fGenderDifference?.SetValue(null, snap.genderDifference);
+            fUseFatigue?.SetValue(null, snap.useFatigue);
+            fUseExhaustion?.SetValue(null, snap.useExhaustion);
+            fWorkoutDuringRecTime?.SetValue(null, snap.workoutDuringRecTime);
+            fUseRecToSelect?.SetValue(null, snap.useRecToSelect);
+            if (isSessionApply) sessionSettingsApplied = true;
+        }
+
+        private static bool SettingsEqual(RimbodySettingsSnapshot a, RimbodySettingsSnapshot b)
+        {
+            if (a == null || b == null) return false;
+            return a.calcEveryTick == b.calcEveryTick
+                && a.nonSenescentpoint == b.nonSenescentpoint
+                && a.fatThresholdFat == b.fatThresholdFat
+                && a.fatThresholdThin == b.fatThresholdThin
+                && a.muscleThresholdHulk == b.muscleThresholdHulk
+                && a.muscleThresholdThin == b.muscleThresholdThin
+                && a.gracePeriod == b.gracePeriod
+                && a.rateFactor == b.rateFactor
+                && a.workOutGainEfficiency == b.workOutGainEfficiency
+                && a.carryRateMultiplier == b.carryRateMultiplier
+                && a.genderDifference == b.genderDifference
+                && a.useFatigue == b.useFatigue
+                && a.useExhaustion == b.useExhaustion
+                && a.workoutDuringRecTime == b.workoutDuringRecTime
+                && a.useRecToSelect == b.useRecToSelect;
+        }
+
+        private static void RestoreLocalSettings()
+        {
+            GameComponent_RimbodySessionSettings.Instance = null;
+            if (!sessionSettingsApplied || localSettingsBackup == null) return;
+            var backup = localSettingsBackup;
+            sessionSettingsApplied = false;
+            localSettingsBackup = null;
+            ApplySettingsSnapshot(backup, isSessionApply: false);
+        }
+
+        private static void PreDoSettingsWindow()
+        {
+            if (!MP.IsInMultiplayer || !sessionSettingsApplied || localSettingsBackup == null || inSettingsWindow) return;
+            inSettingsWindow = true;
+            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false);
+        }
+
+        private static Exception FinalizerDoSettingsWindow(Exception __exception)
+        {
+            if (inSettingsWindow)
+            {
+                inSettingsWindow = false;
+                localSettingsBackup = CaptureLiveSettings();
+                var comp = GameComponent_RimbodySessionSettings.Instance;
+                if (MP.IsInMultiplayer && comp != null && comp.settingsCaptured)
+                    ApplySettingsSnapshot(comp.ToSnapshot(), isSessionApply: true);
+            }
+            return __exception;
+        }
+
+        private static void PreWriteSettings(Mod __instance, out bool __state)
+        {
+            __state = false;
+            if (!SettingsSyncActive || !MP.IsInMultiplayer || !sessionSettingsApplied || localSettingsBackup == null
+                || __instance == null || __instance.GetType() != rimbodyModT)
+                return;
+            // Restore local backup before RimbodySettings.ExposeData serializes static fields to disk,
+            // so closing the settings window preserves each PC's own local config on disk.
+            ApplySettingsSnapshot(localSettingsBackup, isSessionApply: false);
+            __state = true;
+        }
+
+        private static void PostWriteSettings(Mod __instance)
+        {
+            if (!SettingsSyncActive || Current.Game == null || __instance == null || __instance.GetType() != rimbodyModT) return;
+            var comp = GameComponent_RimbodySessionSettings.Instance;
+            if (comp == null) return;
+
+            var localSnap = (MP.IsInMultiplayer && localSettingsBackup != null) ? localSettingsBackup : CaptureLiveSettings();
+            if (!MP.IsInMultiplayer)
+            {
+                comp.StoreSettings(localSnap);
+                return;
+            }
+            if (!MP.InInterface || !MP.IsHosting) return;
+            if (comp.settingsCaptured && SettingsEqual(localSnap, comp.ToSnapshot())) return;
+
+            SyncRimbodySettings(
+                new[] { localSnap.calcEveryTick, localSnap.nonSenescentpoint },
+                new[]
+                {
+                    localSnap.fatThresholdFat, localSnap.fatThresholdThin,
+                    localSnap.muscleThresholdHulk, localSnap.muscleThresholdThin,
+                    localSnap.gracePeriod, localSnap.rateFactor,
+                    localSnap.workOutGainEfficiency, localSnap.carryRateMultiplier
+                },
+                new[]
+                {
+                    localSnap.genderDifference, localSnap.useFatigue,
+                    localSnap.useExhaustion, localSnap.workoutDuringRecTime,
+                    localSnap.useRecToSelect
+                });
+        }
+
+        private static Exception FinalizerWriteSettings(bool __state, Exception __exception)
+        {
+            if (__state && MP.IsInMultiplayer)
+            {
+                var comp = GameComponent_RimbodySessionSettings.Instance;
+                if (comp != null && comp.settingsCaptured)
+                    ApplySettingsSnapshot(comp.ToSnapshot(), isSessionApply: true);
+            }
+            return __exception;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncRimbodySettings(int[] ints, float[] floats, bool[] bools)
+        {
+            var comp = GameComponent_RimbodySessionSettings.Instance;
+            if (!SettingsSyncActive || comp == null || ints == null || ints.Length < 2 || floats == null || floats.Length < 8 || bools == null || bools.Length < 5)
+                return;
+            var snap = new RimbodySettingsSnapshot
+            {
+                calcEveryTick = Math.Max(1, ints[0]),
+                nonSenescentpoint = ints[1],
+                fatThresholdFat = floats[0],
+                fatThresholdThin = floats[1],
+                muscleThresholdHulk = floats[2],
+                muscleThresholdThin = floats[3],
+                gracePeriod = floats[4],
+                rateFactor = floats[5],
+                workOutGainEfficiency = floats[6],
+                carryRateMultiplier = floats[7],
+                genderDifference = bools[0],
+                useFatigue = bools[1],
+                useExhaustion = bools[2],
+                workoutDuringRecTime = bools[3],
+                useRecToSelect = bools[4]
+            };
+            comp.ApplySyncedSettings(snap);
+        }
+    }
+
+    public class GameComponent_RimbodySessionSettings : GameComponent
+    {
+        public static GameComponent_RimbodySessionSettings Instance;
+
+        public bool settingsCaptured;
+        private int calcEveryTick = 75;
+        private int nonSenescentpoint = 25;
+        private float fatThresholdFat = 35f;
+        private float fatThresholdThin = 15f;
+        private float muscleThresholdHulk = 35f;
+        private float muscleThresholdThin = 15f;
+        private float gracePeriod = 1f;
+        private float rateFactor = 1f;
+        private float workOutGainEfficiency = 1f;
+        private float carryRateMultiplier = 1f;
+        private bool genderDifference = true;
+        private bool useFatigue = true;
+        private bool useExhaustion;
+        private bool workoutDuringRecTime = true;
+        private bool useRecToSelect;
+
+        public GameComponent_RimbodySessionSettings(Game game)
+        {
+            Instance = this;
+        }
+
+        internal void StoreSettings(FieldV2RimbodyFixes.RimbodySettingsSnapshot s)
+        {
+            settingsCaptured = true;
+            calcEveryTick = Math.Max(1, s.calcEveryTick);
+            nonSenescentpoint = s.nonSenescentpoint;
+            fatThresholdFat = s.fatThresholdFat;
+            fatThresholdThin = s.fatThresholdThin;
+            muscleThresholdHulk = s.muscleThresholdHulk;
+            muscleThresholdThin = s.muscleThresholdThin;
+            gracePeriod = s.gracePeriod;
+            rateFactor = s.rateFactor;
+            workOutGainEfficiency = s.workOutGainEfficiency;
+            carryRateMultiplier = s.carryRateMultiplier;
+            genderDifference = s.genderDifference;
+            useFatigue = s.useFatigue;
+            useExhaustion = s.useExhaustion;
+            workoutDuringRecTime = s.workoutDuringRecTime;
+            useRecToSelect = s.useRecToSelect;
+        }
+
+        internal FieldV2RimbodyFixes.RimbodySettingsSnapshot ToSnapshot() => new FieldV2RimbodyFixes.RimbodySettingsSnapshot
+        {
+            calcEveryTick = calcEveryTick,
+            nonSenescentpoint = nonSenescentpoint,
+            fatThresholdFat = fatThresholdFat,
+            fatThresholdThin = fatThresholdThin,
+            muscleThresholdHulk = muscleThresholdHulk,
+            muscleThresholdThin = muscleThresholdThin,
+            gracePeriod = gracePeriod,
+            rateFactor = rateFactor,
+            workOutGainEfficiency = workOutGainEfficiency,
+            carryRateMultiplier = carryRateMultiplier,
+            genderDifference = genderDifference,
+            useFatigue = useFatigue,
+            useExhaustion = useExhaustion,
+            workoutDuringRecTime = workoutDuringRecTime,
+            useRecToSelect = useRecToSelect
+        };
+
+        internal void ApplySyncedSettings(FieldV2RimbodyFixes.RimbodySettingsSnapshot s)
+        {
+            StoreSettings(s);
+            if (MP.IsInMultiplayer)
+                FieldV2RimbodyFixes.ApplySettingsSnapshot(s, isSessionApply: true);
+        }
+
+        internal void EnsureSettingsSynced()
+        {
+            if (!FieldV2RimbodyFixes.SettingsSyncActive) return;
+            if (!MP.IsInMultiplayer)
+            {
+                StoreSettings(FieldV2RimbodyFixes.CaptureLiveSettings());
+                return;
+            }
+            if (!settingsCaptured && MP.IsHosting)
+                StoreSettings(FieldV2RimbodyFixes.CaptureLiveSettings());
+            if (settingsCaptured)
+                FieldV2RimbodyFixes.ApplySettingsSnapshot(ToSnapshot(), isSessionApply: true);
+        }
+
+        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; EnsureSettingsSynced(); }
+        public override void LoadedGame() { base.LoadedGame(); Instance = this; EnsureSettingsSynced(); }
+        public override void FinalizeInit()
+        {
+            base.FinalizeInit();
+            Instance = this;
+            EnsureSettingsSynced();
+            if (FieldV2RimbodyFixes.SettingsSyncActive && MP.IsInMultiplayer && settingsCaptured)
+                Log.Message($"[MPCompat] Rimbody session settings: tick={calcEveryTick} rate={rateFactor:0.##} eff={workOutGainEfficiency:0.##} carry={carryRateMultiplier:0.##} fat={fatThresholdThin:0.#}-{fatThresholdFat:0.#} muscle={muscleThresholdThin:0.#}-{muscleThresholdHulk:0.#} grace={gracePeriod:0.##} fatigue={useFatigue} exhaust={useExhaustion} rec={workoutDuringRecTime}");
+        }
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Instance = this;
+            if (!FieldV2RimbodyFixes.SettingsSyncActive) return;
+
+            Scribe_Values.Look(ref settingsCaptured, "rbSettingsCaptured", false, true);
+            Scribe_Values.Look(ref calcEveryTick, "rbCalcEveryTick", 75, true);
+            Scribe_Values.Look(ref nonSenescentpoint, "rbNonSenescent", 25, true);
+            Scribe_Values.Look(ref fatThresholdFat, "rbFatMax", 35f, true);
+            Scribe_Values.Look(ref fatThresholdThin, "rbFatMin", 15f, true);
+            Scribe_Values.Look(ref muscleThresholdHulk, "rbMuscleMax", 35f, true);
+            Scribe_Values.Look(ref muscleThresholdThin, "rbMuscleMin", 15f, true);
+            Scribe_Values.Look(ref gracePeriod, "rbGrace", 1f, true);
+            Scribe_Values.Look(ref rateFactor, "rbRate", 1f, true);
+            Scribe_Values.Look(ref workOutGainEfficiency, "rbGainEff", 1f, true);
+            Scribe_Values.Look(ref carryRateMultiplier, "rbCarryMult", 1f, true);
+            Scribe_Values.Look(ref genderDifference, "rbGenderDiff", true, true);
+            Scribe_Values.Look(ref useFatigue, "rbUseFatigue", true, true);
+            Scribe_Values.Look(ref useExhaustion, "rbUseExhaustion", false, true);
+            Scribe_Values.Look(ref workoutDuringRecTime, "rbWorkoutRec", true, true);
+            Scribe_Values.Look(ref useRecToSelect, "rbUseRecToSelect", false, true);
+
+            if (Scribe.mode == LoadSaveMode.LoadingVars && settingsCaptured && MP.IsInMultiplayer)
+                FieldV2RimbodyFixes.ApplySettingsSnapshot(ToSnapshot(), isSessionApply: true);
         }
     }
 

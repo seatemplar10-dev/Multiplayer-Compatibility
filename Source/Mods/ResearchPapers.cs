@@ -30,6 +30,8 @@ namespace Multiplayer.Compat
         private static FieldInfo fPapers, fProjects, fIgnored;
         private static Func<object, HashSet<Book>> gPapers;
         private static Action<object, HashSet<Book>> sPapers;
+        private static Func<object, HashSet<ResearchProjectDef>> gProjects;
+        private static Action<object, HashSet<ResearchProjectDef>> sProjects;
         private static Func<object, HashSet<ResearchProjectDef>> gIgnored;
         private static Action<object, HashSet<ResearchProjectDef>> sIgnored;
         private static Action<object> callUpdateProjects;
@@ -84,6 +86,8 @@ namespace Multiplayer.Compat
             fIgnored = AccessTools.Field(gcType, "ignored");
             gPapers = FastField.MakeGetter<HashSet<Book>>(fPapers);
             sPapers = FastField.MakeSetter<HashSet<Book>>(fPapers);
+            gProjects = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fProjects);
+            sProjects = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fProjects);
             gIgnored = FastField.MakeGetter<HashSet<ResearchProjectDef>>(fIgnored);
             sIgnored = FastField.MakeSetter<HashSet<ResearchProjectDef>>(fIgnored);
             fCompProjects = AccessTools.Field(compType, "projects");
@@ -368,6 +372,7 @@ namespace Multiplayer.Compat
                 if (!rec.papers.Contains(found[i].book))
                     rec.papers.Add(found[i].book);
             }
+            mpComp.ResetLiveSlots();
         }
 
         private static void ScanHoldersRecursive(List<IThingHolder> holders, ThingDef paperDef, Action<Thing> visitor, int depth)
@@ -510,8 +515,7 @@ namespace Multiplayer.Compat
             if (mpComp == null || modComp == null) return;
 
             var owner = map.ParentFaction;
-            var rec = mpComp.GetOrCreate(owner.loadID);
-            if (rec.papers.Contains(book)) return;
+            if (mpComp.ContainsPaper(owner.loadID, book)) return;
 
             bool pushed = Faction.OfPlayerSilentFail != owner;
             if (pushed) FullCust3.Push(map, owner);
@@ -984,6 +988,69 @@ namespace Multiplayer.Compat
 
         // ---- Live Comp <-> Record Helpers ----
 
+        internal sealed class RpLiveSlot
+        {
+            public HashSet<Book> papers = new HashSet<Book>();
+            public HashSet<ResearchProjectDef> projects = new HashSet<ResearchProjectDef>();
+            public HashSet<ResearchProjectDef> ignored = new HashSet<ResearchProjectDef>();
+        }
+
+        internal static bool CaptureLiveSets(RpLiveSlot slot)
+        {
+            if (slot == null || !Active) return false;
+            var comp = GetModComp();
+            if (comp == null) return false;
+            var ps = gPapers != null ? gPapers(comp) : fPapers.GetValue(comp) as HashSet<Book>;
+            var pr = gProjects != null ? gProjects(comp) : fProjects.GetValue(comp) as HashSet<ResearchProjectDef>;
+            var ig = gIgnored != null ? gIgnored(comp) : fIgnored.GetValue(comp) as HashSet<ResearchProjectDef>;
+            if (ps != null) slot.papers = ps;
+            if (pr != null) slot.projects = pr;
+            if (ig != null) slot.ignored = ig;
+            return true;
+        }
+
+        internal static bool ApplyLiveSets(RpLiveSlot slot, bool updateProjects)
+        {
+            if (slot == null || !Active) return false;
+            var comp = GetModComp();
+            if (comp == null) return false;
+            if (sPapers != null) sPapers(comp, slot.papers); else fPapers.SetValue(comp, slot.papers);
+            if (sProjects != null) sProjects(comp, slot.projects); else fProjects.SetValue(comp, slot.projects);
+            if (sIgnored != null) sIgnored(comp, slot.ignored); else fIgnored.SetValue(comp, slot.ignored);
+            if (updateProjects)
+            {
+                if (callUpdateProjects != null) callUpdateProjects(comp);
+                else mUpdateProjects?.Invoke(comp, null);
+                var pr = gProjects != null ? gProjects(comp) : fProjects.GetValue(comp) as HashSet<ResearchProjectDef>;
+                if (pr != null) slot.projects = pr;
+            }
+            return true;
+        }
+
+        internal static void SnapshotSlotToRecord(RpLiveSlot slot, RpFactionRecord rec)
+        {
+            if (slot == null || rec == null) return;
+            rec.papers.Clear();
+            if (slot.papers != null)
+            {
+                foreach (var b in slot.papers)
+                {
+                    if (b != null && !b.Destroyed)
+                        rec.papers.Add(b);
+                }
+            }
+            rec.ignored.Clear();
+            if (slot.ignored != null)
+            {
+                foreach (var d in slot.ignored)
+                {
+                    if (d != null)
+                        rec.ignored.Add(d);
+                }
+            }
+            SortRecordDeterministic(rec);
+        }
+
         internal static void SnapshotLiveComp(RpFactionRecord rec)
         {
             if (rec == null || !Active) return;
@@ -1111,6 +1178,8 @@ namespace Multiplayer.Compat
         public static GameComponent_ResearchPapersMp Instance;
 
         private SortedDictionary<int, RpFactionRecord> records = new SortedDictionary<int, RpFactionRecord>();
+        private readonly Dictionary<int, ResearchPapersCompat.RpLiveSlot> liveSlots = new Dictionary<int, ResearchPapersCompat.RpLiveSlot>();
+        private readonly ResearchPapersCompat.RpLiveSlot nonPlayerSlot = new ResearchPapersCompat.RpLiveSlot();
         private int activeFactionId = -1;
         private bool liveClearedForNonPlayer;
 
@@ -1183,16 +1252,56 @@ namespace Multiplayer.Compat
             return r;
         }
 
+        internal void ResetLiveSlots()
+        {
+            liveSlots.Clear();
+            nonPlayerSlot.papers.Clear();
+            nonPlayerSlot.projects.Clear();
+            nonPlayerSlot.ignored.Clear();
+            activeFactionId = -1;
+            liveClearedForNonPlayer = false;
+        }
+
+        private void CaptureActiveSlot()
+        {
+            if (activeFactionId < 0) return;
+            if (!liveSlots.TryGetValue(activeFactionId, out var slot))
+            {
+                slot = new ResearchPapersCompat.RpLiveSlot();
+                liveSlots[activeFactionId] = slot;
+            }
+            ResearchPapersCompat.CaptureLiveSets(slot);
+        }
+
+        internal bool ContainsPaper(int factionId, Book book)
+        {
+            if (book == null) return false;
+            if (factionId == activeFactionId)
+                CaptureActiveSlot();
+            if (liveSlots.TryGetValue(factionId, out var slot))
+                return slot.papers != null && slot.papers.Contains(book);
+            return records.TryGetValue(factionId, out var rec) && rec != null && rec.papers.Contains(book);
+        }
+
         internal List<int> FindFactionIdsContaining(Book book)
         {
-            FlushActiveFaction();
+            CaptureActiveSlot();
             var res = new List<int>();
             if (book == null) return res;
+            var checkedIds = new HashSet<int>();
+            foreach (var kv in liveSlots)
+            {
+                checkedIds.Add(kv.Key);
+                if (kv.Value?.papers != null && kv.Value.papers.Contains(book))
+                    res.Add(kv.Key);
+            }
             foreach (var kv in records)
             {
+                if (!checkedIds.Add(kv.Key)) continue;
                 if (kv.Value != null && kv.Value.papers.Contains(book))
                     res.Add(kv.Key);
             }
+            res.Sort();
             return res;
         }
 
@@ -1200,7 +1309,23 @@ namespace Multiplayer.Compat
         {
             if (!ResearchPapersCompat.Active || !MP.IsInMultiplayer || activeFactionId < 0) return;
             if (TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator())) return;
-            ResearchPapersCompat.SnapshotLiveComp(GetOrCreate(activeFactionId));
+            CaptureActiveSlot();
+            if (liveSlots.TryGetValue(activeFactionId, out var slot))
+                ResearchPapersCompat.SnapshotSlotToRecord(slot, GetOrCreate(activeFactionId));
+            else
+                ResearchPapersCompat.SnapshotLiveComp(GetOrCreate(activeFactionId));
+        }
+
+        internal void FlushAllLiveSlotsToRecords()
+        {
+            if (!ResearchPapersCompat.Active || !MP.IsInMultiplayer) return;
+            CaptureActiveSlot();
+            var spec = TribalsEraStore.Spectator();
+            foreach (var kv in liveSlots)
+            {
+                if (TribalsEraStore.IsSpectatorId(kv.Key, spec)) continue;
+                ResearchPapersCompat.SnapshotSlotToRecord(kv.Value, GetOrCreate(kv.Key));
+            }
         }
 
         internal void EnsureActiveFaction(Faction f)
@@ -1230,20 +1355,52 @@ namespace Multiplayer.Compat
             ResearchPapersCompat.InSwap = true;
             try
             {
+                // O(1) save of outgoing faction's live HashSet references (handles any field reassignment by the mod).
                 if (activeFactionId >= 0 && !TribalsEraStore.IsSpectatorId(activeFactionId, TribalsEraStore.Spectator()))
-                    ResearchPapersCompat.SnapshotLiveComp(GetOrCreate(activeFactionId));
+                    CaptureActiveSlot();
 
                 if (!targetIsReal)
                 {
                     activeFactionId = -1;
                     liveClearedForNonPlayer = true;
-                    ResearchPapersCompat.LoadLiveComp(null);
+                    if (nonPlayerSlot.papers.Count > 0) nonPlayerSlot.papers.Clear();
+                    if (nonPlayerSlot.projects.Count > 0) nonPlayerSlot.projects.Clear();
+                    if (nonPlayerSlot.ignored.Count > 0) nonPlayerSlot.ignored.Clear();
+                    ResearchPapersCompat.ApplyLiveSets(nonPlayerSlot, updateProjects: false);
                     return;
                 }
 
                 activeFactionId = newFaction.loadID;
                 liveClearedForNonPlayer = false;
-                ResearchPapersCompat.LoadLiveComp(GetOrCreate(activeFactionId));
+                if (liveSlots.TryGetValue(activeFactionId, out var slot))
+                {
+                    // Hot path: O(1) pointer swap (zero copies, zero sorting, zero UpdateProjects rebuild).
+                    ResearchPapersCompat.ApplyLiveSets(slot, updateProjects: false);
+                }
+                else
+                {
+                    // Cold path (once per faction after load/reconcile): materialize HashSets from saved record.
+                    var rec = GetOrCreate(activeFactionId);
+                    slot = new ResearchPapersCompat.RpLiveSlot();
+                    if (rec.papers != null)
+                    {
+                        for (int i = 0; i < rec.papers.Count; i++)
+                        {
+                            var b = rec.papers[i];
+                            if (b != null && !b.Destroyed) slot.papers.Add(b);
+                        }
+                    }
+                    if (rec.ignored != null)
+                    {
+                        for (int i = 0; i < rec.ignored.Count; i++)
+                        {
+                            var d = rec.ignored[i];
+                            if (d != null) slot.ignored.Add(d);
+                        }
+                    }
+                    liveSlots[activeFactionId] = slot;
+                    ResearchPapersCompat.ApplyLiveSets(slot, updateProjects: true);
+                }
             }
             finally
             {
@@ -1256,13 +1413,15 @@ namespace Multiplayer.Compat
             var spec = TribalsEraStore.Spectator();
             var bad = records.Keys.Where(id => TribalsEraStore.IsSpectatorId(id, spec)).ToList();
             for (int i = 0; i < bad.Count; i++) records.Remove(bad[i]);
+            var badLive = liveSlots.Keys.Where(id => TribalsEraStore.IsSpectatorId(id, spec)).ToList();
+            for (int i = 0; i < badLive.Count; i++) liveSlots.Remove(badLive[i]);
             if (activeFactionId >= 0 && TribalsEraStore.IsSpectatorId(activeFactionId, spec))
                 activeFactionId = -1;
         }
 
-        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void LoadedGame() { base.LoadedGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
-        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); activeFactionId = -1; liveClearedForNonPlayer = false; SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void StartedNewGame() { base.StartedNewGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); ResetLiveSlots(); SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void LoadedGame() { base.LoadedGame(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); ResetLiveSlots(); SwapToFaction(Faction.OfPlayerSilentFail); }
+        public override void FinalizeInit() { base.FinalizeInit(); Instance = this; ResearchPapersCompat.InvalidateModCompCache(); EnsureSettingsSynced(); StripSpectator(); ResetLiveSlots(); SwapToFaction(Faction.OfPlayerSilentFail); }
 
         public override void ExposeData()
         {
@@ -1274,7 +1433,7 @@ namespace Multiplayer.Compat
 
             if (Scribe.mode == LoadSaveMode.Saving)
             {
-                FlushActiveFaction();
+                FlushAllLiveSlotsToRecords();
                 StripSpectator();
             }
 
@@ -1322,8 +1481,7 @@ namespace Multiplayer.Compat
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {
                 records ??= new SortedDictionary<int, RpFactionRecord>();
-                activeFactionId = -1;
-                liveClearedForNonPlayer = false;
+                ResetLiveSlots();
                 StripSpectator();
             }
         }

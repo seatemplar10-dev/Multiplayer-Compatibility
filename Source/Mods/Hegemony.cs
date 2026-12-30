@@ -237,6 +237,77 @@ namespace Multiplayer.Compat
 
             // Wave 3A: skip 4 save-time prunes, ignore DebugSettings.fastCaravans, deterministic PawnArrivalReceipt.token
             InstallWave3aDeterminism(self);
+
+            // Main-thread deterministic cache for TileMutatorWorker_AnimalHabitat.GetAnimalKind(PlanetTile):
+            // Hegemony's LandmarkHoldings.RefreshContributionCore calls SiteEffects.Aspects -> TileMutatorDef.Label ->
+            // GetAnimalKind -> BiomeDef.get_AllWildAnimals (~297 ms / 20s + 24.5 ms WorldTick spikes).
+            var getAnimalKind = AccessTools.DeclaredMethod(typeof(TileMutatorWorker_AnimalHabitat), nameof(TileMutatorWorker_AnimalHabitat.GetAnimalKind), new[] { typeof(PlanetTile) });
+            if (getAnimalKind != null)
+            {
+                MpCompat.harmony.Patch(
+                    getAnimalKind,
+                    prefix: new HarmonyMethod(self, nameof(PreAnimalHabitatGetAnimalKind)),
+                    postfix: new HarmonyMethod(self, nameof(PostAnimalHabitatGetAnimalKind)));
+            }
+        }
+
+        private struct AnimalHabitatCacheEntry
+        {
+            public BiomeDef Biome;
+            public bool Coastal;
+            public PawnKindDef Kind;
+        }
+
+        private static World animalHabitatWorld;
+        private static readonly Dictionary<PlanetTile, AnimalHabitatCacheEntry> animalHabitatCache = new Dictionary<PlanetTile, AnimalHabitatCacheEntry>();
+
+        private static bool PreAnimalHabitatGetAnimalKind(PlanetTile tile, ref PawnKindDef __result, out bool __state)
+        {
+            __state = false;
+            if (!UnityData.IsInMainThread)
+                return true;
+            var world = Find.World;
+            var grid = world?.grid;
+            if (world == null || grid == null || !tile.Valid)
+                return true;
+            if (!ReferenceEquals(animalHabitatWorld, world))
+            {
+                animalHabitatCache.Clear();
+                animalHabitatWorld = world;
+            }
+            var t = grid[tile];
+            if (t == null)
+                return true;
+            var biome = t.PrimaryBiome;
+            bool coastal = t.IsCoastal;
+            if (animalHabitatCache.TryGetValue(tile, out var entry)
+                && ReferenceEquals(entry.Biome, biome)
+                && entry.Coastal == coastal)
+            {
+                __result = entry.Kind;
+                return false;
+            }
+            __state = true;
+            return true;
+        }
+
+        private static void PostAnimalHabitatGetAnimalKind(PlanetTile tile, PawnKindDef __result, bool __state)
+        {
+            if (!__state || __result == null || !UnityData.IsInMainThread)
+                return;
+            var world = Find.World;
+            var grid = world?.grid;
+            if (!ReferenceEquals(animalHabitatWorld, world) || grid == null || !tile.Valid)
+                return;
+            var t = grid[tile];
+            if (t == null)
+                return;
+            animalHabitatCache[tile] = new AnimalHabitatCacheEntry
+            {
+                Biome = t.PrimaryBiome,
+                Coastal = t.IsCoastal,
+                Kind = __result
+            };
         }
 
         private static FieldInfo fReceiptToken, fSettlementStateId;
@@ -327,6 +398,8 @@ namespace Multiplayer.Compat
             cachedUpdateCompCount = -1;
             cachedUpdateListVersion = -1;
             cachedUpdateComps = null;
+            animalHabitatWorld = null;
+            animalHabitatCache.Clear();
             for (int i = 0; i < currentSlotCount; i++)
             {
                 var entry = currentSlots[i];
