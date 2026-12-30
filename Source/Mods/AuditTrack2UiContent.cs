@@ -2829,7 +2829,7 @@ namespace Multiplayer.Compat
     public class AuditT2_VoeAdditionalOutposts
     {
         private static Type floatType, ranchType, churchType, prisonType, borderType, embassyType, mercType, bankType, bankTabType;
-        private static MethodInfo addAnimalM, stopSilverM, stopGoldM, addSilverM, addGoldM, remSilverM, remGoldM;
+        private static MethodInfo addAnimalM, stopSilverM, stopGoldM, startSilverM, startGoldM, addSilverM, addGoldM, remSilverM, remGoldM;
         private static FieldInfo floatChoiceF, churchIdeoF, churchMpF, prisonTypeF, prisonRecMpF, prisonEnsMpF;
         private static FieldInfo borderTypeF, embassyFactionF, mercRiskF;
         private static FieldInfo bankSilverMpF, bankGoldMpF, bankSilverDurF, bankGoldDurF, bankSilverRepF, bankGoldRepF;
@@ -2841,6 +2841,7 @@ namespace Multiplayer.Compat
             public MapParent sMp, gMp;
             public int sDur, gDur;
             public bool sRep, gRep;
+            public int winCountBefore;
         }
 
         public AuditT2_VoeAdditionalOutposts(ModContentPack mod)
@@ -2875,6 +2876,8 @@ namespace Multiplayer.Compat
                 {
                     stopSilverM = AccessTools.DeclaredMethod(bankType, "StopSilverDeposit");
                     stopGoldM = AccessTools.DeclaredMethod(bankType, "StopGoldDeposit");
+                    startSilverM = AccessTools.DeclaredMethod(bankType, "StartSilverDeposit", Type.EmptyTypes);
+                    startGoldM = AccessTools.DeclaredMethod(bankType, "StartGoldDeposit", Type.EmptyTypes);
                     addSilverM = AccessTools.DeclaredMethod(bankType, "AddSilver", new[] { typeof(int) });
                     addGoldM = AccessTools.DeclaredMethod(bankType, "AddGold", new[] { typeof(int) });
                     remSilverM = AccessTools.DeclaredMethod(bankType, "RemoveSilver", new[] { typeof(int) });
@@ -2887,11 +2890,13 @@ namespace Multiplayer.Compat
                     bankGoldRepF = AccessTools.Field(bankType, "GoldDepositRepeat");
 
                     int bankMethodsPatched = 0;
-                    if (stopSilverM != null || stopGoldM != null || addSilverM != null || addGoldM != null || remSilverM != null || remGoldM != null)
+                    if (stopSilverM != null || stopGoldM != null || startSilverM != null || startGoldM != null || addSilverM != null || addGoldM != null || remSilverM != null || remGoldM != null)
                     {
                         MP.RegisterSyncMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(SyncBankAction)).CancelIfAnyArgNull();
                         if (stopSilverM != null) { h.Patch(stopSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopSilver))); bankMethodsPatched++; }
                         if (stopGoldM != null) { h.Patch(stopGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStopGold))); bankMethodsPatched++; }
+                        if (startSilverM != null) { h.Patch(startSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStartSilver))); bankMethodsPatched++; }
+                        if (startGoldM != null) { h.Patch(startGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreStartGold))); bankMethodsPatched++; }
                         if (addSilverM != null) { h.Patch(addSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddSilver))); bankMethodsPatched++; }
                         if (addGoldM != null) { h.Patch(addGoldM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreAddGold))); bankMethodsPatched++; }
                         if (remSilverM != null) { h.Patch(remSilverM, prefix: new HarmonyMethod(typeof(AuditT2_VoeAdditionalOutposts), nameof(PreRemSilver))); bankMethodsPatched++; }
@@ -3039,6 +3044,8 @@ namespace Multiplayer.Compat
         private static bool PreAddGold(WorldObject __instance, int amount) => InterceptBank(__instance, 3, amount);
         private static bool PreRemSilver(WorldObject __instance, int amount) => InterceptBank(__instance, 4, amount);
         private static bool PreRemGold(WorldObject __instance, int amount) => InterceptBank(__instance, 5, amount);
+        private static bool PreStartSilver(WorldObject __instance) => InterceptBank(__instance, 6, 0);
+        private static bool PreStartGold(WorldObject __instance) => InterceptBank(__instance, 7, 0);
 
         private static bool InterceptBank(WorldObject wo, int kind, int amount)
         {
@@ -3048,7 +3055,7 @@ namespace Multiplayer.Compat
         }
         private static void SyncBankAction(WorldObject wo, int kind, int amount)
         {
-            if (wo == null || !bankType.IsInstanceOfType(wo)) return;
+            if (wo == null || !bankType.IsInstanceOfType(wo) || wo.Faction != Faction.OfPlayer) return;
             switch (kind)
             {
                 case 0: stopSilverM?.Invoke(wo, null); break;
@@ -3057,6 +3064,8 @@ namespace Multiplayer.Compat
                 case 3: addGoldM?.Invoke(wo, new object[] { amount }); break;
                 case 4: remSilverM?.Invoke(wo, new object[] { amount }); break;
                 case 5: remGoldM?.Invoke(wo, new object[] { amount }); break;
+                case 6: startSilverM?.Invoke(wo, null); break;
+                case 7: startGoldM?.Invoke(wo, null); break;
             }
         }
 
@@ -3074,7 +3083,8 @@ namespace Multiplayer.Compat
                 sDur = (int)bankSilverDurF.GetValue(bank),
                 gDur = (int)bankGoldDurF.GetValue(bank),
                 sRep = (bool)bankSilverRepF.GetValue(bank),
-                gRep = (bool)bankGoldRepF.GetValue(bank)
+                gRep = (bool)bankGoldRepF.GetValue(bank),
+                winCountBefore = Find.WindowStack?.Windows?.Count ?? 0
             };
         }
 
@@ -3098,11 +3108,52 @@ namespace Multiplayer.Compat
                 bankGoldRepF.SetValue(b, __state.gRep);
                 SyncBankFields(b, sMp, gMp, sDur, gDur, sRep, gRep);
             }
+
+            // Wrap FloatMenu options pushed during DoRows (SilverMP, GoldMP, choiceSilverDuration, choiceGoldDuration)
+            var windows = Find.WindowStack?.Windows;
+            if (windows != null && windows.Count > __state.winCountBefore && windows[windows.Count - 1] is FloatMenu menu && menu.options != null)
+            {
+                for (int i = 0; i < menu.options.Count; i++)
+                {
+                    var opt = menu.options[i];
+                    if (opt?.action == null) continue;
+                    var origOpt = opt.action;
+                    opt.action = () =>
+                    {
+                        if (!Track2UiLog.ShouldSyncDirect()) { origOpt(); return; }
+                        var bSMp = bankSilverMpF.GetValue(b) as MapParent;
+                        var bGMp = bankGoldMpF.GetValue(b) as MapParent;
+                        int bSDur = (int)bankSilverDurF.GetValue(b);
+                        int bGDur = (int)bankGoldDurF.GetValue(b);
+                        bool bSRep = (bool)bankSilverRepF.GetValue(b);
+                        bool bGRep = (bool)bankGoldRepF.GetValue(b);
+                        origOpt();
+                        var aSMp = bankSilverMpF.GetValue(b) as MapParent;
+                        var aGMp = bankGoldMpF.GetValue(b) as MapParent;
+                        int aSDur = (int)bankSilverDurF.GetValue(b);
+                        int aGDur = (int)bankGoldDurF.GetValue(b);
+                        bool aSRep = (bool)bankSilverRepF.GetValue(b);
+                        bool aGRep = (bool)bankGoldRepF.GetValue(b);
+                        if (aSMp != bSMp || aGMp != bGMp || aSDur != bSDur || aGDur != bGDur || aSRep != bSRep || aGRep != bGRep)
+                        {
+                            bankSilverMpF.SetValue(b, bSMp);
+                            bankGoldMpF.SetValue(b, bGMp);
+                            bankSilverDurF.SetValue(b, bSDur);
+                            bankGoldDurF.SetValue(b, bGDur);
+                            bankSilverRepF.SetValue(b, bSRep);
+                            bankGoldRepF.SetValue(b, bGRep);
+                            SyncBankFields(b, aSMp, aGMp, aSDur, aGDur, aSRep, aGRep);
+                        }
+                    };
+                }
+            }
         }
 
         private static void SyncBankFields(WorldObject bank, WorldObject sMp, WorldObject gMp, int sDur, int gDur, bool sRep, bool gRep)
         {
-            if (bank == null || !bankType.IsInstanceOfType(bank)) return;
+            if (bank == null || !bankType.IsInstanceOfType(bank) || bank.Faction != Faction.OfPlayer) return;
+            if (sMp != null && sMp.Faction != bank.Faction) return;
+            if (gMp != null && gMp.Faction != bank.Faction) return;
             bankSilverMpF.SetValue(bank, sMp as MapParent);
             bankGoldMpF.SetValue(bank, gMp as MapParent);
             bankSilverDurF.SetValue(bank, sDur);
@@ -3429,6 +3480,8 @@ namespace Multiplayer.Compat
         {
             if (comp == null || gridObj == null || !outletType.IsInstanceOfType(comp) || !gridType.IsInstanceOfType(gridObj))
                 return;
+            if (comp.parent == null || comp.parent.Faction != Faction.OfPlayer || gridObj.Faction != comp.parent.Faction)
+                return;
             var oldGrid = outpostGridF.GetValue(comp);
             if (oldGrid != null) setNewOutletM.Invoke(oldGrid, new object[] { null });
             outpostGridF.SetValue(comp, gridObj);
@@ -3451,7 +3504,7 @@ namespace Multiplayer.Compat
         }
         private static void SyncConstructStart(WorldObject wo, ThingDef def)
         {
-            if (wo != null && def != null && gridType.IsInstanceOfType(wo)) constructStartM.Invoke(wo, new object[] { def });
+            if (wo != null && def != null && gridType.IsInstanceOfType(wo) && wo.Faction == Faction.OfPlayer) constructStartM.Invoke(wo, new object[] { def });
         }
 
         private static bool PreDeconstructStart(WorldObject __instance, ThingDef building)

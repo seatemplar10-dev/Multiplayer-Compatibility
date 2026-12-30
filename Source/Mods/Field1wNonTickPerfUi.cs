@@ -41,6 +41,7 @@ namespace Multiplayer.Compat
         private static Func<string, bool> failsafeUnwatch;
         private static MethodInfo failsafeWatchZeroArg;
         private static readonly Dictionary<RuntimeTypeHandle, Assembly> handleAsmCache = new Dictionary<RuntimeTypeHandle, Assembly>();
+        private static readonly Dictionary<string, Assembly> partAsmCache = new Dictionary<string, Assembly>(64);
 
         // --- 2E. SkillRow ---
         private static int cachedWidestDefCount = -1;
@@ -274,7 +275,23 @@ namespace Multiplayer.Compat
 
         private static bool PreFailsafeRun(string part, Action draw, ref bool __result)
         {
-            Assembly caller = draw?.Method?.Module?.Assembly ?? Assembly.GetCallingAssembly();
+            if (draw == null)
+            {
+                __result = false;
+                return false;
+            }
+            Assembly caller = null;
+            object target = draw.Target;
+            if (target != null)
+            {
+                caller = target.GetType().Assembly;
+            }
+            else if (part == null || !partAsmCache.TryGetValue(part, out caller))
+            {
+                caller = draw.Method?.Module?.Assembly ?? Assembly.GetCallingAssembly();
+                if (part != null && caller != null && partAsmCache.Count < 256)
+                    partAsmCache[part] = caller;
+            }
             failsafeWatchAsm(caller);
             try
             {

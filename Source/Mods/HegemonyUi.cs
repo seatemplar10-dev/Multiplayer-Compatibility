@@ -57,7 +57,8 @@ namespace Multiplayer.Compat
             // (SyncAction.cs:102, first match). The G1 gizmo offers the same order.
             Prefix(nameof(SkipInMultiplayer),
                 "EnvoyOfferCommands:Postfix",        // G5 Pawn.GetGizmos
-                "CaravanIncitementOptions:Postfix"); // F1 Settlement.GetFloatMenuOptions
+                "CaravanIncitementOptions:Postfix",  // F1 Settlement.GetFloatMenuOptions
+                "PopulationContributionMenus:Postfix"); // Settlement.GetFloatMenuOptions shared-lambda collision
             // Stage 2 (co-op fork S7): G1, G2 add only synced items. F4's pods launch through MP's synced
             // CompLaunchable.TryLaunch with the arrival action exposed (SyncMethods.cs:182); ArrivalAtSupplyPods saves its
             // settlement and realm.

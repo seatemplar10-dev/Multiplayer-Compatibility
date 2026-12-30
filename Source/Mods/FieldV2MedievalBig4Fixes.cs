@@ -829,7 +829,7 @@ namespace Multiplayer.Compat
             {
                 AccessTools.Field(cb, "replay")?.SetValue(null, null);
                 AccessTools.Field(cb, "replayUsed")?.SetValue(null, false);
-                AccessTools.Field(cb, "replayed")?.SetValue(null, null);
+                (AccessTools.Field(cb, "replayed")?.GetValue(null) as IList)?.Clear();
             }
             (AccessTools.Field("RimMarket.Buildings.StallSetupClipboard:copied")?.GetValue(null) as IList)?.Clear();
             AccessTools.DeclaredMethod("RimMarket.Market.MerchantCries:Clear", Type.EmptyTypes)?.Invoke(null, null);

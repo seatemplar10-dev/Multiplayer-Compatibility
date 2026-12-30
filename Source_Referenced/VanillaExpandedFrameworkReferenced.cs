@@ -158,6 +158,8 @@ namespace Multiplayer.Compat
 
         private static void SyncedCreateOutpost(WorldObjectDef outpostDef, Caravan creator)
         {
+            if (creator == null || !creator.Spawned || creator.Faction != Faction.OfPlayer)
+                return;
             var outpost = (Outpost)WorldObjectMaker.MakeWorldObject(outpostDef);
             outpost.Name = NameGenerator.GenerateName(creator.Faction.def.settlementNameMaker,
                 Find.WorldObjects.AllWorldObjects.OfType<Outpost>().Select(o => o.Name));
@@ -182,11 +184,19 @@ namespace Multiplayer.Compat
 
             if (Widgets.ButtonText(rect2, "Outposts.Take".Translate()))
             {
-                var thingsToTransfer = __instance.transferables
-                    .Where(x => x.HasAnyThing && x.CountToTransfer > 0)
-                    .ToDictionary(x => x.ThingDef, x => x.CountToTransfer);
+                var thingIds = new List<int>();
+                var counts = new List<int>();
+                for (int i = 0; i < __instance.transferables.Count; i++)
+                {
+                    var tr = __instance.transferables[i];
+                    if (tr.HasAnyThing && tr.CountToTransfer > 0)
+                    {
+                        thingIds.Add(tr.AnyThing.thingIDNumber);
+                        counts.Add(tr.CountToTransfer);
+                    }
+                }
 
-                SyncedTakeItems(__instance.outpost, __instance.caravan, thingsToTransfer);
+                SyncedTakeItems(__instance.outpost, __instance.caravan, thingIds, counts);
                 __instance.Close();
             }
 
@@ -202,15 +212,41 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        private static void SyncedTakeItems(Outpost outpost, Caravan caravan, Dictionary<ThingDef, int> itemsToTransfer)
+        private static TransferableOneWay FindTransferableByThingId(List<TransferableOneWay> trs, int thingId)
         {
+            for (int i = 0; i < trs.Count; i++)
+            {
+                var tr = trs[i];
+                if (!tr.HasAnyThing) continue;
+                if (tr.AnyThing.thingIDNumber == thingId) return tr;
+                var things = tr.things;
+                if (things != null)
+                {
+                    for (int j = 0; j < things.Count; j++)
+                        if (things[j]?.thingIDNumber == thingId) return tr;
+                }
+            }
+            return null;
+        }
+
+        private static void SyncedTakeItems(Outpost outpost, Caravan caravan, List<int> thingIds, List<int> counts)
+        {
+            if (outpost == null || caravan == null || !outpost.Spawned || !caravan.Spawned || thingIds == null || counts == null)
+                return;
+            if (outpost.Faction != Faction.OfPlayer || caravan.Faction != Faction.OfPlayer)
+                return;
+
             var dummyDialog = new Dialog_TakeItems(outpost, caravan);
             dummyDialog.CalculateAndRecacheTransferables();
 
-            foreach (var transferable in dummyDialog.transferables)
+            int n = Mathf.Min(thingIds.Count, counts.Count);
+            for (int k = 0; k < n; k++)
             {
-                if (transferable.HasAnyThing && itemsToTransfer.TryGetValue(transferable.ThingDef, out var count))
-                    transferable.ForceTo(count);
+                int count = counts[k];
+                if (count <= 0) continue;
+                var transferable = FindTransferableByThingId(dummyDialog.transferables, thingIds[k]);
+                if (transferable == null || !transferable.HasAnyThing) continue;
+                transferable.ForceTo(Mathf.Min(count, transferable.MaxCount));
 
                 while (transferable.HasAnyThing && transferable.CountToTransfer > 0)
                 {
@@ -242,11 +278,19 @@ namespace Multiplayer.Compat
 
             if (Widgets.ButtonText(rect2, "Outposts.Give".Translate()))
             {
-                var thingsToTransfer = __instance.transferables
-                    .Where(x => x.HasAnyThing && x.CountToTransfer > 0)
-                    .ToDictionary(x => x.ThingDef, x => x.CountToTransfer);
+                var thingIds = new List<int>();
+                var counts = new List<int>();
+                for (int i = 0; i < __instance.transferables.Count; i++)
+                {
+                    var tr = __instance.transferables[i];
+                    if (tr.HasAnyThing && tr.CountToTransfer > 0)
+                    {
+                        thingIds.Add(tr.AnyThing.thingIDNumber);
+                        counts.Add(tr.CountToTransfer);
+                    }
+                }
 
-                SyncedGiveItems(__instance.outpost, __instance.caravan, thingsToTransfer);
+                SyncedGiveItems(__instance.outpost, __instance.caravan, thingIds, counts);
                 __instance.Close();
             }
 
@@ -262,15 +306,24 @@ namespace Multiplayer.Compat
             return false;
         }
 
-        private static void SyncedGiveItems(Outpost outpost, Caravan caravan, Dictionary<ThingDef, int> itemsToTransfer)
+        private static void SyncedGiveItems(Outpost outpost, Caravan caravan, List<int> thingIds, List<int> counts)
         {
+            if (outpost == null || caravan == null || !outpost.Spawned || !caravan.Spawned || thingIds == null || counts == null)
+                return;
+            if (outpost.Faction != Faction.OfPlayer || caravan.Faction != Faction.OfPlayer)
+                return;
+
             var dummyDialog = new Dialog_GiveItems(outpost, caravan);
             dummyDialog.CalculateAndRecacheTransferables();
 
-            foreach (var transferable in dummyDialog.transferables)
+            int n = Mathf.Min(thingIds.Count, counts.Count);
+            for (int k = 0; k < n; k++)
             {
-                if (transferable.HasAnyThing && itemsToTransfer.TryGetValue(transferable.ThingDef, out var count))
-                    transferable.ForceTo(count);
+                int count = counts[k];
+                if (count <= 0) continue;
+                var transferable = FindTransferableByThingId(dummyDialog.transferables, thingIds[k]);
+                if (transferable == null || !transferable.HasAnyThing) continue;
+                transferable.ForceTo(Mathf.Min(count, transferable.MaxCount));
 
                 while (transferable.HasAnyThing && transferable.CountToTransfer > 0)
                 {
@@ -279,6 +332,7 @@ namespace Multiplayer.Compat
                     if (thing.stackCount <= transferable.CountToTransfer)
                     {
                         transferable.AdjustBy(-thing.stackCount);
+                        thing.holdingOwner?.Remove(thing);
                         outpost.AddItem(thing);
                     }
                     else

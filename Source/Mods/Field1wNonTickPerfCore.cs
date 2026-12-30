@@ -348,11 +348,30 @@ namespace Multiplayer.Compat
             {
                 InstallGunAnimEnginePatch();
                 InstallWalkMotionPatch();
+                InstallSmyhTextureVariantsPatch();
             }
             catch (Exception ex)
             {
                 Log.Warning("[MPCompat - FIELD1w TPS] Squishy.GunRecoil lock-free patch failed: " + ex);
             }
+        }
+
+        private static void InstallSmyhTextureVariantsPatch()
+        {
+            Type smyhType = AccessTools.TypeByName("GunRecoil.SmyhDirectEditor");
+            if (smyhType == null) return;
+            MethodInfo mAddTex = AccessTools.DeclaredMethod(smyhType, "AddTextureVariants");
+            if (mAddTex == null) return;
+            MpCompat.harmony.Patch(mAddTex, prefix: new HarmonyMethod(typeof(AuditSquishyGunRecoilPerf), nameof(PreAddTextureVariants)) { priority = Priority.First });
+            Log.Message("[MPCompat - FIELD1w TPS] Squishy.SmyhDirectEditor.AddTextureVariants redundant-bundle-scan guard active.");
+        }
+
+        private static bool PreAddTextureVariants(ThingDef def, System.Collections.IList variants)
+        {
+            // AddGraphicVariants already extracted Graphic_Random.subGraphics; skip 78x uncached ContentFinder<Texture2D>.Get scans across all mod bundles.
+            if (variants != null && variants.Count > 0)
+                return false;
+            return true;
         }
 
         private static void InstallGunAnimEnginePatch()

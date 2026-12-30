@@ -5078,6 +5078,7 @@ namespace Multiplayer.Compat
                     "CustomBaseFramework.Patch_AngriffNebenher:Prefix",
                     "CustomBaseFramework.Patch_GravshipNebenher:Prefix",
                     "CustomBaseFramework.Patch_KapselnNebenher:Prefix",
+                    "CustomBaseFramework.Patch_KarawaneNebenher:Prefix",
                 };
                 for (int i = 0; i < nebenherTargets.Length; i++)
                 {

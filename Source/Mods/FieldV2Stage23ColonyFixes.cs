@@ -888,6 +888,15 @@ namespace Multiplayer.Compat
                 PatchVoid("Worldbuilder.Window_SettlementCustomization", "SaveToFaction");
                 PatchVoid("Worldbuilder.Window_FactionCustomization", "SaveIndividualChanges");
                 PatchVoid("Worldbuilder.Window_MapMarkerCustomization", "SaveIndividualChanges");
+                PatchVoid("Worldbuilder.Window_SettlementCustomization", "DeleteSettlement");
+                PatchVoid("Worldbuilder.WorldGizmoUtility_WorldUIOnGUI_Patch", "AddMarkerAction", new[] { typeof(PlanetTile) });
+                PatchVoid("Worldbuilder.SettlementActionUtility", "BeginRelocate", new[] { typeof(Settlement) });
+                var mMarkerGizmos = AccessTools.DeclaredMethod(AccessTools.TypeByName("Worldbuilder.WorldObject_MapMarker"), "GetGizmos");
+                if (mMarkerGizmos != null)
+                {
+                    h.Patch(mMarkerGizmos, postfix: new HarmonyMethod(typeof(FieldV2Worldbuilder), nameof(PostMapMarkerGizmos)));
+                    patched++;
+                }
 
                 // Multifaction Faction.OfPlayer guards
                 var tCust = AccessTools.TypeByName("Worldbuilder.CustomizationDataCollections");
@@ -930,6 +939,20 @@ namespace Multiplayer.Compat
         }
 
         private static bool BlockInMpPlayingVoid() => !ShouldBlockLiveEditor();
+
+        private static IEnumerable<Gizmo> PostMapMarkerGizmos(IEnumerable<Gizmo> __result)
+        {
+            if (!MP.IsInMultiplayer || Current.ProgramState != ProgramState.Playing || __result == null)
+                return __result;
+            var eraseLabel = "WB_GizmoEraseMarkerLabel".Translate();
+            var list = __result as List<Gizmo> ?? __result.ToList();
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] is Command_Action cmd && cmd.defaultLabel == eraseLabel)
+                    cmd.action = () => ShouldBlockLiveEditor();
+            }
+            return list;
+        }
 
         private static bool BlockInMpPlayingBool(ref bool __result)
         {
