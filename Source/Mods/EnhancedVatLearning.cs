@@ -6,6 +6,7 @@ namespace Multiplayer.Compat
     /// <see href="https://github.com/SmArtKar/EnhancedVatLearning"/>
     /// <see href="https://steamcommunity.com/sharedfiles/filedetails/?id=2908453851"/>
     [MpCompatFor("smartkar.enhancedvatlearning")]
+    [MpCompatFor("ninagoblin.enhancedvatlearning")]
     public class EnhancedVatLearning
     {
         public EnhancedVatLearning(ModContentPack mod) 

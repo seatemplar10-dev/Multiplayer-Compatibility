@@ -5487,12 +5487,14 @@ namespace Multiplayer.Compat
     }
 
     // =========================================================================
-    // 13d. Medieval Visible Pants Addon (aqued.medievalpants)
-    // Fixes: ApparelSwitch.CompSwitchApparel.GetFloatMenuOptions.
+    // 13d. Medieval Visible Pants Addon (aqued.medievalpants) & CVN Mechanoid Warfare Core (shunthewitch.cvnmechanoidwarfarecore)
+    // Fixes: ApparelSwitch.CompSwitchApparel.TrySwitchApparel (covers both GetFloatMenuOptions and CompGetWornGizmosExtra).
     // =========================================================================
     [MpCompatFor("aqued.medievalpants")]
+    [MpCompatFor("shunthewitch.cvnmechanoidwarfarecore")]
     public class AuditT2_ApparelSwitch
     {
+        private static bool initialized;
         private static Type compType, modType;
         private static PropertyInfo propsProp, pawnProp;
         private static FieldInfo apparelListF, curOptF, ticksF, jobDefF;
@@ -5500,13 +5502,14 @@ namespace Multiplayer.Compat
 
         public AuditT2_ApparelSwitch(ModContentPack mod)
         {
+            if (initialized) return;
             try
             {
                 compType = AccessTools.TypeByName("ApparelSwitch.CompSwitchApparel");
                 modType = AccessTools.TypeByName("ApparelSwitch.ApparelSwitchMod");
                 if (compType == null)
                 {
-                    Track2UiLog.Warn("Medieval Pants", "ApparelSwitch.CompSwitchApparel not found, skipping");
+                    Track2UiLog.Warn("ApparelSwitch", "ApparelSwitch.CompSwitchApparel not found, skipping");
                     return;
                 }
                 propsProp = AccessTools.Property(compType, "Props");
@@ -5515,47 +5518,43 @@ namespace Multiplayer.Compat
                 curOptF = AccessTools.Field(compType, "curApparelSwitchOption");
                 switchM = AccessTools.DeclaredMethod(compType, "SwitchApparel");
                 jobDefF = modType == null ? null : AccessTools.Field(modType, "AS_SwitchApparel");
-                var getOptsM = AccessTools.DeclaredMethod(compType, "GetFloatMenuOptions");
+                var trySwitchM = AccessTools.DeclaredMethod(compType, "TrySwitchApparel");
 
-                if (getOptsM == null || propsProp == null || pawnProp == null || apparelListF == null || curOptF == null || switchM == null)
+                if (trySwitchM == null || propsProp == null || pawnProp == null || apparelListF == null || curOptF == null || switchM == null)
                 {
-                    Track2UiLog.Warn("Medieval Pants", "CompSwitchApparel members not found, skipping");
+                    Track2UiLog.Warn("ApparelSwitch", "CompSwitchApparel members not found, skipping");
                     return;
                 }
 
                 MP.RegisterSyncMethod(typeof(AuditT2_ApparelSwitch), nameof(SyncSwitchApparel)).CancelIfAnyArgNull();
-                MpCompat.harmony.Patch(getOptsM, postfix: new HarmonyMethod(typeof(AuditT2_ApparelSwitch), nameof(PostGetFloatMenuOptions)) { priority = Priority.Last });
-                Track2UiLog.Ok("Medieval Pants", "ApparelSwitch.CompSwitchApparel float menu synced");
+                MpCompat.harmony.Patch(trySwitchM, prefix: new HarmonyMethod(typeof(AuditT2_ApparelSwitch), nameof(PreTrySwitchApparel)) { priority = Priority.First });
+                initialized = true;
+                Track2UiLog.Ok("ApparelSwitch", "CompSwitchApparel.TrySwitchApparel (float menu + worn gizmo) synced");
             }
             catch (Exception e)
             {
-                Track2UiLog.Fail("Medieval Pants", "setup", e);
+                Track2UiLog.Fail("ApparelSwitch", "setup", e);
             }
         }
 
-        private static IEnumerable<FloatMenuOption> PostGetFloatMenuOptions(IEnumerable<FloatMenuOption> __result, ThingComp __instance)
+        private static bool PreTrySwitchApparel(ThingComp __instance, object apparelSwitchOption)
         {
-            int idx = 0;
-            foreach (var opt in __result)
-            {
-                int capturedIdx = idx++;
-                if (opt?.action != null)
-                {
-                    var comp = __instance;
-                    var orig = opt.action;
-                    opt.action = () =>
-                    {
-                        if (!Track2UiLog.ShouldSyncDirect()) { orig(); return; }
-                        SyncSwitchApparel(comp, capturedIdx);
-                    };
-                }
-                yield return opt;
-            }
+            if (!Track2UiLog.ShouldSyncDirect()) return true;
+            if (__instance == null || apparelSwitchOption == null) return false;
+            var props = propsProp.GetValue(__instance);
+            if (props == null || apparelListF.GetValue(props) is not IList list) return false;
+            int idx = list.IndexOf(apparelSwitchOption);
+            if (idx < 0) return false;
+            SyncSwitchApparel(__instance, idx);
+            return false;
         }
 
         private static void SyncSwitchApparel(ThingComp comp, int optionIndex)
         {
-            if (comp == null || !compType.IsInstanceOfType(comp)) return;
+            if (comp == null || comp.parent == null || comp.parent.Destroyed || !compType.IsInstanceOfType(comp)) return;
+            var pawn = pawnProp.GetValue(comp) as Pawn;
+            if (pawn == null || pawn.Destroyed || pawn.Dead || pawn.apparel == null) return;
+            if (comp.parent is not Apparel ap || !pawn.apparel.WornApparel.Contains(ap)) return;
             var props = propsProp.GetValue(comp);
             if (props == null || apparelListF.GetValue(props) is not IList list || optionIndex < 0 || optionIndex >= list.Count)
                 return;
@@ -5566,9 +5565,8 @@ namespace Multiplayer.Compat
             if (ticks > 0)
             {
                 curOptF.SetValue(comp, opt);
-                var pawn = pawnProp.GetValue(comp) as Pawn;
                 var jobDef = jobDefF?.GetValue(null) as JobDef;
-                if (pawn != null && jobDef != null)
+                if (jobDef != null)
                     pawn.jobs.TryTakeOrderedJob(JobMaker.MakeJob(jobDef, comp.parent), JobTag.Misc, false);
             }
             else
