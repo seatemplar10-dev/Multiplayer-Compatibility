@@ -1991,7 +1991,7 @@ namespace Multiplayer.Compat
 
         internal static Type modType, settingsType, stateType, identityType, dialogType;
         internal static FieldInfo fModSettings;
-        internal static FieldInfo fThreatCaps, fUncappedEras, fRandomStyleEvents, fRequireMastery;
+        internal static FieldInfo fThreatCaps, fUncappedEras, fRandomStyleEvents, fRequireMastery, fThreatCapEasing, fEasingThreatCount;
         internal static MethodInfo mIsEraUncapped, mGetThreatCap;
         internal static FieldInfo fMasteredEras, fPendingMasteryEras;
         internal static Func<HashSet<TechLevel>> gMasteredEras, gPendingMasteryEras;
@@ -2004,6 +2004,8 @@ namespace Multiplayer.Compat
             public Dictionary<TechLevel, bool> uncappedEras = new Dictionary<TechLevel, bool>();
             public bool randomStyleEvents;
             public bool requireMastery;
+            public bool threatCapEasing;
+            public int easingThreatCount = 3;
 
             public static PetoSettingsSnapshot CreateDefaults()
             {
@@ -2060,6 +2062,8 @@ namespace Multiplayer.Compat
             fUncappedEras = AccessTools.Field(settingsType, "uncappedEras");
             fRandomStyleEvents = AccessTools.Field(settingsType, "randomStyleEvents");
             fRequireMastery = AccessTools.Field(settingsType, "requireMastery");
+            fThreatCapEasing = AccessTools.Field(settingsType, "threatCapEasing");
+            fEasingThreatCount = AccessTools.Field(settingsType, "easingThreatCount");
             mIsEraUncapped = AccessTools.Method(settingsType, "IsEraUncapped", new[] { typeof(TechLevel) });
             mGetThreatCap = AccessTools.Method(settingsType, "GetThreatCap", new[] { typeof(TechLevel) });
 
@@ -2097,6 +2101,14 @@ namespace Multiplayer.Compat
 
             if (dialogType != null)
             {
+                var dlgDraw = AccessTools.DeclaredMethod(dialogType, "DoWindowContents");
+                if (dlgDraw != null)
+                {
+                    harmony.Patch(dlgDraw,
+                        prefix: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(PreDoSettings)),
+                        finalizer: new HarmonyMethod(typeof(PetoProgressionCompat), nameof(FinDoSettings)));
+                    patched++;
+                }
                 var dlgClose = AccessTools.Method(dialogType, "PostClose");
                 if (dlgClose != null)
                 {
@@ -2168,6 +2180,8 @@ namespace Multiplayer.Compat
                 snap.uncappedEras = new Dictionary<TechLevel, bool>(uncaps);
             if (fRandomStyleEvents != null) snap.randomStyleEvents = (bool)fRandomStyleEvents.GetValue(s);
             if (fRequireMastery != null) snap.requireMastery = (bool)fRequireMastery.GetValue(s);
+            if (fThreatCapEasing != null) snap.threatCapEasing = (bool)fThreatCapEasing.GetValue(s);
+            if (fEasingThreatCount != null) snap.easingThreatCount = (int)fEasingThreatCount.GetValue(s);
             return snap;
         }
 
@@ -2179,6 +2193,8 @@ namespace Multiplayer.Compat
             fUncappedEras?.SetValue(s, new Dictionary<TechLevel, bool>(snap.uncappedEras));
             fRandomStyleEvents?.SetValue(s, snap.randomStyleEvents);
             fRequireMastery?.SetValue(s, snap.requireMastery);
+            fThreatCapEasing?.SetValue(s, snap.threatCapEasing);
+            fEasingThreatCount?.SetValue(s, snap.easingThreatCount);
         }
 
         internal static void ApplySessionSettings(PetoSettingsSnapshot snap, bool rebuildStorytellerComps)
@@ -2211,12 +2227,12 @@ namespace Multiplayer.Compat
                 uncapVals.Add(kv.Value);
             }
             SyncPetoSettings(techKeys.ToArray(), capVals.ToArray(), uncapKeys.ToArray(), uncapVals.ToArray(),
-                snap.randomStyleEvents, snap.requireMastery);
+                snap.randomStyleEvents, snap.requireMastery, snap.threatCapEasing, snap.easingThreatCount);
         }
 
         private static void SyncPetoSettings(
             int[] capKeys, float[] capVals, int[] uncapKeys, bool[] uncapVals,
-            bool randomStyleEvents, bool requireMastery)
+            bool randomStyleEvents, bool requireMastery, bool threatCapEasing, int easingThreatCount)
         {
             var comp = GameComponent_PetoMp.Instance;
             if (comp == null) return;
@@ -2224,7 +2240,9 @@ namespace Multiplayer.Compat
             var snap = new PetoSettingsSnapshot
             {
                 randomStyleEvents = randomStyleEvents,
-                requireMastery = requireMastery
+                requireMastery = requireMastery,
+                threatCapEasing = threatCapEasing,
+                easingThreatCount = easingThreatCount
             };
             if (capKeys != null && capVals != null)
             {
@@ -2563,6 +2581,8 @@ namespace Multiplayer.Compat
             if (syncedSettings.uncappedEras == null) syncedSettings.uncappedEras = new Dictionary<TechLevel, bool>();
             Scribe_Values.Look(ref syncedSettings.randomStyleEvents, "peto_randomStyleEvents", false);
             Scribe_Values.Look(ref syncedSettings.requireMastery, "peto_requireMastery", false);
+            Scribe_Values.Look(ref syncedSettings.threatCapEasing, "peto_threatCapEasing", false);
+            Scribe_Values.Look(ref syncedSettings.easingThreatCount, "peto_easingThreatCount", 3);
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit)
             {

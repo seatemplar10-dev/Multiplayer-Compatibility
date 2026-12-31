@@ -13,14 +13,15 @@ namespace Multiplayer.Compat
     [MpCompatFor("ferny.ChesterChoose")]
     internal class ChesterChooseL1
     {
-        static Type stateType;
-        static FieldInfo executing;
+        static Type stateType, dialogType;
+        static FieldInfo executing, fDeckPos;
 
         public ChesterChooseL1(ModContentPack mod)
         {
             stateType = AccessTools.TypeByName("ChesterChoose.State");
-            var dialog = AccessTools.TypeByName("ChesterChoose.Dialog_ChesterCards");
+            dialogType = AccessTools.TypeByName("ChesterChoose.Dialog_ChesterCards");
             executing = AccessTools.Field(stateType, "executingEvents");
+            fDeckPos = AccessTools.Field(stateType, "deckWindowPosition");
             if (executing == null) throw new Exception("ChesterChoose: State.executingEvents not found");
 
             // deck generation + dialog header use Rand (and mutate then restore storyteller state) from UI code
@@ -28,13 +29,35 @@ namespace Multiplayer.Compat
             {
                 AccessTools.Method(stateType, "GenerateRedrawCards"),
                 AccessTools.Method(stateType, "GenerateBlindCards"),
-                AccessTools.Constructor(dialog, new[] { typeof(System.Collections.Generic.List<FiringIncident>), typeof(bool), typeof(int), typeof(int), AccessTools.TypeByName("ChesterChoose.CardPool") }),
+                AccessTools.Constructor(dialogType, new[] { typeof(System.Collections.Generic.List<FiringIncident>), typeof(bool), typeof(int), typeof(int), AccessTools.TypeByName("ChesterChoose.CardPool") }),
             });
 
             MP.RegisterSyncMethod(typeof(ChesterChooseL1), nameof(SyncedFire));
             MpCompat.harmony.Patch(AccessTools.Method(typeof(Storyteller), nameof(Storyteller.TryFire)),
                 prefix: new HarmonyMethod(typeof(ChesterChooseL1), nameof(PreTryFire)) { priority = Priority.First });
-            Log.Message("[MPCompat - FULL1127 L1] ChesterChoose: card pick fire + deck Rand isolation registered");
+            if (dialogType != null)
+            {
+                var mDraw = AccessTools.DeclaredMethod(dialogType, "DoWindowContents");
+                if (mDraw != null)
+                    MpCompat.harmony.Patch(mDraw, prefix: new HarmonyMethod(typeof(ChesterChooseL1), nameof(PreCardsDraw)) { priority = Priority.First });
+            }
+            var mExpose = AccessTools.DeclaredMethod(stateType, "ExposeData");
+            if (mExpose != null && fDeckPos != null)
+                MpCompat.harmony.Patch(mExpose, prefix: new HarmonyMethod(typeof(ChesterChooseL1), nameof(PreExposeResetDeckPos)));
+            Log.Message("[MPCompat - FULL1127 L1] ChesterChoose: card pick fire + host-only cards + deck Rand isolation registered");
+        }
+
+        static bool PreCardsDraw(Window __instance)
+        {
+            if (!MP.IsInMultiplayer || MP.IsHosting) return true;
+            __instance?.Close(false);
+            return false;
+        }
+
+        static void PreExposeResetDeckPos()
+        {
+            if (MP.IsInMultiplayer && Scribe.mode == LoadSaveMode.Saving)
+                fDeckPos.SetValue(null, UnityEngine.Vector2.zero);
         }
 
         static bool PreTryFire(FiringIncident fi, ref bool __result)
