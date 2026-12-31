@@ -286,12 +286,26 @@ namespace Multiplayer.Compat
                 mDropJump = AccessTools.DeclaredMethod(queueType, "DropJump", new[] { typeof(Thing) });
                 MethodInfo mTakeJump = AccessTools.DeclaredMethod(queueType, "TakeJump", new[] { typeof(Thing), typeof(PlanetTile).MakeByRefType() });
                 MethodInfo mOrderJump = AccessTools.DeclaredMethod(queueType, "OrderJump");
+                MethodInfo mOrderFleet = AccessTools.DeclaredMethod(queueType, "OrderFleet");
                 MethodInfo mOpenNextRitual = AccessTools.DeclaredMethod(queueType, "OpenNextRitual", Type.EmptyTypes);
+                MethodInfo mReleaseHeld = AccessTools.DeclaredMethod(queueType, "ReleaseHeldEscorts", Type.EmptyTypes);
+                Type fleetJumpType = AccessTools.TypeByName("GravshipFleet.FleetJump");
+                MethodInfo mFleetOrder = fleetJumpType == null ? null : AccessTools.DeclaredMethod(fleetJumpType, "Order");
 
                 int patched = 0;
                 if (mOrderJump != null)
                 {
                     MpCompat.harmony.Patch(mOrderJump, prefix: new HarmonyMethod(typeof(Field1xGravshipFleetFix), nameof(PreOrderJump)) { priority = Priority.First });
+                    patched++;
+                }
+                if (mOrderFleet != null)
+                {
+                    MpCompat.harmony.Patch(mOrderFleet, prefix: new HarmonyMethod(typeof(Field1xGravshipFleetFix), nameof(PreOrderJump)) { priority = Priority.First });
+                    patched++;
+                }
+                if (mFleetOrder != null)
+                {
+                    MpCompat.harmony.Patch(mFleetOrder, prefix: new HarmonyMethod(typeof(Field1xGravshipFleetFix), nameof(PreOrderJump)) { priority = Priority.First });
                     patched++;
                 }
                 if (mTakeJump != null)
@@ -304,7 +318,12 @@ namespace Multiplayer.Compat
                     MpCompat.harmony.Patch(mOpenNextRitual, prefix: new HarmonyMethod(typeof(Field1xGravshipFleetFix), nameof(PreOpenNextRitual)) { priority = Priority.First });
                     patched++;
                 }
-                Log.Message($"{Tag}installed {patched}/3 guards (OrderJump reject + TakeJump DropJump cleanup + OpenNextRitual skip in MP).");
+                if (mReleaseHeld != null)
+                {
+                    MpCompat.harmony.Patch(mReleaseHeld, prefix: new HarmonyMethod(typeof(Field1xGravshipFleetFix), nameof(PreOpenNextRitual)) { priority = Priority.First });
+                    patched++;
+                }
+                Log.Message($"{Tag}installed {patched}/6 guards (OrderJump/OrderFleet/FleetJump.Order reject + TakeJump DropJump cleanup + OpenNextRitual/ReleaseHeldEscorts skip in MP).");
             }
             catch (Exception ex)
             {

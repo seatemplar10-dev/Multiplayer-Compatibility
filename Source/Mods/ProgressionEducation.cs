@@ -222,6 +222,8 @@ namespace Multiplayer.Compat
         internal static Type classroomType, studyGroupType, managerType, renameDialogType;
         internal static FieldInfo classroomIdField, classroomColorField, sgIdField, sgTeacherField, sgStudentsField, sgNameField, sgStartField, sgEndField, sgClassroomField, sgGoalField, sgSuspendedField, sgSubjectField;
         internal static FieldInfo skillFocusField, trackField, tierField, settingsClassroomField, editRefField;
+        internal static Type therapyLogicType;
+        internal static FieldInfo therapyFocusField, therapyMemoryField, therapySkillField, therapyTraitField, therapyDesireField;
         internal static FieldInfo classroomBoardField, renameCreateLetterField, createStudyGroupField;
         internal static MethodInfo mgrInstance, mgrClassrooms, mgrStudyGroups, mgrAdd, mgrRemove, mgrNotify, mgrApply, genDef, sgRemoveStudent, sgCancel, sgSuspend, clearSchedule, mgrNextId;
         internal static bool inInit, inCreate, inEdit, UiActive;
@@ -245,6 +247,16 @@ namespace Multiplayer.Compat
             var board = AccessTools.TypeByName("ProgressionEducation.CompLearningBoard");
             var skillLogic = AccessTools.TypeByName("ProgressionEducation.SkillClassLogic");
             var profLogic = AccessTools.TypeByName("ProgressionEducation.ProficiencyClassLogic");
+            // Vlad List 2 Row 104: optional ProgressionTherapy.TherapyClassLogic (5 fields)
+            therapyLogicType = AccessTools.TypeByName("ProgressionTherapy.TherapyClassLogic");
+            if (therapyLogicType != null)
+            {
+                therapyFocusField = AccessTools.Field(therapyLogicType, "focusType");
+                therapyMemoryField = AccessTools.Field(therapyLogicType, "targetMemoryDef");
+                therapySkillField = AccessTools.Field(therapyLogicType, "targetTraumaticSkill");
+                therapyTraitField = AccessTools.Field(therapyLogicType, "targetTraumaticTrait");
+                therapyDesireField = AccessTools.Field(therapyLogicType, "targetTraumaticDesireDefName");
+            }
             if (classroomType == null || studyGroupType == null || managerType == null || renameDialogType == null || settingsDialog == null || createDialog == null
                 || editDialog == null || mainTab == null || timeUtil == null || board == null || skillLogic == null || profLogic == null)
             {
@@ -484,9 +496,18 @@ namespace Multiplayer.Compat
             var g = studyGroup;
             var logic = sgSubjectField.GetValue(g);
             var students = ((IEnumerable)sgStudentsField.GetValue(g)).Cast<Pawn>().ToList();
+            var packedDefs = FieldDefName(skillFocusField, logic) + "|" + FieldDefName(trackField, logic) + "|" + FieldDefName(tierField, logic);
+            if (therapyLogicType != null && therapyLogicType.IsInstanceOfType(logic) && therapyFocusField != null)
+            {
+                int focusInt = Convert.ToInt32(therapyFocusField.GetValue(logic));
+                string mem = (therapyMemoryField?.GetValue(logic) as Def)?.defName ?? "";
+                string sk = (therapySkillField?.GetValue(logic) as Def)?.defName ?? "";
+                string tr = (therapyTraitField?.GetValue(logic) as Def)?.defName ?? "";
+                string des = (therapyDesireField?.GetValue(logic) as string) ?? "";
+                packedDefs += "|" + focusInt + "|" + mem + "|" + sk + "|" + tr + "|" + des;
+            }
             SyncedCreate((Pawn)sgTeacherField.GetValue(g), students, (string)sgNameField.GetValue(g), (int)sgGoalField.GetValue(g), (int)sgStartField.GetValue(g),
-                (int)sgEndField.GetValue(g), ClassroomId(sgClassroomField.GetValue(g)), logic.GetType().FullName,
-                FieldDefName(skillFocusField, logic) + "|" + FieldDefName(trackField, logic) + "|" + FieldDefName(tierField, logic));
+                (int)sgEndField.GetValue(g), ClassroomId(sgClassroomField.GetValue(g)), logic.GetType().FullName, packedDefs);
             return false;
         }
         private static string FieldDefName(FieldInfo f, object logic) =>
@@ -586,6 +607,19 @@ namespace Multiplayer.Compat
             if (skillDef != "") skillFocusField.SetValue(logic, DefDatabase<SkillDef>.GetNamedSilentFail(skillDef));
             if (trackDef != "") trackField.SetValue(logic, DefByName(trackField.FieldType, trackDef));
             if (tierDef != "") tierField.SetValue(logic, DefByName(tierField.FieldType, tierDef));
+            if (defParts.Length >= 8 && therapyLogicType != null && therapyLogicType.IsInstanceOfType(logic))
+            {
+                if (therapyFocusField != null && int.TryParse(defParts[3], out int focusInt))
+                    therapyFocusField.SetValue(logic, Enum.ToObject(therapyFocusField.FieldType, focusInt));
+                if (therapyMemoryField != null && !string.IsNullOrEmpty(defParts[4]))
+                    therapyMemoryField.SetValue(logic, DefDatabase<ThoughtDef>.GetNamedSilentFail(defParts[4]));
+                if (therapySkillField != null && !string.IsNullOrEmpty(defParts[5]))
+                    therapySkillField.SetValue(logic, DefDatabase<SkillDef>.GetNamedSilentFail(defParts[5]));
+                if (therapyTraitField != null && !string.IsNullOrEmpty(defParts[6]))
+                    therapyTraitField.SetValue(logic, DefDatabase<TraitDef>.GetNamedSilentFail(defParts[6]));
+                if (therapyDesireField != null)
+                    therapyDesireField.SetValue(logic, string.IsNullOrEmpty(defParts[7]) ? null : defParts[7]);
+            }
             sgSubjectField.SetValue(g, logic);
             mgrAdd.Invoke(Mgr, new[] { g });
             genDef.Invoke(null, new[] { g });

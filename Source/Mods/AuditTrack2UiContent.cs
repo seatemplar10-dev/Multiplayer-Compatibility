@@ -834,12 +834,13 @@ namespace Multiplayer.Compat
         private static Type hangarType, orderType, winCfgType, classDefType, paintType, paintChoiceType;
         private static Type moduleDefType, stickerType;
         private static Type dropDlgType, orbitalDropType, orbitMoveType, compHeadType;
-        private static Type groundAttackType, meltdownMcType, rocketPatchType, seekGcType, weaponModeType;
+        private static Type groundAttackType, meltdownMcType, rocketPatchType, seekGcType, seekMcType, weaponModeType, dockProviderType;
 
-        private static MethodInfo cancelOrderM, dockKnightM, orderDockM, releaseM, orderRefitM, paintApplyM;
+        private static MethodInfo cancelOrderM, dockKnightM, orderDockM, releaseM, orderRefitM, paintApplyM, knightCellM, setEndRotM;
         private static int orderRefitParamCount;
         private static MethodInfo pilotSeatM, boardM, choseTileM, launchGroupM;
-        private static MethodInfo groundSetM, startOverloadM, cancelOverloadM, startClimbM, rocketToggleM, seekSetM, weaponSwapM;
+        private static MethodInfo groundSetM, startOverloadM, cancelOverloadM, startClimbM, rocketToggleM, seekSetM, seekToggledM, weaponSwapM;
+        private static PropertyInfo hangarGeoProp, geoRot8Prop, vehicleDefProp, vehiclePatherProp;
 
         private static FieldInfo pilotStaysAboardF, hangarOrderF, winCfgHangarF;
         private static FieldInfo ordClsF, ordSkinF, ordHeadIdxF, ordLsF, ordVsF, ordTurretKeysF, ordPaintF, ordPaint1F, ordPaint2F, ordPaint3F, ordModulesF;
@@ -890,7 +891,9 @@ namespace Multiplayer.Compat
                 meltdownMcType = AccessTools.TypeByName("LIK.MapComponent_Meltdown");
                 rocketPatchType = AccessTools.TypeByName("LIK.Patch_RocketToggleGizmo");
                 seekGcType = AccessTools.TypeByName("LIK.GameComponent_Seek");
+                seekMcType = AccessTools.TypeByName("LIK.MapComponent_KnightSeek");
                 weaponModeType = AccessTools.TypeByName("LIK.WeaponModeUtil");
+                dockProviderType = AccessTools.TypeByName("LIK.FloatMenuOptionProvider_DockKnight");
 
                 // 4a) Building_KnightHangar
                 if (hangarType != null)
@@ -1095,6 +1098,40 @@ namespace Multiplayer.Compat
                     {
                         MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncKnightSeek)).CancelIfAnyArgNull();
                         h.Patch(seekSetM, prefix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PreKnightSeek)));
+                        patched++;
+                    }
+                }
+                // Vlad List 2 Row 65: sync MapComponent_KnightSeek.Toggled (clears paths / ends jobs)
+                if (seekMcType != null)
+                {
+                    seekToggledM = AccessTools.DeclaredMethod(seekMcType, "Toggled");
+                    if (seekToggledM != null)
+                    {
+                        MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncKnightSeekToggled)).CancelIfAnyArgNull();
+                        h.Patch(seekToggledM, prefix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PreKnightSeekToggled)));
+                        patched++;
+                    }
+                }
+                // Vlad List 2 Row 102: FloatMenuOptionProvider_DockKnight checks TryTakeOrderedJob return value (false in MP UI)
+                // so SetEndRotation and OrderDock were never reached. Route the float menu option through one synced call.
+                if (dockProviderType != null && hangarType != null && orderDockM != null)
+                {
+                    knightCellM = AccessTools.DeclaredMethod(hangarType, "KnightCell");
+                    hangarGeoProp = AccessTools.Property(hangarType, "Geo");
+                    geoRot8Prop = hangarGeoProp == null ? null : AccessTools.Property(hangarGeoProp.PropertyType, "Rot8");
+                    var vpType = AccessTools.TypeByName("Vehicles.VehiclePawn");
+                    vehicleDefProp = vpType == null ? null : AccessTools.Property(vpType, "VehicleDef");
+                    var vpPatherF = vpType == null ? null : AccessTools.Field(vpType, "vehiclePather");
+                    vehiclePatherProp = vpType == null ? null : AccessTools.Property(vpType, "vehiclePather");
+                    var patherT = vpPatherF?.FieldType ?? vehiclePatherProp?.PropertyType ?? AccessTools.TypeByName("Vehicles.VehiclePathFollower");
+                    setEndRotM = patherT == null ? null : AccessTools.DeclaredMethod(patherT, "SetEndRotation");
+                    var mDockOpt = AccessTools.DeclaredMethod(dockProviderType, "GetSingleOptionFor");
+                    if (mDockOpt != null && knightCellM != null && hangarGeoProp != null && geoRot8Prop != null && vehicleDefProp != null && setEndRotM != null)
+                    {
+                        MP.RegisterSyncMethod(typeof(AuditT2_ImperialKnights), nameof(SyncFloatMenuDockKnight))
+                            .SetContext(SyncContext.QueueOrder_Down)
+                            .CancelIfAnyArgNull();
+                        h.Patch(mDockOpt, postfix: new HarmonyMethod(typeof(AuditT2_ImperialKnights), nameof(PostDockKnightOption)));
                         patched++;
                     }
                 }
@@ -1550,6 +1587,59 @@ namespace Multiplayer.Compat
             var gc = Current.Game?.GetComponent(seekGcType);
             if (gc != null)
                 seekSetM.Invoke(gc, new object[] { knight, val });
+        }
+
+        private static bool PreKnightSeekToggled(MapComponent __instance, Pawn v, bool on)
+        {
+            if (!Track2UiLog.ShouldSyncUi() || __instance?.map == null || v == null) return true;
+            SyncKnightSeekToggled(__instance.map, v, on);
+            return false;
+        }
+        private static void SyncKnightSeekToggled(Map map, Thing knight, bool on)
+        {
+            if (map == null || knight == null || knight.Destroyed || !knight.Spawned) return;
+            var mc = map.GetComponent(seekMcType);
+            if (mc != null)
+                seekToggledM.Invoke(mc, new object[] { knight, on });
+        }
+
+        private static void PostDockKnightOption(Thing clickedThing, FloatMenuContext context, FloatMenuOption __result)
+        {
+            if (!MP.IsInMultiplayer || __result == null || __result.action == null || clickedThing == null || context?.FirstSelectedPawn == null)
+                return;
+            if (!hangarType.IsInstanceOfType(clickedThing))
+                return;
+            var hangar = clickedThing;
+            var knight = context.FirstSelectedPawn;
+            var origAction = __result.action;
+            __result.action = () =>
+            {
+                if (Track2UiLog.ShouldSyncUi())
+                    SyncFloatMenuDockKnight(hangar, knight);
+                else
+                    origAction();
+            };
+        }
+
+        private static void SyncFloatMenuDockKnight(Thing hangar, Pawn knight)
+        {
+            if (hangar == null || hangar.Destroyed || !hangar.Spawned || knight == null || knight.Destroyed || !knight.Spawned || knight.jobs == null)
+                return;
+            if (!hangarType.IsInstanceOfType(hangar)) return;
+            var vDef = vehicleDefProp.GetValue(knight);
+            if (vDef == null) return;
+            var dest = (IntVec3)knightCellM.Invoke(hangar, new[] { vDef });
+            var job = JobMaker.MakeJob(JobDefOf.Goto, dest);
+            job.locomotionUrgency = LocomotionUrgency.Walk;
+            if (knight.jobs.TryTakeOrderedJob(job, JobTag.Misc))
+            {
+                var pather = AccessTools.Field(knight.GetType(), "vehiclePather")?.GetValue(knight) ?? vehiclePatherProp?.GetValue(knight);
+                var geo = hangarGeoProp.GetValue(hangar);
+                var rot8 = geo == null ? null : geoRot8Prop.GetValue(geo);
+                if (pather != null && rot8 != null)
+                    setEndRotM.Invoke(pather, new[] { rot8 });
+                orderDockM.Invoke(hangar, new object[] { knight });
+            }
         }
 
         private static bool PreWeaponSwap(Pawn __0, string __1, string __2, bool __3)
@@ -6763,7 +6853,7 @@ namespace Multiplayer.Compat
     public class AuditT2_SlingFramework
     {
         private static Type approachType, skyfallerType, targetingType, compSlingType;
-        private static MethodInfo genLandingMapM, divertM, positionsM, configArrivalM;
+        private static MethodInfo genLandingMapM, positionsM, configArrivalM;
         private static PropertyInfo slingLoadProp;
         private static FieldInfo sfVehicleF;
 
@@ -6791,15 +6881,10 @@ namespace Multiplayer.Compat
                 }
                 if (skyfallerType != null)
                 {
-                    divertM = AccessTools.DeclaredMethod(skyfallerType, "Divert");
+                    // Vlad List 2 Row 52: Divert() is pure UI (opens SlingRouteWindow); moved InterruptApproach + route/targeter
+                    // syncs to VladL2_SlingFrameworkFull in FieldV2VladList2SecABAndVehicles.cs.
                     configArrivalM = AccessTools.DeclaredMethod(skyfallerType, "ConfigureArrival");
                     sfVehicleF = AccessTools.Field(skyfallerType, "vehicle");
-                    if (divertM != null)
-                    {
-                        MP.RegisterSyncMethod(typeof(AuditT2_SlingFramework), nameof(SyncSkyfallerDivert)).CancelIfAnyArgNull();
-                        h.Patch(divertM, prefix: new HarmonyMethod(typeof(AuditT2_SlingFramework), nameof(PreSkyfallerDivert)));
-                        patched++;
-                    }
                 }
                 if (targetingType != null && compSlingType != null && skyfallerType != null && configArrivalM != null && sfVehicleF != null)
                 {
@@ -6840,18 +6925,6 @@ namespace Multiplayer.Compat
         {
             if (approach != null && !approach.Destroyed && approachType.IsInstanceOfType(approach))
                 genLandingMapM.Invoke(approach, null);
-        }
-
-        private static bool PreSkyfallerDivert(Thing __instance)
-        {
-            if (!Track2UiLog.ShouldSyncDirect() || __instance == null) return true;
-            SyncSkyfallerDivert(__instance);
-            return false;
-        }
-        private static void SyncSkyfallerDivert(Thing sf)
-        {
-            if (sf != null && !sf.Destroyed && skyfallerType.IsInstanceOfType(sf))
-                divertM.Invoke(sf, null);
         }
 
         private static bool PreSlingRecover(Pawn carrier)

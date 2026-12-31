@@ -1,7 +1,12 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Multiplayer.API;
+using RimWorld;
 using Verse;
+using Verse.AI;
 
 namespace Multiplayer.Compat
 {
@@ -24,6 +29,7 @@ namespace Multiplayer.Compat
                 PatchSuspend();
 
             PatchPowerManagerAndCompletionMode();
+            PatchMintPawnsGearAndStockPicker();
         }
 
         private static AccessTools.FieldRef<RimWorld.CompFlickable, bool> fFlickWantSwitchOn;
@@ -110,6 +116,187 @@ namespace Multiplayer.Compat
                 return false;
             }
             return true;
+        }
+
+        private static FieldInfo fStockReffy, fStockCounter, fStockDef, fStockSelected;
+
+        private static void PatchMintPawnsGearAndStockPicker()
+        {
+            try
+            {
+                var h = MpCompat.harmony;
+                var me = typeof(DubsMintMenu);
+
+                // Vlad List 2 Row 89: MintPawns_Gear.DoPawnRow cancels active Equip/Wear jobs via EndCurrentJob
+                // and queued gear jobs via jobQueue.Extract + Cleanup locally on the clicking PC only.
+                var gearT = AccessTools.TypeByName("DubsMintMenus.MintPawns_Gear");
+                var mDoPawnRow = gearT == null ? null : AccessTools.DeclaredMethod(gearT, "DoPawnRow", new[] { typeof(UnityEngine.Rect), typeof(Pawn) });
+                if (mDoPawnRow != null)
+                {
+                    MP.RegisterSyncMethod(me, nameof(SyncCancelQueuedGearJob)).CancelIfAnyArgNull();
+                    MP.RegisterSyncMethod(me, nameof(SyncEndCurrentGearJob)).CancelIfAnyArgNull();
+                    h.Patch(mDoPawnRow, transpiler: new HarmonyMethod(me, nameof(TranspileDoPawnRow)));
+                }
+
+                // Vlad List 2 Row 89: MintPawns_StockPicker OK writes InventoryStockEntry.count and thingDef directly.
+                var stockT = AccessTools.TypeByName("DubsMintMenus.MintPawns_StockPicker");
+                var mStockDraw = stockT == null ? null : AccessTools.DeclaredMethod(stockT, "DoWindowContents", new[] { typeof(UnityEngine.Rect) });
+                if (stockT != null && mStockDraw != null)
+                {
+                    fStockReffy = AccessTools.Field(stockT, "reffy");
+                    fStockCounter = AccessTools.Field(stockT, "counter");
+                    fStockDef = AccessTools.Field(stockT, "def");
+                    fStockSelected = AccessTools.Field(stockT, "selected");
+                    if (fStockReffy != null && fStockCounter != null && fStockDef != null && fStockSelected != null)
+                    {
+                        MP.RegisterSyncMethod(me, nameof(SyncSetInventoryStock)).CancelIfAnyArgNull();
+                        h.Patch(mStockDraw, transpiler: new HarmonyMethod(me, nameof(TranspileStockPicker)));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[MPCompat - Dubs Mint Menus] MintPawns_Gear/StockPicker init failed: " + ex);
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileDoPawnRow(IEnumerable<CodeInstruction> instructions)
+        {
+            var mEndCur = AccessTools.Method(typeof(Pawn_JobTracker), nameof(Pawn_JobTracker.EndCurrentJob),
+                new[] { typeof(JobCondition), typeof(bool), typeof(bool) });
+            var mExtract = AccessTools.Method(typeof(JobQueue), nameof(JobQueue.Extract), new[] { typeof(Job) });
+            var mEndHelper = AccessTools.Method(typeof(DubsMintMenu), nameof(HandleGearEndCurrentJob));
+            var mExtractHelper = AccessTools.Method(typeof(DubsMintMenu), nameof(HandleGearExtractJob));
+
+            var list = new List<CodeInstruction>(instructions);
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ci = list[i];
+                if (mEndCur != null && ci.Calls(mEndCur))
+                {
+                    // Stack has: Pawn_JobTracker, JobCondition, bool, bool -> add Pawn arg (arg 2 of DoPawnRow(Rect, Pawn))
+                    yield return new CodeInstruction(OpCodes.Ldarg_2).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, mEndHelper);
+                    continue;
+                }
+                if (mExtract != null && ci.Calls(mExtract))
+                {
+                    // Stack has: JobQueue, Job -> add Pawn arg (arg 2), returns QueuedJob (null in MP UI so ?.Cleanup skips locally)
+                    yield return new CodeInstruction(OpCodes.Ldarg_2).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, mExtractHelper);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        private static void HandleGearEndCurrentJob(Pawn_JobTracker tracker, JobCondition condition, bool startNewJob, bool canReturnToPool, Pawn pawn)
+        {
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+            {
+                if (pawn != null && !pawn.Destroyed && tracker?.curJob != null)
+                    SyncEndCurrentGearJob(pawn, tracker.curJob.loadID, condition, startNewJob, canReturnToPool);
+                return;
+            }
+            tracker?.EndCurrentJob(condition, startNewJob, canReturnToPool);
+        }
+
+        private static void SyncEndCurrentGearJob(Pawn pawn, int jobLoadId, JobCondition condition, bool startNewJob, bool canReturnToPool)
+        {
+            if (pawn != null && !pawn.Destroyed && pawn.CurJob != null && pawn.CurJob.loadID == jobLoadId)
+                pawn.jobs?.EndCurrentJob(condition, startNewJob, canReturnToPool);
+        }
+
+        private static QueuedJob HandleGearExtractJob(JobQueue queue, Job job, Pawn pawn)
+        {
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+            {
+                if (pawn != null && !pawn.Destroyed && job != null)
+                    SyncCancelQueuedGearJob(pawn, job.loadID);
+                return null;
+            }
+            return queue?.Extract(job);
+        }
+
+        private static void SyncCancelQueuedGearJob(Pawn pawn, int jobLoadId)
+        {
+            if (pawn == null || pawn.Destroyed || pawn.jobs?.jobQueue == null) return;
+            var jq = pawn.jobs.jobQueue;
+            for (int i = 0; i < jq.Count; i++)
+            {
+                var qj = jq[i];
+                if (qj?.job != null && qj.job.loadID == jobLoadId)
+                {
+                    jq.Extract(qj.job)?.Cleanup(pawn, canReturnToPool: true);
+                    return;
+                }
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileStockPicker(IEnumerable<CodeInstruction> instructions)
+        {
+            var fEntryCount = AccessTools.Field(typeof(InventoryStockEntry), nameof(InventoryStockEntry.count));
+            var fEntryThingDef = AccessTools.Field(typeof(InventoryStockEntry), nameof(InventoryStockEntry.thingDef));
+            var mWriteCount = AccessTools.Method(typeof(DubsMintMenu), nameof(HandleStockPickerSetCount));
+            var mWriteThing = AccessTools.Method(typeof(DubsMintMenu), nameof(HandleStockPickerSetThingDef));
+
+            foreach (var ci in instructions)
+            {
+                if (fEntryCount != null && ci.opcode == OpCodes.Stfld && Equals(ci.operand, fEntryCount))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, mWriteCount);
+                    continue;
+                }
+                if (fEntryThingDef != null && ci.opcode == OpCodes.Stfld && Equals(ci.operand, fEntryThingDef))
+                {
+                    yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(ci).MoveBlocksFrom(ci);
+                    yield return new CodeInstruction(OpCodes.Call, mWriteThing);
+                    continue;
+                }
+                yield return ci;
+            }
+        }
+
+        private static void HandleStockPickerSetCount(InventoryStockEntry entry, int value, Window picker)
+        {
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+                return; // deferred to HandleStockPickerSetThingDef immediately following
+            if (entry != null) entry.count = value;
+        }
+
+        private static void HandleStockPickerSetThingDef(InventoryStockEntry entry, ThingDef value, Window picker)
+        {
+            if (MP.IsInMultiplayer && !MP.IsExecutingSyncCommand)
+            {
+                if (picker == null || entry == null || value == null) return;
+                var group = fStockDef?.GetValue(picker) as InventoryStockGroupDef;
+                int count = fStockCounter != null ? (int)fStockCounter.GetValue(picker) : entry.count;
+                if (group == null) return;
+                Pawn owner = FindStockEntryOwner(group, entry);
+                if (owner != null)
+                    SyncSetInventoryStock(owner, group, value, count);
+                return;
+            }
+            if (entry != null) entry.thingDef = value;
+        }
+
+        private static Pawn FindStockEntryOwner(InventoryStockGroupDef group, InventoryStockEntry entry)
+        {
+            foreach (var p in PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive)
+            {
+                var entries = p?.inventoryStock?.stockEntries;
+                if (entries != null && entries.TryGetValue(group, out var existing) && ReferenceEquals(existing, entry))
+                    return p;
+            }
+            return null;
+        }
+
+        private static void SyncSetInventoryStock(Pawn pawn, InventoryStockGroupDef group, ThingDef thingDef, int count)
+        {
+            if (pawn == null || pawn.Destroyed || pawn.inventoryStock == null || group == null || thingDef == null) return;
+            pawn.inventoryStock.SetThingForGroup(group, thingDef);
+            pawn.inventoryStock.SetCountForGroup(group, count);
         }
 
         private static ISyncField suspendedField;

@@ -106,7 +106,7 @@ namespace Multiplayer.Compat
 
         // Artillery strike
         private static Type tArtilleryStrike;
-        private static MethodInfo mArtStartSustained, mArtStopSustained;
+        private static MethodInfo mArtStartSustained, mArtStopSustained, mArtSetFireForEffect;
 
         // Aerocraft
         private static Type tAerocraftLauncher, tAerocraftRunwayHead, tWorldAerocraft, tCompWorldFlight;
@@ -720,6 +720,7 @@ namespace Multiplayer.Compat
                 {
                     mArtStartSustained = AccessTools.DeclaredMethod(tArtilleryStrike, "StartSustainedFire");
                     mArtStopSustained = AccessTools.DeclaredMethod(tArtilleryStrike, "StopSustainedFire");
+                    mArtSetFireForEffect = AccessTools.DeclaredMethod(tArtilleryStrike, "SetFireForEffect", new[] { typeof(bool) });
                     if (mArtStartSustained != null)
                     {
                         MP.RegisterSyncMethod(me, nameof(SyncArtStartSustained)).CancelIfAnyArgNull();
@@ -730,6 +731,12 @@ namespace Multiplayer.Compat
                     {
                         MP.RegisterSyncMethod(me, nameof(SyncArtStopSustained)).CancelIfAnyArgNull();
                         Track2SMF.Patch(mArtStopSustained, me, prefix: nameof(PreArtStopSustained), label: "FFF CompArtilleryStrike.StopSustainedFire");
+                        patched++;
+                    }
+                    if (mArtSetFireForEffect != null)
+                    {
+                        MP.RegisterSyncMethod(me, nameof(SyncArtSetFireForEffect)).CancelIfAnyArgNull();
+                        Track2SMF.Patch(mArtSetFireForEffect, me, prefix: nameof(PreArtSetFireForEffect), label: "FFF CompArtilleryStrike.SetFireForEffect");
                         patched++;
                     }
                 }
@@ -1853,6 +1860,19 @@ namespace Multiplayer.Compat
         {
             var comp = Wave3aUtil.FindCompOfType(parent, tArtilleryStrike);
             if (comp != null) mArtStopSustained?.Invoke(comp, null);
+        }
+
+        private static bool PreArtSetFireForEffect(ThingComp __instance, bool value)
+        {
+            if (!Wave3aUtil.InMpUi() || __instance?.parent == null) return true;
+            SyncArtSetFireForEffect(__instance.parent, value);
+            return false;
+        }
+
+        private static void SyncArtSetFireForEffect(ThingWithComps parent, bool value)
+        {
+            var comp = Wave3aUtil.FindCompOfType(parent, tArtilleryStrike);
+            if (comp != null) mArtSetFireForEffect?.Invoke(comp, new object[] { value });
         }
 
         // --- Aerocraft & WorldFlight ---

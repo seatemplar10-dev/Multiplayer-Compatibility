@@ -1047,6 +1047,7 @@ namespace Multiplayer.Compat
 
                 var mConfirm = AccessTools.DeclaredMethod(injT, "ConfirmInjection");
                 var mCancel = AccessTools.DeclaredMethod(injT, "CancelProcess");
+                mGetFilteredGenes = AccessTools.DeclaredMethod(injT, "GetFilteredGenes", new[] { typeof(Pawn), typeof(bool) });
                 if (mConfirm != null) { MP.RegisterSyncMethod(mConfirm); patched++; }
                 if (mCancel != null) { MP.RegisterSyncMethod(mCancel); patched++; }
 
@@ -1081,7 +1082,20 @@ namespace Multiplayer.Compat
             catch (Exception ex) { Log.Error($"{Tag}Init failed: {ex}"); }
         }
 
+        // Vlad List 2 Row 69 polish: use Building_ArchogenInjector.GetFilteredGenes so prerequisite & IsValidGeneForInjection match 100%
+        private static MethodInfo mGetFilteredGenes;
+
         [ThreadStatic] private static Building activeInjector;
+
+        private static List<GeneDef> GetArchitePool(Building inj, Pawn pawn)
+        {
+            if (mGetFilteredGenes != null && inj != null && pawn != null)
+            {
+                if (mGetFilteredGenes.Invoke(inj, new object[] { pawn, true }) is List<GeneDef> filtered)
+                    return filtered;
+            }
+            return DefDatabase<GeneDef>.AllDefsListForReading.Where(g => g.biostatArc > 0 && (pawn?.genes == null || !pawn.genes.HasActiveGene(g))).ToList();
+        }
         [ThreadStatic] private static Pawn activePawn;
 
         private static List<Thing> scribeInjectors = new();
@@ -1107,8 +1121,7 @@ namespace Multiplayer.Compat
                     {
                         if (scribeInjectors[i] is Building b && !b.Destroyed && scribePawns[i] is Pawn p && !p.Destroyed)
                         {
-                            var allArch = DefDatabase<GeneDef>.AllDefsListForReading.Where(g => g.biostatArc > 0 && (p.genes == null || !p.genes.HasActiveGene(g))).ToList();
-                            PendingChoices[b.thingIDNumber] = (b, p, allArch);
+                            PendingChoices[b.thingIDNumber] = (b, p, GetArchitePool(b, p));
                         }
                     }
                 }
@@ -1152,7 +1165,7 @@ namespace Multiplayer.Compat
             var inj = activeInjector;
             var pawn = activePawn;
             var origCb = fOnGenesSelected.GetValue(window) as Action<GeneDef, GeneDef>;
-            var allArchite = DefDatabase<GeneDef>.AllDefsListForReading.Where(g => g.biostatArc > 0 && (pawn.genes == null || !pawn.genes.HasActiveGene(g))).ToList();
+            var allArchite = GetArchitePool(inj, pawn);
             PendingChoices[inj.thingIDNumber] = (inj, pawn, allArchite);
 
             if (!MP.IsHosting) return false;
@@ -1697,9 +1710,9 @@ namespace Multiplayer.Compat
     }
 
     // =========================================================================
-    // P1 #14. Mid-saver Saver (owlchemist.midsaversaver)
-    //         CheckMissingMineables opens unsynced modal running GenStep_ScatterLumpsMineable
-    //         and DebugRefogMap locally. Skip in MP.
+    // P1 #14 + Vlad List 2 Row 99. Mid-saver Saver (owlchemist.midsaversaver)
+    //         Block all one-time load/tick/expose repair hooks, BodyDef_Mapper,
+    //         and mod settings page in MP so host & joiner never diverge.
     // =========================================================================
     [MpCompatFor("owlchemist.midsaversaver")]
     internal class ProactiveW3_MidSaverSaver
@@ -1710,15 +1723,59 @@ namespace Multiplayer.Compat
         {
             try
             {
-                var t = AccessTools.TypeByName("MidsaverSaver.MidSaverSaverUtility");
-                var m = t == null ? null : AccessTools.DeclaredMethod(t, "CheckMissingMineables");
-                if (m == null) return;
-                MpCompat.harmony.Patch(m, prefix: new HarmonyMethod(typeof(ProactiveW3_MidSaverSaver), nameof(BlockInMp)) { priority = Priority.First });
-                Log.Message($"{Tag}Patched MidSaverSaverUtility.CheckMissingMineables MP skip.");
+                var h = MpCompat.harmony;
+                var me = typeof(ProactiveW3_MidSaverSaver);
+                int patched = 0;
+
+                void Block(string typeName, string methodName)
+                {
+                    var m = AccessTools.DeclaredMethod(typeName + ":" + methodName);
+                    if (m != null)
+                    {
+                        h.Patch(m, prefix: new HarmonyMethod(me, nameof(BlockInMp)) { priority = Priority.First });
+                        patched++;
+                    }
+                }
+
+                Block("MidsaverSaver.MidSaverSaverUtility", "CheckMissingMineables");
+                Block("MidsaverSaver.RunFixesAfterGameLoads", "Postfix");
+                Block("MidsaverSaver.CheckWorldObjects", "Postfix");
+                Block("MidsaverSaver.Patch_ExposeThingFilter", "Postfix");
+                Block("MidsaverSaver.Patch_GameConditionManager_ExposeData", "Postfix");
+                // Patch_SectionAt.Prefix returns bool (Harmony prefix on MapDrawer.SectionAt); must return true so SectionAt runs!
+                var mSecAt = AccessTools.DeclaredMethod("MidsaverSaver.Patch_SectionAt:Prefix");
+                if (mSecAt != null)
+                {
+                    h.Patch(mSecAt, prefix: new HarmonyMethod(me, nameof(PreBypassBoolPrefix)) { priority = Priority.First });
+                    patched++;
+                }
+                Block("MidsaverSaver.BodyDef_Mapper", "FinalizeInit");
+                Block("MidsaverSaver.BodyDef_Mapper", "ExposeData");
+
+                var mSettings = AccessTools.DeclaredMethod("MidsaverSaver.Mod_MidSaverSaver:DoSettingsWindowContents", new[] { typeof(Rect) });
+                if (mSettings != null)
+                {
+                    h.Patch(mSettings, prefix: new HarmonyMethod(me, nameof(PreSettingsLock)) { priority = Priority.First });
+                    patched++;
+                }
+                Log.Message($"{Tag}Patched {patched} Mid-saver Saver MP guards.");
             }
             catch (Exception ex) { Log.Error($"{Tag}Init failed: {ex}"); }
         }
 
         private static bool BlockInMp() => !MP.IsInMultiplayer;
+        private static bool PreBypassBoolPrefix(ref bool __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            __result = true;
+            return false;
+        }
+
+        private static bool PreSettingsLock(Rect inRect)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            Widgets.Label(inRect, "Mid-saver Saver settings and one-time repairs are disabled in Multiplayer.");
+            return false;
+        }
     }
 }

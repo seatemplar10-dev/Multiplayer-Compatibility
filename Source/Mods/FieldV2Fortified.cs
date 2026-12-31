@@ -105,6 +105,11 @@ namespace Multiplayer.Compat
         private static Type mechCapsuleUtilType;
         private static MethodInfo mDeactivateMech;
 
+        // CompRelocatable + Designator_Relocate (Vlad List 2 Row 103)
+        private static Type tDesigRelocate, tCompRelocatable;
+        private static FieldInfo fRelocateComp;
+        private static ConstructorInfo cRelocateCtor;
+
         // FloatMenuOptionProvider_RepairSelf
         private static FieldInfo fRepairSelfJob;
 
@@ -222,6 +227,19 @@ namespace Multiplayer.Compat
                 RegisterDirect(ref patched, "Fortified.CompDockingClamp", "SetEngaged", new[] { typeof(bool) });
                 RegisterDirect(ref patched, "Fortified.CompRelocatable", "SetOrder", new[] { typeof(IntVec3), typeof(Rot4) });
                 RegisterDirect(ref patched, "Fortified.CompRelocatable", "CancelOrder", Type.EmptyTypes);
+                // Vlad List 2 Row 103: Designator_Relocate requires CompRelocatable in ctor; explicit SyncWorker carries comp + placingRot
+                tDesigRelocate = AccessTools.TypeByName("Fortified.Designator_Relocate");
+                tCompRelocatable = AccessTools.TypeByName("Fortified.CompRelocatable");
+                if (tDesigRelocate != null && tCompRelocatable != null)
+                {
+                    fRelocateComp = AccessTools.DeclaredField(tDesigRelocate, "comp");
+                    cRelocateCtor = AccessTools.DeclaredConstructor(tDesigRelocate, new[] { tCompRelocatable });
+                    if (fRelocateComp != null && cRelocateCtor != null)
+                    {
+                        MP.RegisterSyncWorker<Designator_Place>(SyncDesignatorRelocate, tDesigRelocate, isImplicit: false, shouldConstruct: false);
+                        patched++;
+                    }
+                }
                 RegisterDirect(ref patched, "Fortified.SubTurret", "SwitchAutoFire", new[] { typeof(bool) });
                 RegisterDirect(ref patched, "Fortified.SubTurret", "RemoveWeapon", new[] { typeof(bool) });
 
@@ -799,6 +817,26 @@ namespace Multiplayer.Compat
             finally
             {
                 FieldV2NewModsUtil.SafePop(pushed, pushedMap);
+            }
+        }
+
+        private static void SyncDesignatorRelocate(SyncWorker sync, ref Designator_Place desig)
+        {
+            if (sync.isWriting)
+            {
+                var comp = desig != null ? fRelocateComp?.GetValue(desig) as ThingComp : null;
+                sync.Write(comp);
+                sync.Write(desig != null ? desig.placingRot : Rot4.North);
+            }
+            else
+            {
+                var comp = sync.Read<ThingComp>();
+                var rot = sync.Read<Rot4>();
+                if (comp != null && tCompRelocatable != null && tCompRelocatable.IsInstanceOfType(comp) && cRelocateCtor != null)
+                {
+                    desig = (Designator_Place)cRelocateCtor.Invoke(new object[] { comp });
+                    desig.placingRot = rot;
+                }
             }
         }
     }

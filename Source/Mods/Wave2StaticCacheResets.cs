@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Reflection;
 using HarmonyLib;
+using Multiplayer.API;
 using Verse;
 using Verse.Profile;
 
@@ -94,7 +95,19 @@ namespace Multiplayer.Compat
             if (Wave2ResetUtil.RegisterFieldReset<object>("ManipulatorBeam", "ManipulatorBeam.BeamClaimUtility", "cachedMap", null)) n++;
             if (Wave2ResetUtil.RegisterFieldReset<object>("ManipulatorBeam", "ManipulatorBeam.BeamClaimUtility", "cachedStore", null)) n++;
             if (Wave2ResetUtil.RegisterFieldReset("ManipulatorBeam", "BeamConstructor.BeamWakeManager", "lastWakeTick", int.MinValue)) n++;
-            Log.Message($"{Wave2ResetUtil.Tag}ManipulatorBeam: registered {n}/5 static claim/cache resets.");
+            // Vlad List 2 Row 46: BeamCETurretUtility magazine refill debounce cache diverges between host and joiner
+            if (Wave2ResetUtil.RegisterCollectionClear("ManipulatorBeam", "ManipulatorBeam.BeamCETurretUtility", "AmmoReloadDebounceByTurretId")) n++;
+            if (Wave2ResetUtil.RegisterFieldReset("ManipulatorBeam", "ManipulatorBeam.BeamCETurretUtility", "nextAmmoReloadDebounceCleanupTick", 0)) n++;
+            if (Wave2ResetUtil.RegisterFieldReset("ManipulatorBeam", "ManipulatorBeam.BeamCETurretUtility", "lastObservedDebounceTick", 0)) n++;
+
+            // Vlad List 2 Row 81: BeamConstructorClaimUtility.ForceRelease / ForceReleaseCell called from prioritize float menu on clicker only
+            int synced = 0;
+            var mForceRel = AccessTools.DeclaredMethod("BeamConstructor.BeamConstructorClaimUtility:ForceRelease", new[] { typeof(Thing) });
+            if (mForceRel != null) { MP.RegisterSyncMethod(mForceRel).CancelIfAnyArgNull(); synced++; }
+            var mForceRelCell = AccessTools.DeclaredMethod("BeamConstructor.BeamConstructorClaimUtility:ForceReleaseCell", new[] { typeof(IntVec3), typeof(Map) });
+            if (mForceRelCell != null) { MP.RegisterSyncMethod(mForceRelCell).CancelIfAnyArgNull(); synced++; }
+
+            Log.Message($"{Wave2ResetUtil.Tag}ManipulatorBeam: registered {n}/8 static claim/cache resets and {synced}/2 ForceRelease syncs.");
         }
     }
 

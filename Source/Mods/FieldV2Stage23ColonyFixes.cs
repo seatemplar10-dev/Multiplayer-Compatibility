@@ -884,6 +884,26 @@ namespace Multiplayer.Compat
                 PatchVoid("Worldbuilder.Window_MapTextEditor", "SaveChanges", new[] { typeof(PlanetTile) });
                 PatchVoid("Worldbuilder.Window_PawnCustomization", "SaveIndividualChanges");
                 PatchVoid("Worldbuilder.Window_ThingCustomization", "SaveIndividualChanges");
+                // Vlad List 2 Row 87: live preview, Reset, SaveFactionDefault, SaveMapAll, SaveToPreset all mutate saved StyleDef/collections
+                PatchVoid("Worldbuilder.Window_ThingCustomization", "ApplyVisualChanges");
+                PatchVoid("Worldbuilder.Window_ThingCustomization", "RestoreOriginalState");
+                tWinThingCust = AccessTools.TypeByName("Worldbuilder.Window_ThingCustomization");
+                if (tWinThingCust != null)
+                {
+                    var mWinAdd = AccessTools.Method(typeof(WindowStack), nameof(WindowStack.Add), new[] { typeof(Window) });
+                    if (mWinAdd != null)
+                    {
+                        h.Patch(mWinAdd, prefix: new HarmonyMethod(typeof(FieldV2Worldbuilder), nameof(PreBlockThingCustAdd)) { priority = Priority.First });
+                        patched++;
+                    }
+                }
+                var tThingGiz = AccessTools.TypeByName("Worldbuilder.Thing_GetGizmos_Patch");
+                var mMakeCustGiz = tThingGiz != null ? AccessTools.DeclaredMethod(tThingGiz, "MakeCustomizeThingGizmo") : null;
+                if (mMakeCustGiz != null)
+                {
+                    h.Patch(mMakeCustGiz, postfix: new HarmonyMethod(typeof(FieldV2Worldbuilder), nameof(PostCustomizeThingGizmo)));
+                    patched++;
+                }
                 PatchVoid("Worldbuilder.Window_SettlementCustomization", "SaveIndividualChanges");
                 PatchVoid("Worldbuilder.Window_SettlementCustomization", "SaveToFaction");
                 PatchVoid("Worldbuilder.Window_FactionCustomization", "SaveIndividualChanges");
@@ -960,6 +980,22 @@ namespace Multiplayer.Compat
                 return true;
             __result = false;
             return false;
+        }
+
+        private static Type tWinThingCust;
+
+        private static bool PreBlockThingCustAdd(Window window)
+        {
+            if (window != null && tWinThingCust != null && tWinThingCust.IsInstanceOfType(window) && ShouldBlockLiveEditor())
+                return false;
+            return true;
+        }
+
+        private static void PostCustomizeThingGizmo(Command_Action __result)
+        {
+            if (!MP.IsInMultiplayer || Current.ProgramState != ProgramState.Playing || __result == null)
+                return;
+            __result.action = () => ShouldBlockLiveEditor();
         }
     }
 

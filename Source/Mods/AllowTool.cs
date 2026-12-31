@@ -145,6 +145,28 @@ namespace Multiplayer.Compat
 
                 MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(Designator), nameof(Designator.Finalize)),
                     prefix: new HarmonyMethod(typeof(AllowTool), nameof(PostDesignatorFinalize)));
+
+                // Vlad List 2 Rows 78 & 79: sync Shift/Ctrl modifier state for Designator_HaulUrgently,
+                // Designator_FinishOff, and Designator_HarvestFullyGrown, clear temporary state after
+                // HandleDesignator, and block clicker-only FinalizeDesignationSucceeded from local DesignateMultiCell.
+                var modKeyDesignatorNames = new[]
+                {
+                    "AllowTool.Designator_HaulUrgently",
+                    "AllowTool.Designator_FinishOff",
+                    "AllowTool.Designator_HarvestFullyGrown",
+                };
+                foreach (var dName in modKeyDesignatorNames)
+                {
+                    var dType = AccessTools.TypeByName(dName);
+                    if (dType != null)
+                        MP.RegisterSyncWorker<object>(ShiftControlStateOnlySyncWorker, dType, isImplicit: false, shouldConstruct: true);
+                }
+                var mHandleDesig = AccessTools.DeclaredMethod("Multiplayer.Client.AsyncTimeComp:HandleDesignator");
+                if (mHandleDesig != null)
+                    MpCompat.harmony.Patch(mHandleDesig, finalizer: new HarmonyMethod(typeof(AllowTool), nameof(FinClearTemporaryState)));
+                var mHaulFin = AccessTools.DeclaredMethod("AllowTool.Designator_HaulUrgently:FinalizeDesignationSucceeded");
+                if (mHaulFin != null)
+                    MpCompat.harmony.Patch(mHaulFin, prefix: new HarmonyMethod(typeof(AllowTool), nameof(PreHaulUrgentlyFinalizeSucceeded)));
             }
 
             #endregion
@@ -281,6 +303,18 @@ namespace Multiplayer.Compat
             shiftHeldState = null;
             controlHeldState = null;
             visibleMapRectState = null;
+        }
+
+        private static void FinClearTemporaryState()
+        {
+            shiftHeldState = null;
+            controlHeldState = null;
+            visibleMapRectState = null;
+        }
+
+        private static bool PreHaulUrgentlyFinalizeSucceeded()
+        {
+            return !MP.IsInMultiplayer || MP.IsExecutingSyncCommand;
         }
 
         // Some designators use the current state of shift/control key, so we need to sync those as well
