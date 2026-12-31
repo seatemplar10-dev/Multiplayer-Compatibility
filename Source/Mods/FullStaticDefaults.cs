@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using Verse;
 
@@ -69,7 +71,11 @@ namespace Multiplayer.Compat
     [MpCompatFor("sirrandoo.mpe")]
     class FullMorePauseEventsStatics
     {
-        public FullMorePauseEventsStatics(ModContentPack mod) =>
+        private static FieldInfo fMpeCache;
+        private static Type tMpeCache;
+
+        public FullMorePauseEventsStatics(ModContentPack mod)
+        {
             FullStaticDefaults.Register("MorePauseEvents", new (string, string, object)[]
             {
                 ("SirRandoo.MPE.Patches.CorpseObsessionPatch", "_snapshot", -1),
@@ -77,6 +83,26 @@ namespace Multiplayer.Compat
                 ("SirRandoo.MPE.Patches.IdleJoyPatch", "_snapshot", -1),
                 ("SirRandoo.MPE.Patches.IdlePatch", "_snapshot", -1)
             });
+
+            // V4 P1-2: SirRandoo.MPE.Mpe.Cache holds 8 unserialized List<string> caches (including SocialFight)
+            // that gate Find.LetterStack.ReceiveLetter in MentalStatePostStartPatch -> nextLetterID desync on join/reload.
+            var tMpe = AccessTools.TypeByName("SirRandoo.MPE.Mpe");
+            tMpeCache = AccessTools.TypeByName("SirRandoo.MPE.Cache");
+            fMpeCache = tMpe == null ? null : AccessTools.Field(tMpe, "Cache");
+            if (fMpeCache != null && tMpeCache != null)
+            {
+                var pre = new HarmonyMethod(typeof(FullMorePauseEventsStatics), nameof(ResetMpeCache));
+                MpCompat.harmony.Patch(AccessTools.Method(typeof(Game), nameof(Game.LoadGame)), prefix: pre);
+                MpCompat.harmony.Patch(AccessTools.Method(typeof(Game), nameof(Game.InitNewGame)), prefix: pre);
+                Log.Message("[MPCompat - FULL1127 G] MorePauseEvents: resetting Mpe.Cache on LoadGame/InitNewGame (V4 P1-2).");
+            }
+        }
+
+        private static void ResetMpeCache()
+        {
+            if (fMpeCache != null && tMpeCache != null)
+                fMpeCache.SetValue(null, System.Activator.CreateInstance(tMpeCache));
+        }
     }
 
     [MpCompatFor("mortis.apexmechanoids")]

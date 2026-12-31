@@ -272,6 +272,8 @@ namespace Multiplayer.Compat
     internal static class FullRimTollCu3
     {
         static Type stateType;
+        static Type tTollDesig;
+        static FieldInfo fTollDesigPost, fTollDesigLayer, fTollDesigCode, fTollDesigAdd;
         static FieldInfo pendingOpensF;
         static MethodInfo openM, boothForM, getCaseM;
         static PropertyInfo instanceP;
@@ -310,6 +312,21 @@ namespace Multiplayer.Compat
                         finalizer: new HarmonyMethod(typeof(FullRimTollCu3), nameof(UiFinalizer)));
             }
             MP.RegisterSyncMethod(typeof(FullRimTollCu3), nameof(SyncedUi));
+
+            // V4 P0-4: RimToll.UI.Designator_TollTerritory has no parameterless ctor -> MP17 throws MissingMethodException on paint/erase.
+            tTollDesig = AccessTools.TypeByName("RimToll.UI.Designator_TollTerritory");
+            if (tTollDesig != null)
+            {
+                fTollDesigPost = AccessTools.Field(tTollDesig, "post");
+                fTollDesigLayer = AccessTools.Field(tTollDesig, "layer");
+                fTollDesigCode = AccessTools.Field(tTollDesig, "code");
+                fTollDesigAdd = AccessTools.Field(tTollDesig, "add");
+                if (fTollDesigPost != null && fTollDesigLayer != null && fTollDesigCode != null && fTollDesigAdd != null)
+                {
+                    MP.RegisterSyncWorker<Designator>(SyncDesignatorTollTerritory, tTollDesig, shouldConstruct: false);
+                    Log.Message(FullCust3.Log3 + "RimToll: registered SyncWorker for Designator_TollTerritory (V4 P0-4).");
+                }
+            }
 
             // Wave 2B: AnswerLevy (levy.map owner), Dialog_TollPass.HandleStampInput Rand isolation,
             // Building_TollBooth toggle + markerHidden, Building_TollLogBarrier keepAside + Assign, ExposeData PruneExits guard.
@@ -529,6 +546,26 @@ namespace Multiplayer.Compat
         {
             if (barrier == null || barrier.Destroyed || pawn == null || pawn.Dead) return;
             barrierAssignM?.Invoke(barrier, new object[] { pawn, true });
+        }
+
+        static void SyncDesignatorTollTerritory(SyncWorker sync, ref Designator desig)
+        {
+            if (sync.isWriting)
+            {
+                sync.Write(fTollDesigPost.GetValue(desig) as Thing);
+                sync.Write((int)fTollDesigLayer.GetValue(desig));
+                sync.Write((int)fTollDesigCode.GetValue(desig));
+                sync.Write((bool)fTollDesigAdd.GetValue(desig));
+            }
+            else
+            {
+                var post = sync.Read<Thing>();
+                int layer = sync.Read<int>();
+                int code = sync.Read<int>();
+                bool add = sync.Read<bool>();
+                if (post != null && !post.Destroyed && tTollDesig != null)
+                    desig = (Designator)Activator.CreateInstance(tTollDesig, post, layer, code, add);
+            }
         }
     }
 }

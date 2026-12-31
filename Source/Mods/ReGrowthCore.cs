@@ -40,6 +40,11 @@ namespace Multiplayer.Compat
             // Only sync the gizmo delegate; Visit is also called by CaravanArrivalAction server-side
             MpCompat.RegisterLambdaDelegate("ReGrowthCore.AbandonedCamp", "SetupCampGizmo", 0);
 
+            // V4 P1-3: ScatteredFlames IgniteUtility.<GetIgniteGizmo>b__1_0 branches on TryTakeOrderedJob bool return
+            // (which returns false in MP UI, skipping pawn.Reserve). Sync the gizmo lambda so job + reserve run together.
+            MpCompat.RegisterLambdaMethod("ReGrowthCore.IgniteUtility", "GetIgniteGizmo", 0)
+                .SetContext(SyncContext.MapSelected | SyncContext.QueueOrder_Down);
+
             // SmartFarming grow zone gizmos (ZoneData.Init lambdas):
             // 0: sowGizmo.action, 1: priorityGizmo.action,
             // 3: pettyJobsGizmo.toggleAction, 5: allowHarvestGizmo.toggleAction,

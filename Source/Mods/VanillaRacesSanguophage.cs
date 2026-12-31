@@ -26,6 +26,9 @@ namespace Multiplayer.Compat
         private static FieldInfo fJobExtractAnimal;
         private static FieldInfo fJobExtractSanguo;
         private static FieldInfo fJobExtractCorpse;
+        private static FieldInfo fJobEnterDraincasket;
+        private static MethodInfo mDraincasketSetQueued;
+        private static FieldInfo fDrainActionThis, fDrainActionPawn;
 
         private static GeneDef GeneAnimalFeeder => fGeneAnimalFeeder?.GetValue(null) as GeneDef;
         private static GeneDef GeneSanguoFeeder => fGeneSanguoFeeder?.GetValue(null) as GeneDef;
@@ -33,6 +36,7 @@ namespace Multiplayer.Compat
         private static JobDef JobExtractAnimal => fJobExtractAnimal?.GetValue(null) as JobDef;
         private static JobDef JobExtractSanguo => fJobExtractSanguo?.GetValue(null) as JobDef;
         private static JobDef JobExtractCorpse => fJobExtractCorpse?.GetValue(null) as JobDef;
+        private static JobDef JobEnterDraincasket => fJobEnterDraincasket?.GetValue(null) as JobDef;
 
         public VanillaRacesSanguophage(ModContentPack mod)
         {
@@ -46,6 +50,41 @@ namespace Multiplayer.Compat
             MP.RegisterSyncMethod(type, "EjectContents");
             // Creates a job (should be handled through MP), and operates on the comp (which we need to sync)
             MpCompat.RegisterLambdaDelegate(type, "AddCarryToBatteryJobs", 0);
+
+            // V4 P1-1: Sync CompDraincasket.CompFloatMenuOptions local Action() so TryTakeOrderedJob + SetQueuedInformation
+            // both execute inside the synced command (on UI pass TryTakeOrderedJob returns false, skipping SetQueuedInformation).
+            try
+            {
+                mDraincasketSetQueued = AccessTools.Method(type, "SetQueuedInformation", new[] { typeof(Job), typeof(Pawn) });
+                MethodInfo mDrainAction = null;
+                foreach (var nt in type.GetNestedTypes(AccessTools.all))
+                {
+                    foreach (var m in AccessTools.GetDeclaredMethods(nt))
+                    {
+                        if (m.Name.StartsWith("<CompFloatMenuOptions>g__Action")) { mDrainAction = m; break; }
+                    }
+                    if (mDrainAction != null) break;
+                }
+                if (mDrainAction != null && mDraincasketSetQueued != null)
+                {
+                    var closureT = mDrainAction.DeclaringType;
+                    foreach (var fi in AccessTools.GetDeclaredFields(closureT))
+                    {
+                        if (fi.FieldType == type) fDrainActionThis = fi;
+                        else if (fi.FieldType == typeof(Pawn)) fDrainActionPawn = fi;
+                    }
+                    if (fDrainActionThis != null && fDrainActionPawn != null)
+                    {
+                        MP.RegisterSyncMethod(AccessTools.DeclaredMethod(typeof(VanillaRacesSanguophage), nameof(SyncEnterDraincasket))).CancelIfAnyArgNull();
+                        MpCompat.harmony.Patch(mDrainAction, prefix: new HarmonyMethod(typeof(VanillaRacesSanguophage), nameof(PreDraincasketEnterAction)) { priority = Priority.First });
+                        Log.Message("[MPCompat - VRE Sanguophage] V4 P1-1: synced CompDraincasket enter float menu action.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("[MPCompat - VRE Sanguophage] CompDraincasket enter action sync failed: " + ex.Message);
+            }
 
             // Sync right-click VRE hemogen extraction float menu options (Animal / Sanguophage / Corpse).
             // The mod's Thing.GetFloatMenuOptions postfix directly calls TryTakeOrderedJob inside unsynced lambdas
@@ -63,6 +102,7 @@ namespace Multiplayer.Compat
                     fJobExtractAnimal = AccessTools.DeclaredField(internalDefOfType, "VRE_ExtractHemogenAnimal");
                     fJobExtractSanguo = AccessTools.DeclaredField(internalDefOfType, "VRE_ExtractHemogenSanguophage");
                     fJobExtractCorpse = AccessTools.DeclaredField(internalDefOfType, "VRE_ExtractHemogenCorpse");
+                    fJobEnterDraincasket = AccessTools.DeclaredField(internalDefOfType, "VRE_EnterDraincasket");
 
                     MP.RegisterSyncMethod(AccessTools.DeclaredMethod(typeof(VanillaRacesSanguophage), nameof(SyncExtractHemogenAnimal))).CancelIfAnyArgNull();
                     MP.RegisterSyncMethod(AccessTools.DeclaredMethod(typeof(VanillaRacesSanguophage), nameof(SyncExtractHemogenSanguophage))).CancelIfAnyArgNull();
@@ -215,6 +255,26 @@ namespace Multiplayer.Compat
                 job.count = 1;
                 selPawn.jobs?.TryTakeOrderedJob(job, JobTag.Misc);
             }
+        }
+
+        private static bool PreDraincasketEnterAction(object __instance)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+            var comp = fDrainActionThis?.GetValue(__instance) as ThingComp;
+            var pawn = fDrainActionPawn?.GetValue(__instance) as Pawn;
+            if (comp != null && pawn != null)
+                SyncEnterDraincasket(comp, pawn);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void SyncEnterDraincasket(ThingComp comp, Pawn selPawn)
+        {
+            var jobDef = JobEnterDraincasket;
+            if (comp == null || comp.parent == null || comp.parent.Destroyed || selPawn == null || selPawn.Dead || jobDef == null) return;
+            var job = JobMaker.MakeJob(jobDef, comp.parent);
+            if (selPawn.jobs != null && selPawn.jobs.TryTakeOrderedJob(job, JobTag.Misc))
+                mDraincasketSetQueued?.Invoke(comp, new object[] { job, selPawn });
         }
 
         private static void SyncSingleUseAbilitiesCommand(SyncWorker sync, ref Command command)

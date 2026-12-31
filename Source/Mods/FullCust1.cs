@@ -120,11 +120,16 @@ namespace Multiplayer.Compat
     [MpCompatFor("Scherub.PlanningExtended")]
     public class PlanningExtendedCust1
     {
-        private static Type shapeDes, planDes, colorDes, shapeBase;
+        private static Type shapeDes, planDes, colorDes, shapeBase, undoRedoDes, colorPickerDes, pasteDes, planLayoutT, planCellT, planDesigEnumT;
         private static FieldInfo fCenter, fSkip, fModifier, fPick, fColor, fShape;
-        private static MethodInfo mSelectShape, mCellsSrc;
+        private static FieldInfo fPickerCallback, fPickerReject, fPasteLayout;
+        private static PropertyInfo pOverwrite, pGrabPos, pModSettings, pLayoutCells;
+        private static PropertyInfo pCellPos, pCellDesig, pCellColor, pCellRot, pCellVariant;
+        private static MethodInfo mSelectShape, mCellsSrc, mGetGrabOffset, mLayoutDesignate, mPickerGetColor;
+        private static ConstructorInfo cPlanCell, cPlanLayoutList;
         [ThreadStatic] private static bool replaying;
         [ThreadStatic] private static IntVec3 replayMouse;
+        [ThreadStatic] private static bool? replayOverwrite;
         public static int replaced;
 
         public PlanningExtendedCust1(ModContentPack mod)
@@ -132,6 +137,7 @@ namespace Multiplayer.Compat
             shapeDes = AccessTools.TypeByName("PlanningExtended.Designators.BaseShapePlanDesignator");
             planDes = AccessTools.TypeByName("PlanningExtended.Designators.BasePlanDesignator");
             colorDes = AccessTools.TypeByName("PlanningExtended.Designators.BaseColorPlanDesignator");
+            undoRedoDes = AccessTools.TypeByName("PlanningExtended.Designators.BaseUndoRedoPlanDesignator");
             shapeBase = AccessTools.TypeByName("PlanningExtended.Shapes.BaseShape");
             fCenter = AccessTools.DeclaredField(planDes, "<IsCenterModeKeyPressed>k__BackingField");
             fSkip = AccessTools.DeclaredField(planDes, "<IsSkipExistingDesignationsKeyPressed>k__BackingField");
@@ -145,7 +151,165 @@ namespace Multiplayer.Compat
                 prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(Prefix)) { priority = Priority.First, before = new[] { "multiplayer" } },
                 transpiler: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(Transpile)));
             MP.RegisterSyncMethod(typeof(PlanningExtendedCust1), nameof(Replay));
-            Log.Message("[MPCompat - FULL1127 CU] Planning Extended: designate cells + state synced registered (mouse reads x" + replaced + ")");
+
+            // V4 P0-8: Sync resolved OverwriteDesignation (incorporates local Settings.useSkipInsteadOfReplaceAsDefault)
+            // and keep UndoRedoManager.Add / PlanManager.SetCachedPlanLayout strictly on the issuing client.
+            if (undoRedoDes != null)
+            {
+                pOverwrite = AccessTools.Property(undoRedoDes, "OverwriteDesignation");
+                var mGetOverwrite = pOverwrite?.GetGetMethod(true);
+                if (mGetOverwrite != null)
+                    MpCompat.harmony.Patch(mGetOverwrite, prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(PreOverwriteDesignation)));
+            }
+            var mUndoAdd = AccessTools.Method("PlanningExtended.UndoRedo.UndoRedoManager:Add");
+            if (mUndoAdd != null)
+                MpCompat.harmony.Patch(mUndoAdd, prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(PreIssuerOnlyUiState)));
+            var mSetCachedPlan = AccessTools.Method("PlanningExtended.Plans.PlanManager:SetCachedPlanLayout");
+            if (mSetCachedPlan != null)
+                MpCompat.harmony.Patch(mSetCachedPlan, prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(PreIssuerOnlyUiState)));
+
+            // V4 P0-5: ColorPickerDesignator has no parameterless ctor and is pure local UI eyedropper ->
+            // bypass MP17 DesignatorPatches at Priority.First + 2 so picking works locally without MissingMethodException.
+            colorPickerDes = AccessTools.TypeByName("PlanningExtended.Designators.ColorPickerDesignator");
+            if (colorPickerDes != null)
+            {
+                fPickerCallback = AccessTools.Field(colorPickerDes, "_colorPicked");
+                fPickerReject = AccessTools.Field(colorPickerDes, "_rejectMessage");
+                mPickerGetColor = AccessTools.DeclaredMethod(colorPickerDes, "GetColorDefAt", new[] { typeof(IntVec3) });
+                var mPickerSingle = AccessTools.DeclaredMethod(colorPickerDes, "DesignateSingleCell", new[] { typeof(IntVec3) });
+                if (mPickerSingle != null && mPickerGetColor != null)
+                    MpCompat.harmony.Patch(mPickerSingle, prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(PreColorPickerLocal)) { priority = Priority.First + 2 });
+            }
+
+            // V4 P0-9: PastePlanDesignator reads client-local _selectedPlanLayout, planGrabbingPosition & OverwriteDesignation ->
+            // serialize the issuer's resolved PlanLayout primitives + origin + overwrite over a SyncMethod.
+            pasteDes = AccessTools.TypeByName("PlanningExtended.Designators.PastePlanDesignator");
+            planLayoutT = AccessTools.TypeByName("PlanningExtended.Plans.PlanLayout");
+            planCellT = AccessTools.TypeByName("PlanningExtended.Plans.PlanCell");
+            planDesigEnumT = AccessTools.TypeByName("PlanningExtended.PlanDesignationType");
+            var planUtilsT = AccessTools.TypeByName("PlanningExtended.Plans.PlanLayoutUtilities");
+            var planModT = AccessTools.TypeByName("PlanningExtended.PlanningMod");
+            if (pasteDes != null && planLayoutT != null && planCellT != null && planDesigEnumT != null && planUtilsT != null && planModT != null)
+            {
+                fPasteLayout = AccessTools.Field(pasteDes, "_selectedPlanLayout");
+                pModSettings = AccessTools.Property(planModT, "Settings");
+                var settingsT = pModSettings?.PropertyType;
+                pGrabPos = settingsT == null ? null : AccessTools.Property(settingsT, "planGrabbingPosition");
+                if (pGrabPos == null && settingsT != null)
+                {
+                    var fGrab = AccessTools.Field(settingsT, "planGrabbingPosition");
+                    fGrabPos = fGrab;
+                }
+                pLayoutCells = AccessTools.Property(planLayoutT, "Cells");
+                pCellPos = AccessTools.Property(planCellT, "Position");
+                pCellDesig = AccessTools.Property(planCellT, "Designation");
+                pCellColor = AccessTools.Property(planCellT, "Color");
+                pCellRot = AccessTools.Property(planCellT, "Rotation");
+                pCellVariant = AccessTools.Property(planCellT, "Variant");
+                cPlanCell = AccessTools.DeclaredConstructor(planCellT, new[] { typeof(IntVec2), planDesigEnumT, typeof(string), typeof(RotationDirection), typeof(byte) });
+                var listPlanCellT = typeof(List<>).MakeGenericType(planCellT);
+                cPlanLayoutList = AccessTools.DeclaredConstructor(planLayoutT, new[] { listPlanCellT });
+                mGetGrabOffset = AccessTools.Method(planUtilsT, "GetGrabOffset");
+                mLayoutDesignate = AccessTools.Method(planUtilsT, "Designate", new[] { typeof(Map), planLayoutT, typeof(IntVec3), typeof(bool) });
+                var mPasteSingle = AccessTools.DeclaredMethod(pasteDes, "DesignateSingleCell", new[] { typeof(IntVec3) });
+                if (fPasteLayout != null && pLayoutCells != null && cPlanCell != null && cPlanLayoutList != null && mGetGrabOffset != null && mLayoutDesignate != null && mPasteSingle != null)
+                {
+                    MP.RegisterSyncMethod(typeof(PlanningExtendedCust1), nameof(SyncedPastePlan))
+                        .SetContext(SyncContext.CurrentMap);
+                    MpCompat.harmony.Patch(mPasteSingle, prefix: new HarmonyMethod(typeof(PlanningExtendedCust1), nameof(PrePastePlanSingleCell)) { priority = Priority.First + 2 });
+                }
+            }
+
+            Log.Message("[MPCompat - FULL1127 CU] Planning Extended: shape, overwrite, color picker & paste plan sync registered (mouse reads x" + replaced + ")");
+        }
+
+        private static FieldInfo fGrabPos;
+
+        private static bool PreOverwriteDesignation(ref bool __result)
+        {
+            if (replayOverwrite.HasValue)
+            {
+                __result = replayOverwrite.Value;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PreIssuerOnlyUiState()
+        {
+            if (MP.IsInMultiplayer && MP.IsExecutingSyncCommand && !MP.IsExecutingSyncCommandIssuedBySelf)
+                return false;
+            return true;
+        }
+
+        private static bool PreColorPickerLocal(Designator __instance, IntVec3 cell)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+            var colorDef = mPickerGetColor?.Invoke(__instance, new object[] { cell }) as ColorDef;
+            if (colorDef != null)
+            {
+                (fPickerCallback?.GetValue(__instance) as Action<ColorDef>)?.Invoke(colorDef);
+                Messages.Message("GrabbedColor".Translate() + ": " + colorDef.LabelCap, MessageTypeDefOf.NeutralEvent, historical: false);
+            }
+            else
+            {
+                var rej = fPickerReject?.GetValue(__instance) as string;
+                if (!rej.NullOrEmpty())
+                    Messages.Message(rej, MessageTypeDefOf.RejectInput, historical: false);
+            }
+            return false;
+        }
+
+        private static bool PrePastePlanSingleCell(Designator __instance, IntVec3 c)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+            var layout = fPasteLayout?.GetValue(__instance);
+            if (layout == null) return false;
+            var settings = pModSettings?.GetValue(null);
+            object grabPos = pGrabPos != null ? pGrabPos.GetValue(settings) : fGrabPos?.GetValue(settings);
+            var grabOffset = grabPos != null ? (IntVec3)mGetGrabOffset.Invoke(null, new[] { layout, grabPos }) : IntVec3.Zero;
+            var origin = c - grabOffset;
+            bool overwrite = pOverwrite != null && (bool)pOverwrite.GetValue(__instance);
+
+            var posList = new List<IntVec3>();
+            var desigList = new List<int>();
+            var colorList = new List<string>();
+            var rotVarList = new List<int>();
+            if (pLayoutCells.GetValue(layout) is IEnumerable cellsEnum)
+            {
+                foreach (var cellObj in cellsEnum)
+                {
+                    var p2 = (IntVec2)pCellPos.GetValue(cellObj);
+                    posList.Add(new IntVec3(p2.x, 0, p2.z));
+                    desigList.Add(Convert.ToInt32(pCellDesig.GetValue(cellObj)));
+                    colorList.Add(pCellColor.GetValue(cellObj) as string ?? string.Empty);
+                    int rot = Convert.ToInt32(pCellRot.GetValue(cellObj));
+                    byte variant = (byte)pCellVariant.GetValue(cellObj);
+                    rotVarList.Add((rot << 8) | variant);
+                }
+            }
+            SyncedPastePlan(origin, overwrite, posList.ToArray(), desigList.ToArray(), colorList.ToArray(), rotVarList.ToArray());
+            return false;
+        }
+
+        public static void SyncedPastePlan(IntVec3 origin, bool overwrite, IntVec3[] positions, int[] desigTypes, string[] colors, int[] rotAndVar)
+        {
+            var map = Find.CurrentMap;
+            if (map == null || positions == null || desigTypes == null || colors == null || rotAndVar == null) return;
+            int n = positions.Length;
+            if (desigTypes.Length != n || colors.Length != n || rotAndVar.Length != n) return;
+            var listObj = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(planCellT), n);
+            for (int i = 0; i < n; i++)
+            {
+                var p2 = new IntVec2(positions[i].x, positions[i].z);
+                var dEnum = Enum.ToObject(planDesigEnumT, desigTypes[i]);
+                var col = string.IsNullOrEmpty(colors[i]) ? null : colors[i];
+                var rot = (RotationDirection)(rotAndVar[i] >> 8);
+                byte variant = (byte)(rotAndVar[i] & 0xFF);
+                listObj.Add(cPlanCell.Invoke(new object[] { p2, dEnum, col, rot, variant }));
+            }
+            var layout = cPlanLayoutList.Invoke(new object[] { listObj });
+            mLayoutDesignate.Invoke(null, new object[] { map, layout, origin, overwrite });
         }
 
         public static Vector3 MouseVec()
@@ -173,19 +337,21 @@ namespace Multiplayer.Compat
             var variantObj = shapeBase.GetProperty("SelectedShapeVariant").GetValue(shape);
             var variantId = (int)variantObj.GetType().GetProperty("ShapeVariant").GetValue(variantObj);
             var mouse = new IntVec3(UI.MouseMapPosition());
+            bool overwrite = pOverwrite != null ? (bool)pOverwrite.GetValue(__instance) : !(bool)fSkip.GetValue(__instance);
             Replay(__instance.GetType().FullName, new List<IntVec3>(cells), mouse,
                 colorDes.IsInstanceOfType(__instance) ? (ColorDef)fColor.GetValue(__instance) : null,
                 shapeId, variantId,
                 ((bool)fCenter.GetValue(__instance) ? 1 : 0) | ((bool)fSkip.GetValue(__instance) ? 2 : 0) | ((bool)fModifier.GetValue(__instance) ? 4 : 0)
-                | (colorDes.IsInstanceOfType(__instance) && (bool)fPick.GetValue(__instance) ? 8 : 0));
+                | (colorDes.IsInstanceOfType(__instance) && (bool)fPick.GetValue(__instance) ? 8 : 0)
+                | (overwrite ? 16 : 0));
             return false;
         }
 
         // Runs on every PC (MP SyncMethod). All arguments come from the PC that issued the command.
         public static void Replay(string designatorType, List<IntVec3> cells, IntVec3 mouse, ColorDef color, int shapeId, int variantId, int flags)
         {
-            // flags: 1 centre mode, 2 skip existing, 4 modifier key, 8 colour pick mode (fewer than 8 parameters: Harmony's MethodInvoker cannot emit more)
-            bool center = (flags & 1) != 0, skip = (flags & 2) != 0, modifier = (flags & 4) != 0, pick = (flags & 8) != 0;
+            // flags: 1 centre mode, 2 skip existing, 4 modifier key, 8 colour pick mode, 16 resolved OverwriteDesignation
+            bool center = (flags & 1) != 0, skip = (flags & 2) != 0, modifier = (flags & 4) != 0, pick = (flags & 8) != 0, overwrite = (flags & 16) != 0;
             Designator des = FindDesignator(designatorType);
             if (des == null) { Log.Warning("[MPCompat - FULL1127 CU] Planning Extended: designator " + designatorType + " not found"); return; }
             fCenter.SetValue(des, center); fSkip.SetValue(des, skip); fModifier.SetValue(des, modifier);
@@ -197,9 +363,9 @@ namespace Multiplayer.Compat
                 shape = fShape.GetValue(des);
             }
             shapeBase.GetMethod("SelectShapeVariant").Invoke(shape, new object[] { Enum.ToObject(AccessTools.TypeByName("PlanningExtended.ShapeVariant"), variantId) });
-            replaying = true; replayMouse = mouse;
+            replaying = true; replayMouse = mouse; replayOverwrite = overwrite;
             try { des.DesignateMultiCell(cells); }
-            finally { replaying = false; }
+            finally { replaying = false; replayOverwrite = null; }
         }
 
         private static Designator FindDesignator(string typeName)

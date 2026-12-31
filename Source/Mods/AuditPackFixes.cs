@@ -582,6 +582,8 @@ namespace Multiplayer.Compat
             var dsDraggerPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignationDragger_UpdateDragCellsIfNeeded");
             var dsDraggerOnGuiType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignationDragger_DraggerOnGUI");
             var dsSelectPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.DesignatorManager_Select");
+            var dsChangeStylePatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.ChangeNativePaletteStyle");
+            var dsExtraGuiPatchType = AccessTools.TypeByName("Merthsoft.DesignatorShapes.Patches.Designator_DoExtraGuiControls");
             if (dsMainType == null || dsDraggerPatchType == null)
                 return;
 
@@ -591,6 +593,8 @@ namespace Multiplayer.Compat
             var dsDraggerPrefix = AccessTools.DeclaredMethod(dsDraggerPatchType, "Prefix");
             var dsDraggerOnGuiPrefix = dsDraggerOnGuiType != null ? AccessTools.DeclaredMethod(dsDraggerOnGuiType, "Prefix") : null;
             var dsSelectPostfix = dsSelectPatchType != null ? AccessTools.DeclaredMethod(dsSelectPatchType, "Postfix") : null;
+            var dsChangeStylePrefix = dsChangeStylePatchType != null ? AccessTools.DeclaredMethod(dsChangeStylePatchType, "Prefix") : null;
+            var dsExtraGuiPrefix = dsExtraGuiPatchType != null ? AccessTools.DeclaredMethod(dsExtraGuiPatchType, "Prefix") : null;
             draggerLastUpdateFrameField = AccessTools.Field(typeof(DesignationDragger), "lastUpdateFrame");
 
             if (setSelectedStyle == null || dsSelectTool == null || dsDraggerPrefix == null)
@@ -639,7 +643,24 @@ namespace Multiplayer.Compat
                     prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsBoolPrefixPassThroughToVanilla)) { priority = Priority.First });
             }
 
-            Log.Message($"{Tag}DesignatorShapes <-> UIRethemed.Architect: two-way shape bridge & drag bounds guard active (draggerReturn={dsDraggerPrefix.ReturnType.Name})");
+            // Fix Architect shape < [Q] / [E] > buttons & Q/E DrawStyle cycling (Line -> Angled Line -> Rectangle -> Oval).
+            // Merthsoft.DesignatorShapes.ChangeNativePaletteStyle.Prefix returns !UseCustomGeometry (false while showControls=true),
+            // silently cancelling DesignatorManager.ChangeDrawStyle(int) on both clicks and Q/E keys.
+            if (dsChangeStylePrefix != null && dsChangeStylePrefix.ReturnType == typeof(bool))
+            {
+                harmony.Patch(
+                    dsChangeStylePrefix,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsChangeDrawStylePassThrough)) { priority = Priority.First });
+            }
+
+            if (dsExtraGuiPrefix != null && dsExtraGuiPrefix.ReturnType == typeof(bool))
+            {
+                harmony.Patch(
+                    dsExtraGuiPrefix,
+                    prefix: new HarmonyMethod(typeof(AuditPackFixes), nameof(PreDsBoolPrefixPassThroughToVanilla)) { priority = Priority.First });
+            }
+
+            Log.Message($"{Tag}DesignatorShapes <-> UIRethemed.Architect: two-way shape bridge, Q/E DrawStyle cycling & drag bounds guard active (draggerReturn={dsDraggerPrefix.ReturnType.Name}, changeStyle={dsChangeStylePrefix != null})");
         }
 
         private static bool PreTryAddDragCellBounds(IntVec3 c)
@@ -694,6 +715,17 @@ namespace Multiplayer.Compat
         private static bool PreDsBoolPrefixPassThroughToVanilla(ref bool __result)
         {
             if (!preferVanillaDrawStyle)
+                return true;
+            __result = true;
+            return false;
+        }
+
+        private static bool PreDsChangeDrawStylePassThrough(ref bool __result)
+        {
+            // When user explicitly selected a DesignatorShapes tool, still let Q/E keydown rotate that custom shape;
+            // clicking the Architect < [Q] / [E] > buttons (EventType.Used/Mouse) ALWAYS passes through to vanilla ChangeDrawStyle
+            // (which updates SelectedStyle and flips preferVanillaDrawStyle back to true).
+            if (!preferVanillaDrawStyle && Event.current != null && Event.current.type == EventType.KeyDown)
                 return true;
             __result = true;
             return false;

@@ -149,6 +149,36 @@ public class AncotLibrary
             }
         }
         Log.Message($"[MPCompat - Ancot Library] row 473: {synced} of 3 aerocraft take off / land / retarget lambdas synced");
+
+        // V4 P0-3: AncotLibrary.Designator_Land has no parameterless ctor and no SyncWorker, so MP17's
+        // DesignatorPatches.DesignateSingleCell (Priority.First + 1) intercepts before action?.Invoke
+        // and throws MissingMethodException on deserialization, making the synced land lambda unreachable.
+        // Run action?.Invoke directly in UI at Priority.First + 2 so Row 473's synced land lambda executes cleanly.
+        var tDesigLand = AccessTools.TypeByName("AncotLibrary.Designator_Land");
+        if (tDesigLand != null)
+        {
+            fDesigLandAction = AccessTools.Field(tDesigLand, "action");
+            fDesigLandRot = AccessTools.Field(tDesigLand, "placingRot");
+            var mDesigSingle = AccessTools.DeclaredMethod(tDesigLand, "DesignateSingleCell", new[] { typeof(IntVec3) });
+            if (fDesigLandAction != null && fDesigLandRot != null && mDesigSingle != null)
+            {
+                MpCompat.harmony.Patch(mDesigSingle,
+                    prefix: new HarmonyMethod(typeof(AncotLibrary), nameof(PreDesignatorLandSingleCell)) { priority = Priority.First + 2 });
+                Log.Message("[MPCompat - Ancot Library] V4 P0-3: patched Designator_Land.DesignateSingleCell bypass to invoke synced land action.");
+            }
+        }
+    }
+
+    private static FieldInfo fDesigLandAction, fDesigLandRot;
+
+    private static bool PreDesignatorLandSingleCell(object __instance, IntVec3 c)
+    {
+        if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+        var act = fDesigLandAction?.GetValue(__instance) as Action<IntVec3, Rot4>;
+        var rot = fDesigLandRot != null ? (Rot4)fDesigLandRot.GetValue(__instance) : Rot4.North;
+        act?.Invoke(c, rot);
+        Find.DesignatorManager?.Deselect();
+        return false;
     }
 
     private static string FlightStateOf(object aerocraft) => aerocraftFlightStateField.GetValue(aerocraft)?.ToString();

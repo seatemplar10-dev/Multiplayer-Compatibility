@@ -1058,6 +1058,7 @@ namespace Multiplayer.Compat
     {
         private const string Tag = "[MPCompat - VladL2 VehicleGoto] ";
         private static MethodInfo mPawnGotoAction;
+        private static MethodInfo mVmfTryGetTargetMap, mVmfSetTargetMap, mVmfRemoveTargetInfo;
         private static Type tRot8;
         private static PropertyInfo pRot8AsByte;
         private static ConstructorInfo cRot8Byte;
@@ -1072,16 +1073,24 @@ namespace Multiplayer.Compat
                 tRot8 = AccessTools.TypeByName("SmashTools.Rot8");
                 if (orderT == null || tRot8 == null) return;
 
+                // Optional VehicleMapFramework cross-map TargetMap propagation (V4 P0-2)
+                var vmfUtilT = AccessTools.TypeByName("VehicleMapFramework.TargetMapUtility");
+                if (vmfUtilT != null)
+                {
+                    mVmfTryGetTargetMap = AccessTools.Method(vmfUtilT, "TryGetTargetMap", new[] { typeof(Thing), typeof(Map).MakeByRefType() });
+                    mVmfSetTargetMap = AccessTools.Method(vmfUtilT, "set_TargetMap", new[] { typeof(Thing), typeof(Map) });
+                    mVmfRemoveTargetInfo = AccessTools.Method(vmfUtilT, "RemoveTargetInfo", new[] { typeof(Thing) });
+                }
+
                 mPawnGotoAction = AccessTools.DeclaredMethod(orderT, "PawnGotoAction");
                 pRot8AsByte = AccessTools.Property(tRot8, "AsByte");
                 cRot8Byte = AccessTools.DeclaredConstructor(tRot8, new[] { typeof(byte) });
                 if (mPawnGotoAction != null && pRot8AsByte != null && cRot8Byte != null)
                 {
                     MP.RegisterSyncMethod(me, nameof(SyncVehicleGoto))
-                        .SetContext(SyncContext.QueueOrder_Down)
-                        .CancelIfAnyArgNull();
+                        .SetContext(SyncContext.QueueOrder_Down);
                     h.Patch(mPawnGotoAction, prefix: new HarmonyMethod(me, nameof(PrePawnGotoAction)) { priority = Priority.First });
-                    Log.Message($"{Tag}Patched FloatMenuOptionProvider_OrderVehicle.PawnGotoAction (Rows 47 & 48).");
+                    Log.Message($"{Tag}Patched FloatMenuOptionProvider_OrderVehicle.PawnGotoAction (Rows 47 & 48, vmfCrossMap={mVmfTryGetTargetMap != null}).");
                 }
             }
             catch (Exception ex) { Log.Error($"{Tag}Init failed: {ex}"); }
@@ -1092,16 +1101,33 @@ namespace Multiplayer.Compat
             if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
             if (vehicle == null || !vehicle.Spawned || vehicle.Destroyed || vehicle.Map == null || rot == null) return false;
             byte rotByte = (byte)pRot8AsByte.GetValue(rot);
-            SyncVehicleGoto(clickCell, vehicle, gotoLoc, rotByte);
+            Map vmfTargetMap = null;
+            if (mVmfTryGetTargetMap != null)
+            {
+                var args = new object[] { (Thing)vehicle, null };
+                if ((bool)mVmfTryGetTargetMap.Invoke(null, args))
+                    vmfTargetMap = args[1] as Map;
+            }
+            SyncVehicleGoto(clickCell, vehicle, gotoLoc, rotByte, vmfTargetMap);
             return false;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void SyncVehicleGoto(IntVec3 clickCell, Pawn vehicle, IntVec3 gotoLoc, byte rotByte)
+        private static void SyncVehicleGoto(IntVec3 clickCell, Pawn vehicle, IntVec3 gotoLoc, byte rotByte, Map vmfTargetMap)
         {
             if (vehicle == null || !vehicle.Spawned || vehicle.Destroyed || vehicle.Map == null) return;
             var rot8 = cRot8Byte.Invoke(new object[] { rotByte });
-            mPawnGotoAction.Invoke(null, new object[] { clickCell, vehicle, gotoLoc, rot8 });
+            bool setVmf = vmfTargetMap != null && mVmfSetTargetMap != null;
+            if (setVmf) mVmfSetTargetMap.Invoke(null, new object[] { (Thing)vehicle, vmfTargetMap });
+            try
+            {
+                mPawnGotoAction.Invoke(null, new object[] { clickCell, vehicle, gotoLoc, rot8 });
+            }
+            finally
+            {
+                if (setVmf && mVmfRemoveTargetInfo != null)
+                    mVmfRemoveTargetInfo.Invoke(null, new object[] { (Thing)vehicle });
+            }
         }
     }
 
