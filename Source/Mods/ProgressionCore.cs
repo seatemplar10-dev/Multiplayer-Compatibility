@@ -25,14 +25,19 @@ namespace Multiplayer.Compat
     public class ProgressionCore
     {
         private const string LogPrefix = "[MPCompat - Progression Core] ";
-        internal static FieldInfo percentField, allField;
+        internal static FieldInfo percentField, allField, promptJoinersField;
         internal static Type modType;
         private static FieldInfo vfetCultureDefField;
+        private static FieldInfo fSuppressJoinerLetter;
+        private static MethodInfo mJoinerAccept, mJoinerReject, mClassicalPerkToggle;
+        private static Type perkDefType;
+        private static readonly Dictionary<int, Dialog_MessageBox> PendingJoinerDialogs = new();
 
         // Local settings backup restored during DoSettingsWindowContents and on ClearAllMapsAndWorld.
         private static bool localBackupCaptured;
         private static float localPercentBackup = 1f;
         private static bool localAllBackup = true;
+        private static bool localPromptJoinersBackup = true;
         [ThreadStatic] private static bool inSettingsWindow;
 
         // Set last: until then the component and every patch method return at once.
@@ -50,6 +55,7 @@ namespace Multiplayer.Compat
             modType = AccessTools.TypeByName("ProgressionCore.ProgressionCoreMod");
             percentField = settingsType == null ? null : AccessTools.Field(settingsType, "researchComplectionPercent");
             allField = settingsType == null ? null : AccessTools.Field(settingsType, "allPointsToSelectedProject");
+            promptJoinersField = settingsType == null ? null : AccessTools.Field(settingsType, "promptForGatheringJoiners");
             var gather = AccessTools.Method("ProgressionCore.RitualOutcomeEffectWorker_TribalGathering_Apply_Patch:GatheringProjects");
             var target = AccessTools.Method("ProgressionCore.RitualObligationTargetWorker_AnyGatherSpotForAdvancement_CanUseTargetInternal_Patch:NoEnoughResearchProjectsFinished");
             if (percentField == null || allField == null || percentField.FieldType != typeof(float) || allField.FieldType != typeof(bool)
@@ -99,25 +105,60 @@ namespace Multiplayer.Compat
             if (regLetter != null)
                 h.Patch(regLetter, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreRegisterCultureLetter)));
 
+            // #4a & #4b wrapped in try/catch so optional mod changes can never prevent Active = true
+            try
+            {
+                var joinerT = AccessTools.TypeByName("ProgressionCore.GatheringJoinerPrompt");
+                if (joinerT != null)
+                {
+                    fSuppressJoinerLetter = AccessTools.Field(joinerT, "suppressJoinerLetter");
+                    mJoinerAccept = AccessTools.DeclaredMethod(joinerT, "Accept", new[] { typeof(Pawn), typeof(IntVec3), typeof(Map), typeof(WipeMode) });
+                    mJoinerReject = AccessTools.DeclaredMethod(joinerT, "Reject", new[] { typeof(Pawn) });
+                    var mSpawnJoiner = AccessTools.DeclaredMethod(joinerT, "SpawnJoiner", new[] { typeof(Thing), typeof(IntVec3), typeof(Map), typeof(WipeMode) });
+                    if (mSpawnJoiner != null && mJoinerAccept != null && mJoinerReject != null)
+                    {
+                        MP.RegisterSyncMethod(typeof(ProgressionCore), nameof(SyncAcceptJoiner));
+                        MP.RegisterSyncMethod(typeof(ProgressionCore), nameof(SyncRejectJoiner));
+                        h.Patch(mSpawnJoiner, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreSpawnJoiner)) { priority = Priority.First });
+                    }
+                }
+
+                var cpT = AccessTools.TypeByName("ProgressionCore.ClassicalPerks");
+                perkDefType = AccessTools.TypeByName("VFEC.Perks.PerkDef");
+                mClassicalPerkToggle = cpT == null ? null : AccessTools.DeclaredMethod(cpT, "Toggle", new[] { typeof(Def), typeof(bool) });
+                if (mClassicalPerkToggle != null)
+                {
+                    MP.RegisterSyncMethod(typeof(ProgressionCore), nameof(SyncToggleClassicalPerk));
+                    h.Patch(mClassicalPerkToggle, prefix: new HarmonyMethod(typeof(ProgressionCore), nameof(PreClassicalPerkToggle)) { priority = Priority.First });
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(LogPrefix + "#4 joiner/perk patch failed: " + ex);
+            }
+
             MP.RegisterSyncMethod(typeof(ProgressionCore), nameof(SyncedSet));
             Active = true;
-            Log.Message(LogPrefix + "row 522 + PC-1: global synced settings, Spectator guards, and per-faction Culture letter tracking active.");
+            Log.Message(LogPrefix + "row 522 + PC-1 + #4: global synced settings, Spectator guards, joiner prompt, and ClassicalPerks.Toggle active.");
         }
 
         internal static float LocalPercent => (float)percentField.GetValue(null);
         internal static bool LocalAll => (bool)allField.GetValue(null);
+        internal static bool LocalPromptJoiners => promptJoinersField == null || (bool)promptJoinersField.GetValue(null);
 
-        internal static void ApplySessionSettingsGlobally(float percent, bool all)
+        internal static void ApplySessionSettingsGlobally(float percent, bool all, bool promptJoiners)
         {
             if (!Active) return;
             if (!localBackupCaptured)
             {
                 localPercentBackup = LocalPercent;
                 localAllBackup = LocalAll;
+                localPromptJoinersBackup = LocalPromptJoiners;
                 localBackupCaptured = true;
             }
             percentField.SetValue(null, percent);
             allField.SetValue(null, all);
+            promptJoinersField?.SetValue(null, promptJoiners);
         }
 
         internal static void RestoreLocalSettings()
@@ -126,6 +167,7 @@ namespace Multiplayer.Compat
             localBackupCaptured = false;
             percentField.SetValue(null, localPercentBackup);
             allField.SetValue(null, localAllBackup);
+            promptJoinersField?.SetValue(null, localPromptJoinersBackup);
         }
 
         private static void PreDoSettingsWindow()
@@ -134,6 +176,7 @@ namespace Multiplayer.Compat
             inSettingsWindow = true;
             percentField.SetValue(null, localPercentBackup);
             allField.SetValue(null, localAllBackup);
+            promptJoinersField?.SetValue(null, localPromptJoinersBackup);
         }
 
         private static Exception FinalizerDoSettingsWindow(Exception __exception)
@@ -143,11 +186,13 @@ namespace Multiplayer.Compat
                 inSettingsWindow = false;
                 localPercentBackup = LocalPercent;
                 localAllBackup = LocalAll;
+                localPromptJoinersBackup = LocalPromptJoiners;
                 var synced = ProgressionCoreSyncedSettings.Instance;
                 if (MP.IsInMultiplayer && synced != null && synced.captured)
                 {
                     percentField.SetValue(null, synced.percent);
                     allField.SetValue(null, synced.all);
+                    promptJoinersField?.SetValue(null, synced.promptJoiners);
                 }
             }
             return __exception;
@@ -156,7 +201,116 @@ namespace Multiplayer.Compat
         private static void PostClearAllMapsAndWorld()
         {
             RestoreLocalSettings();
+            PendingJoinerDialogs.Clear();
             ProgressionCoreSyncedSettings.Instance = null;
+        }
+
+        private static bool PreSpawnJoiner(Thing __0, IntVec3 __1, Map __2, WipeMode __3, ref Thing __result)
+        {
+            if (!MP.IsInMultiplayer) return true;
+            var pawn = __0 as Pawn;
+            bool prompt = LocalPromptJoiners;
+            if (!prompt || pawn == null)
+            {
+                __result = GenSpawn.Spawn(__0, __1, __2, __3);
+                return false;
+            }
+            fSuppressJoinerLetter?.SetValue(null, true);
+            var synced = ProgressionCoreSyncedSettings.Instance;
+            if (synced == null)
+            {
+                __result = GenSpawn.Spawn(__0, __1, __2, __3);
+                return false;
+            }
+            var entry = new PendingGatheringJoiner { pawn = pawn, loc = __1, map = __2, wipeMode = (int)__3 };
+            synced.pendingJoiners.Add(entry);
+            OpenJoinerDialogIfOwner(entry);
+            __result = __0;
+            return false;
+        }
+
+        internal static void OpenJoinerDialogIfOwner(PendingGatheringJoiner entry)
+        {
+            if (entry?.pawn == null) return;
+            var pawn = entry.pawn;
+            int pid = pawn.thingIDNumber;
+            if (PendingJoinerDialogs.ContainsKey(pid)) return;
+            bool showHere = entry.map?.ParentFaction == null || entry.map.ParentFaction == MP.RealPlayerFaction;
+            if (!showHere) return;
+            var dlg = new Dialog_MessageBox(
+                "GatheringJoinerPromptText".Translate(pawn.Named("PAWN")),
+                "AcceptButton".Translate(), () => SyncAcceptJoiner(pid, entry.loc, entry.map, entry.wipeMode),
+                "RejectLetter".Translate(), () => SyncRejectJoiner(pid),
+                "GatheringJoinerPromptTitle".Translate())
+            {
+                buttonCText = "GatheringJoinerPromptViewInfo".Translate(),
+                buttonCAction = () => Find.WindowStack.Add(new Dialog_InfoCard(pawn)),
+                buttonCClose = false
+            };
+            PendingJoinerDialogs[pid] = dlg;
+            Find.WindowStack.Add(dlg);
+        }
+
+        private static void ClosePendingJoinerDialog(int pawnId)
+        {
+            if (PendingJoinerDialogs.TryGetValue(pawnId, out var dlg))
+            {
+                PendingJoinerDialogs.Remove(pawnId);
+                if (dlg != null) Find.WindowStack?.TryRemove(dlg, doCloseSound: false);
+            }
+        }
+
+        private static PendingGatheringJoiner TakePendingJoiner(int pawnId)
+        {
+            var synced = ProgressionCoreSyncedSettings.Instance;
+            if (synced?.pendingJoiners == null) return null;
+            for (int i = 0; i < synced.pendingJoiners.Count; i++)
+            {
+                var e = synced.pendingJoiners[i];
+                if (e?.pawn != null && e.pawn.thingIDNumber == pawnId)
+                {
+                    synced.pendingJoiners.RemoveAt(i);
+                    return e;
+                }
+            }
+            return null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SyncAcceptJoiner(int pawnId, IntVec3 loc, Map map, int wipeMode)
+        {
+            ClosePendingJoinerDialog(pawnId);
+            var entry = TakePendingJoiner(pawnId);
+            var pawn = entry?.pawn;
+            if (pawn == null || pawn.Discarded || pawn.Spawned) return;
+            mJoinerAccept.Invoke(null, new object[] { pawn, loc, map, (WipeMode)wipeMode });
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SyncRejectJoiner(int pawnId)
+        {
+            ClosePendingJoinerDialog(pawnId);
+            var entry = TakePendingJoiner(pawnId);
+            var pawn = entry?.pawn;
+            if (pawn == null || pawn.Discarded || pawn.Spawned) return;
+            mJoinerReject.Invoke(null, new object[] { pawn });
+        }
+
+        private static bool PreClassicalPerkToggle(Def __0, bool __1)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+            if (__0 != null && !string.IsNullOrEmpty(__0.defName))
+                SyncToggleClassicalPerk(__0.defName, __1);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SyncToggleClassicalPerk(string perkDefName, bool currentlyActive)
+        {
+            if (string.IsNullOrEmpty(perkDefName) || perkDefType == null || mClassicalPerkToggle == null) return;
+            var perk = GenDefDatabase.GetDef(perkDefType, perkDefName, errorOnFail: false);
+            if (perk != null)
+                mClassicalPerkToggle.Invoke(null, new object[] { perk, currentlyActive });
         }
 
         private static bool IsSpectatorContext()
@@ -258,17 +412,18 @@ namespace Multiplayer.Compat
                 var synced = ProgressionCoreSyncedSettings.Instance;
                 float pct = (MP.IsInMultiplayer && localBackupCaptured) ? localPercentBackup : LocalPercent;
                 bool all = (MP.IsInMultiplayer && localBackupCaptured) ? localAllBackup : LocalAll;
+                bool pj = (MP.IsInMultiplayer && localBackupCaptured) ? localPromptJoinersBackup : LocalPromptJoiners;
 
                 if (!MP.IsInMultiplayer)
                 {
-                    synced?.StoreValues(pct, all);
+                    synced?.StoreValues(pct, all, pj);
                     return;
                 }
                 if (!MP.InInterface || synced == null)
                     return;
-                if (synced.captured && synced.percent == pct && synced.all == all)
+                if (synced.captured && synced.percent == pct && synced.all == all && synced.promptJoiners == pj)
                     return;
-                SyncedSet(pct, all);
+                SyncedSet(pct, all, pj);
             }
             catch (Exception e)
             {
@@ -278,41 +433,60 @@ namespace Multiplayer.Compat
 
         // Runs on every PC from the same arguments.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        internal static void SyncedSet(float percent, bool all)
+        internal static void SyncedSet(float percent, bool all, bool promptJoiners)
         {
             var synced = ProgressionCoreSyncedSettings.Instance;
             if (synced == null)
                 return;
-            synced.StoreValues(percent, all);
+            synced.StoreValues(percent, all, promptJoiners);
             if (MP.IsInMultiplayer)
-                ApplySessionSettingsGlobally(percent, all);
+                ApplySessionSettingsGlobally(percent, all, promptJoiners);
             Messages.Message(LogPrefix + "settings changed by a player: " + GenText.ToStringPercent(percent) + " research needed, all gathering points to the selected project: " + all,
                 MessageTypeDefOf.NeutralEvent, false);
         }
     }
 
-    /// <summary>The 2 Progression: Core values + per-faction Culture letter tracker saved with the game (row 522 + PC-1). Inert unless active.</summary>
+    public class PendingGatheringJoiner : IExposable
+    {
+        public Pawn pawn;
+        public IntVec3 loc;
+        public Map map;
+        public int wipeMode;
+
+        public void ExposeData()
+        {
+            Scribe_Deep.Look(ref pawn, "pawn");
+            Scribe_Values.Look(ref loc, "loc");
+            Scribe_References.Look(ref map, "map");
+            Scribe_Values.Look(ref wipeMode, "wipeMode", 0);
+        }
+    }
+
+    /// <summary>The 3 Progression: Core values + per-faction Culture letter tracker + pending joiners saved with the game (row 522 + PC-1 + #4). Inert unless active.</summary>
     public class ProgressionCoreSyncedSettings : GameComponent
     {
         public static ProgressionCoreSyncedSettings Instance;
         // The mod's own defaults (ProgressionCoreSettings field initializers).
         public float percent = 1f;
         public bool all = true;
+        public bool promptJoiners = true;
         public bool captured;
         public HashSet<int> cultureLetterSentFactions = new HashSet<int>();
+        public List<PendingGatheringJoiner> pendingJoiners = new List<PendingGatheringJoiner>();
 
         public ProgressionCoreSyncedSettings(Game game) { }
 
-        public void StoreValues(float pct, bool allPts)
+        public void StoreValues(float pct, bool allPts, bool promptJ)
         {
             percent = pct;
             all = allPts;
+            promptJoiners = promptJ;
             captured = true;
         }
 
         public void CaptureLocal()
         {
-            StoreValues(ProgressionCore.LocalPercent, ProgressionCore.LocalAll);
+            StoreValues(ProgressionCore.LocalPercent, ProgressionCore.LocalAll, ProgressionCore.LocalPromptJoiners);
         }
 
         private void InitSession()
@@ -333,7 +507,12 @@ namespace Multiplayer.Compat
                 Log.Message("[MPCompat - Progression Core] row 522: no saved values in this multiplayer save, using the mod defaults on every PC. A player can push theirs by closing the settings window.");
             }
             if (captured)
-                ProgressionCore.ApplySessionSettingsGlobally(percent, all);
+                ProgressionCore.ApplySessionSettingsGlobally(percent, all, promptJoiners);
+            if (pendingJoiners != null)
+            {
+                for (int i = 0; i < pendingJoiners.Count; i++)
+                    ProgressionCore.OpenJoinerDialogIfOwner(pendingJoiners[i]);
+            }
         }
 
         public override void StartedNewGame() { base.StartedNewGame(); InitSession(); }
@@ -349,8 +528,11 @@ namespace Multiplayer.Compat
             Scribe_Values.Look(ref captured, "captured", false, true);
             Scribe_Values.Look(ref percent, "percent", 1f, true);
             Scribe_Values.Look(ref all, "all", true, true);
+            Scribe_Values.Look(ref promptJoiners, "promptJoiners", true, true);
             Scribe_Collections.Look(ref cultureLetterSentFactions, "pcCultureLetterSentFactions", LookMode.Value);
+            Scribe_Collections.Look(ref pendingJoiners, "pcPendingJoiners", LookMode.Deep);
             cultureLetterSentFactions ??= new HashSet<int>();
+            pendingJoiners ??= new List<PendingGatheringJoiner>();
         }
     }
 }

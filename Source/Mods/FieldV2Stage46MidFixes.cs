@@ -6060,8 +6060,20 @@ namespace Multiplayer.Compat
                     fDialogueActive = AccessTools.Field(fLevelDialogue.FieldType, "Active");
                 }
                 mLevelChooseDialogue = AccessTools.DeclaredMethod(tLevelMapComp, "ChooseDialogue");
+                mLevelPauseDialogue = AccessTools.DeclaredMethod(tLevelMapComp, "PauseDialogue", Type.EmptyTypes);
+                mLevelEndDialogue = AccessTools.DeclaredMethod(tLevelMapComp, "EndDialogue", new[] { typeof(bool) });
                 mDialogueValid = AccessTools.DeclaredMethod(tLevelMapComp, "DialogueValid", Type.EmptyTypes);
                 Track2SMF.Patch(mLevelChooseDialogue, me, prefix: nameof(PreLevelChooseDialogue), label: "Wave3B ChezhouLib ClLevelMapComponent.ChooseDialogue");
+                if (mLevelPauseDialogue != null)
+                {
+                    MP.RegisterSyncMethod(me, nameof(SyncLevelPauseDialogue)).CancelIfAnyArgNull();
+                    Track2SMF.Patch(mLevelPauseDialogue, me, prefix: nameof(PreLevelPauseDialogue), label: "Wave3B ChezhouLib ClLevelMapComponent.PauseDialogue");
+                }
+                if (mLevelEndDialogue != null)
+                {
+                    MP.RegisterSyncMethod(me, nameof(SyncLevelEndDialogue)).CancelIfAnyArgNull();
+                    Track2SMF.Patch(mLevelEndDialogue, me, prefix: nameof(PreLevelEndDialogue), label: "Wave3B ChezhouLib ClLevelMapComponent.EndDialogue");
+                }
             }
         }
 
@@ -6354,6 +6366,42 @@ namespace Multiplayer.Compat
             if (fDialogueRevision != null && (int)fDialogueRevision.GetValue(prog) != revision) return;
             if (mDialogueValid != null && !(bool)mDialogueValid.Invoke(mc, null)) return;
             mLevelChooseDialogue.Invoke(mc, new object[] { prog, revision, hasReply ? replyId : null });
+        }
+
+        private static MethodInfo mLevelPauseDialogue, mLevelEndDialogue;
+
+        private static bool PreLevelPauseDialogue(MapComponent __instance)
+        {
+            if (!Wave3aUtil.InMpUi() || __instance?.map == null) return true;
+            SyncLevelPauseDialogue(__instance.map);
+            return false;
+        }
+
+        private static void SyncLevelPauseDialogue(Map map)
+        {
+            if (map == null || tLevelMapComp == null || mLevelPauseDialogue == null || fLevelDialogue == null) return;
+            var mc = map.GetComponent(tLevelMapComp);
+            if (mc == null) return;
+            var prog = fLevelDialogue.GetValue(mc);
+            if (prog == null || (fDialogueActive != null && !(bool)fDialogueActive.GetValue(prog))) return;
+            mLevelPauseDialogue.Invoke(mc, null);
+        }
+
+        private static bool PreLevelEndDialogue(MapComponent __instance, bool __0)
+        {
+            if (!Wave3aUtil.InMpUi() || __instance?.map == null) return true;
+            SyncLevelEndDialogue(__instance.map, __0);
+            return false;
+        }
+
+        private static void SyncLevelEndDialogue(Map map, bool cancelled)
+        {
+            if (map == null || tLevelMapComp == null || mLevelEndDialogue == null || fLevelDialogue == null) return;
+            var mc = map.GetComponent(tLevelMapComp);
+            if (mc == null) return;
+            var prog = fLevelDialogue.GetValue(mc);
+            if (prog == null || (fDialogueActive != null && !(bool)fDialogueActive.GetValue(prog))) return;
+            mLevelEndDialogue.Invoke(mc, new object[] { cancelled });
         }
     }
 

@@ -1,5 +1,6 @@
 ﻿using HarmonyLib;
 using Multiplayer.API;
+using UnityEngine;
 using Verse;
 
 namespace Multiplayer.Compat;
@@ -17,5 +18,14 @@ public class SmallVehicleAddons
         MP.RegisterSyncMethod(AccessTools.DeclaredMethod("SmallVehicleAddons.CompHonk:DoHonkHonk"));
         // Toggle car lights on/off
         MP.RegisterSyncMethod(AccessTools.DeclaredMethod("SmallVehicleAddons.CompLights:ToggleDeployment"));
+        // Paste / assign light color (both overloads)
+        var compLightsT = AccessTools.TypeByName("SmallVehicleAddons.CompLights");
+        if (compLightsT != null)
+        {
+            var mColorInt = AccessTools.DeclaredMethod(compLightsT, "AssignColour", new[] { typeof(ColorInt?) });
+            if (mColorInt != null) MP.RegisterSyncMethod(mColorInt);
+            var mColor = AccessTools.DeclaredMethod(compLightsT, "AssignColour", new[] { typeof(Color?) });
+            if (mColor != null) MP.RegisterSyncMethod(mColor);
+        }
     }
 }

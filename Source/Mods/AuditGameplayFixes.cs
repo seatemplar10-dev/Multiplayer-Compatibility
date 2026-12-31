@@ -782,7 +782,15 @@ namespace Multiplayer.Compat
     public class AuditTargetPriority
     {
         private static Type compType;
-        private static FieldInfo teamField, trgField;
+        private static FieldInfo teamField, trgField, defIgnoreField;
+
+        private struct GetterSnap
+        {
+            public bool Active;
+            public int Team;
+            public int Trg;
+            public bool DefIgnore;
+        }
 
         public AuditTargetPriority(ModContentPack mod)
         {
@@ -791,6 +799,7 @@ namespace Multiplayer.Compat
                 compType = AccessTools.TypeByName("Klops_TargetPriority.Comp_TrgPrior");
                 teamField = compType == null ? null : AccessTools.Field(compType, "_team");
                 trgField = compType == null ? null : AccessTools.Field(compType, "_trg");
+                defIgnoreField = compType == null ? null : AccessTools.Field(compType, "DefIgnore");
                 var getGizmos = compType == null ? null : AccessTools.Method(compType, "CompGetGizmosExtra");
                 if (compType == null || teamField == null || trgField == null || getGizmos == null)
                 {
@@ -800,12 +809,50 @@ namespace Multiplayer.Compat
 
                 MP.RegisterSyncMethod(typeof(AuditTargetPriority), nameof(SyncSetTrgPriority)).CancelIfAnyArgNull();
                 MpCompat.harmony.Patch(getGizmos, postfix: new HarmonyMethod(typeof(AuditTargetPriority), nameof(PostGetGizmos)) { priority = Priority.Last });
-                AuditGameplayUtil.Ok("Target Priority", "Comp_TrgPrior gizmos synced");
+
+                // #35: Prevent draw/UI paths (PawnRenderer_RenderPawnAt, Building_TurretGun_DrawAt, M_WhatIsThingGroup)
+                // from mutating _trg / _team / DefIgnore per viewer's Faction.OfPlayer during MP.InInterface!
+                var mClear = AccessTools.DeclaredMethod(compType, "ClearTargetPriority", Type.EmptyTypes);
+                if (mClear != null)
+                    MpCompat.harmony.Patch(mClear, prefix: new HarmonyMethod(typeof(AuditTargetPriority), nameof(PreClearTargetPriority)));
+                var mGetTrg = AccessTools.PropertyGetter(compType, "TrgPriority");
+                if (mGetTrg != null)
+                    MpCompat.harmony.Patch(mGetTrg,
+                        prefix: new HarmonyMethod(typeof(AuditTargetPriority), nameof(PreGetTrgPriority)),
+                        finalizer: new HarmonyMethod(typeof(AuditTargetPriority), nameof(FinGetTrgPriority)));
+
+                AuditGameplayUtil.Ok("Target Priority", "Comp_TrgPrior gizmos + UI mutation guard synced");
             }
             catch (Exception e)
             {
                 AuditGameplayUtil.Fail("Target Priority", "setup", e);
             }
+        }
+
+        private static bool PreClearTargetPriority()
+        {
+            return !(MP.IsInMultiplayer && MP.InInterface && !MP.IsExecutingSyncCommand);
+        }
+
+        private static void PreGetTrgPriority(ThingComp __instance, out GetterSnap __state)
+        {
+            __state = default;
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || __instance == null) return;
+            __state = new GetterSnap
+            {
+                Active = true,
+                Team = (int)teamField.GetValue(__instance),
+                Trg = (int)trgField.GetValue(__instance),
+                DefIgnore = defIgnoreField != null && (bool)defIgnoreField.GetValue(__instance)
+            };
+        }
+
+        private static void FinGetTrgPriority(ThingComp __instance, GetterSnap __state)
+        {
+            if (!__state.Active || __instance == null) return;
+            teamField.SetValue(__instance, __state.Team);
+            trgField.SetValue(__instance, __state.Trg);
+            defIgnoreField?.SetValue(__instance, __state.DefIgnore);
         }
 
         private static IEnumerable<Gizmo> PostGetGizmos(IEnumerable<Gizmo> __result, ThingComp __instance)

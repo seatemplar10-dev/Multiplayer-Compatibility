@@ -20,45 +20,59 @@ namespace Multiplayer.Compat
     public class GravshipFleetCust1
     {
         private const float Step = 1f / 60f;
-        private static FieldInfo launchesField, stageField, resumedField, timeLeftField;
-        private static MethodInfo liveGetter, departM, setStageM;
-        private static FieldInfo gravshipField;
-        private static object airborne, failed;
+        private static MethodInfo liveGetter, advanceAllM;
         public static int replaced;
 
         public GravshipFleetCust1(ModContentPack mod)
         {
             var launcher = AccessTools.TypeByName("GravshipFleet.FleetLauncher");
-            var launch = AccessTools.TypeByName("GravshipFleet.FleetLaunch");
-            var stage = AccessTools.TypeByName("GravshipFleet.LaunchStage");
-            launchesField = AccessTools.DeclaredField(launcher, "launches");
             liveGetter = AccessTools.DeclaredPropertyGetter(launcher, "Live");
-            stageField = AccessTools.DeclaredField(launch, "stage");
-            resumedField = AccessTools.DeclaredField(launch, "resumed");
-            timeLeftField = AccessTools.DeclaredField(launch, "timeLeft");
-            gravshipField = AccessTools.DeclaredField(launch, "gravship");
-            departM = AccessTools.DeclaredMethod(launcher, "Depart", new[] { launch });
-            setStageM = AccessTools.DeclaredMethod(launcher, "SetStage", new[] { launch, stage });
-            failed = Enum.Parse(stage, "Failed");
-            airborne = Enum.Parse(stage, "Airborne");
+            advanceAllM = AccessTools.DeclaredMethod(launcher, "AdvanceAll", Type.EmptyTypes);
+
+            // Drive all fleet launch advancement (AdvanceQueued -> LiftUnwatched, AdvanceAirborne, Retire) strictly
+            // from TickManager.DoSingleTick instead of World.WorldUpdate render frames, using fixed 1/60s deltaTime.
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(launcher, "AdvanceAirborne"),
                 transpiler: new HarmonyMethod(typeof(GravshipFleetCust1), nameof(Transpile)));
             MpCompat.harmony.Patch(AccessTools.DeclaredMethod(typeof(TickManager), nameof(TickManager.DoSingleTick)),
                 postfix: new HarmonyMethod(typeof(GravshipFleetCust1), nameof(TickPostfix)));
-            // Cutscene speed (Patch_VanillaClock / Patch_FleetClock) subtracts Time.deltaTime * (speed - 1) from the vanilla
-            // WorldComponent_GravshipController.timeLeft (ends takeoff/landing) and FleetLaunch.timeLeft: skipped in multiplayer, no extra speed.
+
             var skip = new HarmonyMethod(typeof(GravshipFleetCust1), nameof(SkipInMp));
-            foreach (var n in new[] { "GravshipFleet.CutsceneSpeed.Patch_VanillaClock", "GravshipFleet.CutsceneSpeed.Patch_FleetClock" })
-                MpCompat.harmony.Patch(AccessTools.DeclaredMethod(AccessTools.TypeByName(n), "Postfix"), prefix: skip);
-            Log.Message("[MPCompat - FULL1127 CU] Gravship Fleet: cutscene timer per game tick registered (deltaTime x" + replaced + ")");
+            foreach (var n in new[]
+            {
+                "GravshipFleet.Patch_FleetAdvancesBeforeTheMapIsDrawn",
+                "GravshipFleet.CutsceneSpeed.Patch_VanillaClock",
+                "GravshipFleet.CutsceneSpeed.Patch_FleetClock"
+            })
+            {
+                var mPost = AccessTools.DeclaredMethod(AccessTools.TypeByName(n), "Postfix");
+                if (mPost != null) MpCompat.harmony.Patch(mPost, prefix: skip);
+            }
+
+            // FleetRegistry.NoteLanded: replace viewer-dependent Map.IsPlayerHome with real player faction check.
+            var regT = AccessTools.TypeByName("GravshipFleet.FleetRegistry");
+            var mNoteLanded = regT == null ? null : AccessTools.DeclaredMethod(regT, "NoteLanded");
+            if (mNoteLanded != null)
+            {
+                MpCompat.harmony.Patch(mNoteLanded,
+                    transpiler: new HarmonyMethod(typeof(GravshipFleetCust1), nameof(TranspileNoteLanded)));
+            }
+
+            Log.Message("[MPCompat - FULL1127 CU] Gravship Fleet: full tick-driven AdvanceAll + NoteLanded multifaction registered (deltaTime x" + replaced + ")");
         }
 
-        public static int wrapped;
         public static bool SkipInMp() => !MP.IsInMultiplayer;
-        public static void FrameDepart(object launcher, object launch) { if (!MP.IsInMultiplayer) departM.Invoke(launcher, new[] { launch }); }
-        public static void FrameSetStage(object launcher, object launch, int stage) { if (!MP.IsInMultiplayer) setStageM.Invoke(launcher, new[] { launch, Enum.ToObject(setStageM.GetParameters()[1].ParameterType, stage) }); }
+        public static float FrameDelta() => MP.IsInMultiplayer ? Step : Time.deltaTime;
 
-        public static float FrameDelta() => MP.IsInMultiplayer ? 0f : Time.deltaTime;
+        public static bool IsRealPlayerHomeMap(Map map)
+        {
+            if (map == null) return false;
+            if (!MP.IsInMultiplayer) return map.IsPlayerHome;
+            if (map.wasSpawnedViaGravShipLanding) return true;
+            var parent = map.Parent;
+            if (parent?.def == null || !parent.def.canBePlayerHome) return false;
+            var pf = map.ParentFaction;
+            return pf != null && pf.IsPlayer && !FullCust3.IsSpectator(pf);
+        }
 
         private static IEnumerable<CodeInstruction> Transpile(IEnumerable<CodeInstruction> instructions)
         {
@@ -70,36 +84,28 @@ namespace Multiplayer.Compat
                     replaced++;
                     yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(GravshipFleetCust1), nameof(FrameDelta))) { labels = ins.labels, blocks = ins.blocks };
                 }
-                else if (ins.Calls(departM))
-                {
-                    wrapped++;
-                    yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(GravshipFleetCust1), nameof(FrameDepart))) { labels = ins.labels, blocks = ins.blocks };
-                }
-                else if (ins.Calls(setStageM))
-                {
-                    wrapped++;
-                    yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(GravshipFleetCust1), nameof(FrameSetStage))) { labels = ins.labels, blocks = ins.blocks };
-                }
                 else yield return ins;
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> TranspileNoteLanded(IEnumerable<CodeInstruction> instructions)
+        {
+            var isHome = AccessTools.PropertyGetter(typeof(Map), nameof(Map.IsPlayerHome));
+            var helper = AccessTools.Method(typeof(GravshipFleetCust1), nameof(IsRealPlayerHomeMap));
+            foreach (var ins in instructions)
+            {
+                if (ins.Calls(isHome))
+                    yield return new CodeInstruction(OpCodes.Call, helper) { labels = ins.labels, blocks = ins.blocks };
+                else
+                    yield return ins;
             }
         }
 
         private static void TickPostfix()
         {
-            if (!MP.IsInMultiplayer) return;
+            if (!MP.IsInMultiplayer || liveGetter == null || advanceAllM == null) return;
             var live = liveGetter.Invoke(null, null);
-            if (live == null) return;
-            if (!(launchesField.GetValue(live) is IEnumerable list)) return;
-            var snapshot = new List<object>();
-            foreach (var l in list) snapshot.Add(l);
-            foreach (var l in snapshot)
-            {
-                if (l == null || !Equals(stageField.GetValue(l), airborne)) continue;
-                if (gravshipField.GetValue(l) == null) { setStageM.Invoke(live, new[] { l, failed }); continue; }
-                var resumed = (bool)resumedField.GetValue(l);
-                if (!resumed) timeLeftField.SetValue(l, (float)timeLeftField.GetValue(l) - Step);
-                if (resumed || (float)timeLeftField.GetValue(l) <= 0f) departM.Invoke(live, new[] { l });
-            }
+            if (live != null) advanceAllM.Invoke(live, null);
         }
     }
 }

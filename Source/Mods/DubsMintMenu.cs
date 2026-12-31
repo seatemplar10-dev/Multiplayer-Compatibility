@@ -22,6 +22,94 @@ namespace Multiplayer.Compat
                 Log.Message("[MPCompat - Dubs Mint Menus] row 469 switched off by the lab, bill suspend button not synced");
             else
                 PatchSuspend();
+
+            PatchPowerManagerAndCompletionMode();
+        }
+
+        private static AccessTools.FieldRef<RimWorld.CompFlickable, bool> fFlickWantSwitchOn;
+        private static System.Reflection.FieldInfo fDmmSettings, fDmmCompletionMode, fActualDoComplete;
+        private static System.Reflection.MethodInfo mFinishAdvance;
+
+        private static void PatchPowerManagerAndCompletionMode()
+        {
+            try
+            {
+                var h = MpCompat.harmony;
+                var me = typeof(DubsMintMenu);
+
+                // #14: Dialog_PowerManager.SwitchOffAllOf mutates CompFlickable.wantSwitchOn unsynced
+                var pmT = AccessTools.TypeByName("DubsMintMenus.Dialog_PowerManager");
+                var mSwitchOff = pmT == null ? null : AccessTools.DeclaredMethod(pmT, "SwitchOffAllOf", new[] { typeof(ThingDef) });
+                if (mSwitchOff != null && AccessTools.Field(typeof(RimWorld.CompFlickable), "wantSwitchOn") != null)
+                {
+                    fFlickWantSwitchOn = AccessTools.FieldRefAccess<RimWorld.CompFlickable, bool>("wantSwitchOn");
+                    MP.RegisterSyncMethod(me, nameof(SyncSwitchOffAllOf)).CancelIfAnyArgNull();
+                    h.Patch(mSwitchOff, prefix: new HarmonyMethod(me, nameof(PreSwitchOffAllOf)));
+                }
+
+                // #30: Patch_FinishProject:Postfix letter mode consumes nextLetterID per PC when Settings.ResearchCompletionMode differs
+                var modT = AccessTools.TypeByName("DubsMintMenus.DubsMintMenusMod");
+                var fpT = AccessTools.TypeByName("DubsMintMenus.HarmonyPatches+Patch_FinishProject");
+                if (modT != null && fpT != null)
+                {
+                    fDmmSettings = AccessTools.Field(modT, "Settings");
+                    var sType = fDmmSettings?.FieldType;
+                    fDmmCompletionMode = sType == null ? null : AccessTools.Field(sType, "ResearchCompletionMode");
+                    fActualDoComplete = AccessTools.Field(fpT, "ActualDoComplete");
+                    mFinishAdvance = AccessTools.DeclaredMethod(fpT, "Advance", Type.EmptyTypes);
+                    var mPost = AccessTools.DeclaredMethod(fpT, "Postfix", new[] { typeof(ResearchProjectDef) });
+                    if (fDmmSettings != null && fDmmCompletionMode != null && fActualDoComplete != null && mFinishAdvance != null && mPost != null)
+                        h.Patch(mPost, prefix: new HarmonyMethod(me, nameof(PreFinishProjectPostfix)) { priority = Priority.First });
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[MPCompat - Dubs Mint Menus] PowerManager/CompletionMode init failed: " + ex);
+            }
+        }
+
+        private static bool PreSwitchOffAllOf(ThingDef def)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand) return true;
+            if (def != null && Find.CurrentMap != null)
+                SyncSwitchOffAllOf(Find.CurrentMap, def);
+            return false;
+        }
+
+        private static void SyncSwitchOffAllOf(Map map, ThingDef def)
+        {
+            if (map == null || def == null || fFlickWantSwitchOn == null) return;
+            var things = map.listerThings?.ThingsOfDef(def);
+            if (things == null) return;
+            for (int i = 0; i < things.Count; i++)
+            {
+                var item = things[i];
+                if (item == null || item.Faction != RimWorld.Faction.OfPlayer) continue;
+                var cf = item.TryGetComp<RimWorld.CompFlickable>();
+                if (cf != null)
+                {
+                    fFlickWantSwitchOn(cf) = false;
+                    RimWorld.FlickUtility.UpdateFlickDesignation(item);
+                }
+            }
+        }
+
+        // Positional binding on static Harmony Postfix(ResearchProjectDef proj)
+        private static bool PreFinishProjectPostfix(ResearchProjectDef __0)
+        {
+            if (!MP.IsInMultiplayer || Scribe.mode != LoadSaveMode.Inactive) return true;
+            var settings = fDmmSettings.GetValue(null);
+            if (settings == null) return true;
+            bool doComplete = (bool)fActualDoComplete.GetValue(null);
+            // Enum DubsMintMenus.ResearchCompletionMode: Dialog = 0, None = 1, Letter = 2
+            int mode = Convert.ToInt32(fDmmCompletionMode.GetValue(settings));
+            if (doComplete && mode == 2 && __0 != null)
+            {
+                Messages.Message("ResearchFinished".Translate(__0.LabelCap), RimWorld.MessageTypeDefOf.PositiveEvent, historical: false);
+                mFinishAdvance.Invoke(null, null);
+                return false;
+            }
+            return true;
         }
 
         private static ISyncField suspendedField;

@@ -614,11 +614,12 @@ namespace Multiplayer.Compat
             fFinishedChain = finishPatchType == null ? null : AccessTools.Field(finishPatchType, "finishedChain");
 
             MP.RegisterSyncMethod(typeof(SemiRandomResearchCompat), nameof(SyncSrrSettings));
+            MP.RegisterSyncMethod(typeof(SemiRandomResearchCompat), nameof(SyncSetAutoPick));
 
             var harmony = MpCompat.harmony;
             int patched = 0;
 
-            // 1. Settings UI isolation & synced WriteSettings / UpdateSettings
+            // 1. Settings UI isolation & synced WriteSettings / SaveSettingsOnly / UpdateSettings
             var doSettings = AccessTools.Method(modType, "DoSettingsWindowContents", new[] { typeof(Rect) });
             if (doSettings != null)
             {
@@ -634,6 +635,14 @@ namespace Multiplayer.Compat
                 harmony.Patch(writeSettings,
                     prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreWriteSettings)),
                     finalizer: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(FinWriteSettings)));
+                patched++;
+            }
+
+            var saveSettingsOnly = AccessTools.DeclaredMethod(modType, "SaveSettingsOnly", Type.EmptyTypes);
+            if (saveSettingsOnly != null)
+            {
+                harmony.Patch(saveSettingsOnly,
+                    prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreSaveSettingsOnly)));
                 patched++;
             }
 
@@ -710,7 +719,7 @@ namespace Multiplayer.Compat
                 patched++;
             }
 
-            // 6. MainTabWindow_NextResearch.PreOpen Rand isolation
+            // 6. MainTabWindow_NextResearch.PreOpen Rand isolation + DrawAutoPickToggle sync (#29)
             var nextResearchWinType = AccessTools.TypeByName("CM_Semi_Random_Research.MainTabWindow_NextResearch");
             var preOpen = nextResearchWinType == null ? null : AccessTools.Method(nextResearchWinType, "PreOpen");
             if (preOpen != null)
@@ -718,6 +727,14 @@ namespace Multiplayer.Compat
                 harmony.Patch(preOpen,
                     prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreNextResearchOpen)),
                     finalizer: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(FinNextResearchOpen)));
+                patched++;
+            }
+            var drawAutoPick = nextResearchWinType == null ? null : AccessTools.DeclaredMethod(nextResearchWinType, "DrawAutoPickToggle", new[] { typeof(Rect) });
+            if (drawAutoPick != null && fAutoPickNextResearch != null)
+            {
+                harmony.Patch(drawAutoPick,
+                    prefix: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(PreDrawAutoPick)),
+                    finalizer: new HarmonyMethod(typeof(SemiRandomResearchCompat), nameof(FinDrawAutoPick)));
                 patched++;
             }
 
@@ -886,6 +903,57 @@ namespace Multiplayer.Compat
                 WriteSettingsSnapshot(comp.syncedSettings);
                 mTabSwitcherApply?.Invoke(null, null);
             }
+        }
+
+        private static bool PreSaveSettingsOnly()
+        {
+            // In MP, SaveSettingsOnly is called by DrawAutoPickToggle; skip direct disk write so session settings never dirty local config.
+            return !MP.IsInMultiplayer;
+        }
+
+        private static void PreDrawAutoPick(out bool __state)
+        {
+            __state = false;
+            if (!MP.IsInMultiplayer || fAutoPickNextResearch == null) return;
+            var s = GetSettingsObj();
+            if (s != null) __state = (bool)fAutoPickNextResearch.GetValue(s);
+        }
+
+        private static void FinDrawAutoPick(bool __state)
+        {
+            if (!MP.IsInMultiplayer || !MP.InInterface || MP.IsExecutingSyncCommand || fAutoPickNextResearch == null) return;
+            var s = GetSettingsObj();
+            if (s == null) return;
+            bool after = (bool)fAutoPickNextResearch.GetValue(s);
+            if (after != __state)
+            {
+                var comp = GameComponent_SrrMp.Instance;
+                if (comp != null && !comp.hasSyncedSettings)
+                {
+                    var snap = ReadSettingsSnapshot();
+                    fAutoPickNextResearch.SetValue(s, __state);
+                    SyncSrrSettings(
+                        snap.featureEnabled, snap.rerollAllEveryTime, snap.forceLowestTechLevel,
+                        snap.restrictToFactionTechLevel, snap.allowOneHigherTechProject, snap.allowSwitchingResearch,
+                        snap.progressAddsChoice, snap.showCompletionLetter, snap.autoPickNextResearch,
+                        snap.allowSnoozing, snap.allowManualReroll, snap.amountSelection,
+                        snap.availableProjectCount, snap.additionalProjectPerXColonists, snap.maxProjectCount,
+                        snap.reofferAfterAmountOfRerolls, snap.equalizeCost);
+                    return;
+                }
+                fAutoPickNextResearch.SetValue(s, __state);
+                SyncSetAutoPick(after);
+            }
+        }
+
+        private static void SyncSetAutoPick(bool enabled)
+        {
+            var comp = GameComponent_SrrMp.Instance;
+            if (comp == null || !comp.hasSyncedSettings || comp.syncedSettings == null) return;
+            comp.syncedSettings.autoPickNextResearch = enabled;
+            var s = GetSettingsObj();
+            if (s != null && fAutoPickNextResearch != null)
+                fAutoPickNextResearch.SetValue(s, enabled);
         }
 
         private static bool PreUpdateSettings()

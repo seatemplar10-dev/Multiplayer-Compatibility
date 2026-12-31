@@ -157,6 +157,8 @@ namespace Multiplayer.Compat
             FieldNeuralStackAutoLoad = MP.RegisterSyncField(typeof(NeuralStack), nameof(NeuralStack.autoLoad));
 
 
+            MpCompat.harmony.Patch(AccessTools.PropertyGetter(typeof(NeuralData), nameof(NeuralData.DummyPawn)),
+                prefix: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.PreGetDummyPawn)));
             MpCompat.harmony.Patch(AccessTools.Method(typeof(NeuralData), nameof(NeuralData.RefreshDummyPawn)),
                 prefix: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.Prefix)),
                 finalizer: new HarmonyMethod(typeof(NeuralDataRefreshDummyPawn_Patch), nameof(NeuralDataRefreshDummyPawn_Patch.Finalizer)));
@@ -172,23 +174,67 @@ namespace Multiplayer.Compat
 
         static class NeuralDataRefreshDummyPawn_Patch
         {
-            static bool preDontSync;
-            static bool prevUseLocalId;
-            public static void Prefix()
+            private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NeuralData, Pawn> SimDummyPawns = new();
+
+            public struct RefreshState
             {
-                preDontSync = (bool)DontSync.GetValue(null);
-                DontSync.SetValue(null, true);
-                prevUseLocalId = (bool)UseLocalIdsOverride.GetValue(null);
-                UseLocalIdsOverride.SetValue(null, true);
-                IgnoreTraces.SetValue(null, (int)IgnoreTraces.GetValue(null) + 1);
-                Rand.PushState();
+                public bool Active;
+                public bool PreDontSync;
+                public bool PrevUseLocalId;
+                public bool PushedLocalId;
+                public bool IsSimCall;
             }
-            public static void Finalizer()
+
+            // Keep sim-created dummy pawns completely separate from UI-created negative-ID local dummies so a UI refresh
+            // on one PC can never force extra real-ID allocations on that PC during later simulation access.
+            public static void PreGetDummyPawn(NeuralData __instance)
             {
+                if (!MP.IsInMultiplayer || MP.InInterface || __instance == null) return;
+                if (__instance.dummyPawn != null && __instance.dummyPawn.thingIDNumber < 0)
+                {
+                    __instance.dummyPawn = SimDummyPawns.TryGetValue(__instance, out var simPawn) && simPawn != null && !simPawn.Discarded
+                        ? simPawn
+                        : null;
+                }
+            }
+
+            public static void Prefix(NeuralData __instance, out RefreshState __state)
+            {
+                __state = default;
+                if (!MP.IsInMultiplayer) return;
+                PreGetDummyPawn(__instance);
+                __state.Active = true;
+                __state.IsSimCall = !MP.InInterface;
+                if (__instance != null && __instance.dummyPawn != null && __instance.dummyPawn.thingIDNumber >= 0)
+                {
+                    SimDummyPawns.Remove(__instance);
+                    SimDummyPawns.Add(__instance, __instance.dummyPawn);
+                }
+                __state.PreDontSync = (bool)DontSync.GetValue(null);
+                DontSync.SetValue(null, true);
+                __state.PrevUseLocalId = (bool)UseLocalIdsOverride.GetValue(null);
+                if (MP.InInterface)
+                {
+                    UseLocalIdsOverride.SetValue(null, true);
+                    __state.PushedLocalId = true;
+                }
+                IgnoreTraces.SetValue(null, (int)IgnoreTraces.GetValue(null) + 1);
+                int seed = __instance != null ? Gen.HashCombineInt(__instance.PawnID, __instance.stackGroupID) : 1337;
+                Rand.PushState(seed);
+            }
+            public static void Finalizer(NeuralData __instance, RefreshState __state)
+            {
+                if (!__state.Active) return;
+                if (__state.IsSimCall && __instance != null && __instance.dummyPawn != null && __instance.dummyPawn.thingIDNumber >= 0)
+                {
+                    SimDummyPawns.Remove(__instance);
+                    SimDummyPawns.Add(__instance, __instance.dummyPawn);
+                }
                 Rand.PopState();
                 IgnoreTraces.SetValue(null, (int)IgnoreTraces.GetValue(null) - 1);
-                DontSync.SetValue(null, preDontSync);
-                UseLocalIdsOverride.SetValue(null, prevUseLocalId);
+                DontSync.SetValue(null, __state.PreDontSync);
+                if (__state.PushedLocalId)
+                    UseLocalIdsOverride.SetValue(null, __state.PrevUseLocalId);
             }
         }
         //forceconstruct

@@ -48,6 +48,9 @@ namespace Multiplayer.Compat
             var gasTickM = AccessTools.DeclaredMethod("AlphaBiomes.CompGasProducer:CompTick");
             if (agariluxParticlesField != null && gasTickM != null)
                 MpCompat.harmony.Patch(gasTickM, transpiler: new HarmonyMethod(typeof(AlphaBiomes), nameof(TranspileAgariluxParticles)));
+
+            if (AccessTools.TypeByName("AlphaBiomes.CompRedAlcyioniteSolarConverter") != null)
+                MpCompat.RegisterLambdaMethod("AlphaBiomes.CompRedAlcyioniteSolarConverter", "CompGetGizmosExtra", 0);
         }
 
         private static IEnumerable<CodeInstruction> TranspileAgariluxParticles(IEnumerable<CodeInstruction> instructions)

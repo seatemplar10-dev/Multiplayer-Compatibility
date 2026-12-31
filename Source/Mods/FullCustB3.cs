@@ -106,8 +106,28 @@ namespace Multiplayer.Compat
     [MpCompatFor("oels.vehiclemapframework")]
     class FullB3VehicleMapFramework
     {
-        public FullB3VehicleMapFramework(ModContentPack mod) =>
+        public FullB3VehicleMapFramework(ModContentPack mod)
+        {
             FullCustB3.Reg("Vehicle Map Framework", "VehicleMapFramework.CompLocalThruster", "GenerateGravshipVehicle", "CompLocalThruster.GenerateGravshipVehicle sync method");
+            var vehMapT = AccessTools.TypeByName("VehicleMapFramework.VehiclePawnWithMap");
+            var thrusterT = AccessTools.TypeByName("VehicleMapFramework.CompLocalThruster");
+            var wheelT = AccessTools.TypeByName("VehicleMapFramework.Building_GravshipWheel");
+            if (thrusterT != null && vehMapT != null)
+            {
+                var mPlace = AccessTools.DeclaredMethod(thrusterT, "PlaceGravship", new[] { vehMapT });
+                if (mPlace != null) MP.RegisterSyncMethod(mPlace).CancelIfAnyArgNull();
+            }
+            if (wheelT != null)
+            {
+                var mGen = AccessTools.DeclaredMethod(wheelT, "GenerateGravshipVehicle", System.Type.EmptyTypes);
+                if (mGen != null) MP.RegisterSyncMethod(mGen);
+                if (vehMapT != null)
+                {
+                    var mPlace = AccessTools.DeclaredMethod(wheelT, "PlaceGravship", new[] { vehMapT });
+                    if (mPlace != null) MP.RegisterSyncMethod(mPlace).CancelIfAnyArgNull();
+                }
+            }
+        }
     }
 
     [MpCompatFor("shunter.bettertradersguild")]

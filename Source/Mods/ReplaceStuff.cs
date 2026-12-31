@@ -26,6 +26,7 @@ namespace Multiplayer.Compat
         private static AccessTools.FieldRef<Designator, ThingDef> replaceStuffDefField;
         private static FieldInfo bridgesForTerrainField;
         private static FieldInfo allBridgeTerrainsField;
+        private static FieldInfo fNewThingIsReplCache, fNewThingThingReplCache;
 
         public ReplaceStuff(ModContentPack mod)
         {
@@ -71,6 +72,24 @@ namespace Multiplayer.Compat
                 FieldV2SavePruneUtil.PatchSkipSavingPrune(
                     AccessTools.DeclaredMethod(destroyedType, "ExposeData", Type.EmptyTypes),
                     "ReplaceStuff DestroyedBuildings.ExposeData");
+
+            // 4. Clear NewThingReplacement static by-id caches on world/session reset
+            var newThingReplType = AccessTools.TypeByName("Replace_Stuff.NewThing.NewThingReplacement");
+            if (newThingReplType != null)
+            {
+                fNewThingIsReplCache = AccessTools.Field(newThingReplType, "_newThingIsReplacementCache");
+                fNewThingThingReplCache = AccessTools.Field(newThingReplType, "_newThingThingReplacementCache");
+                Track2SMF.RegisterReset(ClearNewThingReplacementCaches);
+                var mClearAll = AccessTools.DeclaredMethod(typeof(Verse.Profile.MemoryUtility), nameof(Verse.Profile.MemoryUtility.ClearAllMapsAndWorld));
+                if (mClearAll != null)
+                    MpCompat.harmony.Patch(mClearAll, postfix: new HarmonyMethod(me, nameof(ClearNewThingReplacementCaches)));
+            }
+        }
+
+        private static void ClearNewThingReplacementCaches()
+        {
+            (fNewThingIsReplCache?.GetValue(null) as System.Collections.IDictionary)?.Clear();
+            (fNewThingThingReplCache?.GetValue(null) as System.Collections.IDictionary)?.Clear();
         }
 
         private static void SyncDesignatorReplaceStuff(SyncWorker sync, ref Designator designator)
